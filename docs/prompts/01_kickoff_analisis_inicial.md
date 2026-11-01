@@ -82,6 +82,11 @@ La IA estructuró la documentación inicial del proyecto en la carpeta `docs/`:
   asiento de referencia) y que los únicos crates de parseo externos habilitados
   por ahora sean `serde` (en sus variantes) y `rust-ini`, manteniendo la regla
   estricta de **1 tipo de dato (`struct`/`enum`) por archivo fuente**.
+- **Reflexión sobre RPC vs JSON y Modelo de Actores**: A partir del comentario
+  del profesor sobre el overhead de JSON, se incorporó la evaluación de un
+  protocolo RPC binario compacto (OpCode + Length + Payload) para contrastar con
+  NDJSON, y se acordó evaluar el Modelo de Actores con canales `mpsc` frente a
+  bloqueos con `RwLock`.
 - **Validación de formato y calidad documental**: Se exigió el cumplimiento
   estricto de reglas de linting de Markdown (`markdownlint`) en todos los
   documentos del proyecto.
