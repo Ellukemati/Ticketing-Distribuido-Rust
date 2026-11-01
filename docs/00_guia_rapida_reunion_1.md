@@ -78,6 +78,9 @@ experimentos y una demo funcional en consola.
   - Crear estructura base de structs del protocolo (1 struct/enum por archivo).
   - Implementar binarios `mock_pagos` y `mock_mail` (lectura TCP, impresión en
     consola, simulación de fallas y log para reportes batch).
+  - Ejecutar el benchmark comparativo RPC Binario vs NDJSON.
+  - *Guía de implementación*:
+    [Plan Integrante 1](05_plan_implementacion_integrante_1.md).
 - **Integrante 2 (Core de Concurrencia y Benchmark)**:
   - Implementar la lógica del `Evento` y `Asiento` con reserva en 2 fases y
     búsqueda contigua de "Sugerir N".
