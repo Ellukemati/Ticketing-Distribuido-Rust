@@ -1,0 +1,25 @@
+# Rust build artifacts
+target/
+**/*.rs.bk
+*.bk
+
+# Cargo
+Cargo.lock
+
+# Archivos de datos y logs generados en runtime
+logs/*.log
+logs/*.jsonl
+data/*.csv
+data/*.jsonl
+!logs/.gitkeep
+!data/.gitkeep
+
+# IDE y editores
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
