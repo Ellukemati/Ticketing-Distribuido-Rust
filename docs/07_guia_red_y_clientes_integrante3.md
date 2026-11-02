@@ -135,6 +135,7 @@ Para la reunión de evaluación con los ayudantes, el sistema puede demostrarse 
 Permite ejecutar comandos interactivos por teclado para interactuar en tiempo real con el servidor a través de TCP con formato estético legible:
 
 1. **Crear Nuevo Evento:**
+
    ```text
    > crear "River vs Boca - Final Libertadores" 10 20
    ┌──────────────────────────────────────────────────────────────┐
@@ -145,6 +146,7 @@ Permite ejecutar comandos interactivos por teclado para interactuar en tiempo re
    ```
 
 2. **Pedir Sugerencia de Asientos Contiguos:**
+
    ```text
    > sugerir 2 4
    ┌──────────────────────────────────────────────────────────────┐
@@ -155,6 +157,7 @@ Permite ejecutar comandos interactivos por teclado para interactuar en tiempo re
    ```
 
 3. **Comprar / Reservar Asientos:**
+
    ```text
    > comprar 2 42 1 2 3 4
    [1/3] Solicitando reserva temporal en servidor... [OK]
@@ -173,6 +176,7 @@ Permite ejecutar comandos interactivos por teclado para interactuar en tiempo re
    ```
 
 4. **Validar Ingreso en Molinete:**
+
    ```text
    # Primer intento: Ingreso legítimo
    > validar 2 TK-EV2-AS1-42 1
@@ -192,6 +196,7 @@ Permite ejecutar comandos interactivos por teclado para interactuar en tiempo re
    ```
 
 5. **Visualizar Mapa de Butacas del Estadio:**
+
    ```text
    > mapa 2
    Tribuna Principal (Fila 1 a 10):
@@ -208,16 +213,21 @@ Permite ejecutar comandos interactivos por teclado para interactuar en tiempo re
 Para evaluar la estabilidad concurrente bajo carga extrema:
 
 1. **Terminal 1 (Mocks):**
+
    ```bash
    cargo run --bin mock_pagos
    # En otra pestaña/proceso:
    cargo run --bin mock_mail
    ```
+
 2. **Terminal 2 (Servidor):**
+
    ```bash
    cargo run --bin nodo_backend -- --puerto 8080 --modo async
    ```
+
 3. **Terminal 3 (Stress Masivo):**
+
    ```bash
    cargo run --bin cliente_ventas -- --clientes 200 --evento 1 --concurrente
    ```

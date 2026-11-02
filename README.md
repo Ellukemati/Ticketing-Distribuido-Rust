@@ -23,11 +23,13 @@ Toda la documentación inicial de diseño, guías para reuniones, especificació
 ## Ejecución de Componentes y Pruebas
 
 ### 1. Benchmark Comparativo de Protocolos (NDJSON vs Protobuf)
+
 ```bash
 cargo run --bin benchmark_protocolo
 ```
 
 ### 2. Mocks de Servicios Externos
+
 ```bash
 # Terminal 1: Mock de Pagos (TCP 9001, idempotencia y log JSONL)
 cargo run --bin mock_pagos
@@ -37,6 +39,7 @@ cargo run --bin mock_mail
 ```
 
 ### 3. Verificación de Calidad y Tests
+
 ```bash
 cargo test
 cargo clippy --all-targets -- -D warnings

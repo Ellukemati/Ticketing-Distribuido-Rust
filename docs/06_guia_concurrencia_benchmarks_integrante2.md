@@ -14,6 +14,7 @@
 La etapa anterior (protocolo, mocks externos y scaffolding de dominio) dejó listos y testeados los siguientes componentes para arrancar directamente:
 
 1. **Trait Común de Abstracción ([`src/dominio/motor_reserva.rs`](../src/dominio/motor_reserva.rs))**:
+
    ```rust
    pub trait MotorReserva: Send + Sync {
        fn sugerir_asientos(&self, evento_id: u32, cantidad: usize) -> Result<Vec<u32>, String>;
@@ -31,6 +32,7 @@ La etapa anterior (protocolo, mocks externos y scaffolding de dominio) dejó lis
        ) -> Result<bool, String>;
    }
    ```
+
 2. **Entidades de Dominio Validadas ([`src/dominio/`](../src/dominio))**:
    - `Evento`: lógica de asientos, mapa de butacas y algoritmo de ventana deslizante para "Sugerir N".
    - `Asiento`, `EstadoAsiento`, `Ticket`, `ResultadoReserva`.
