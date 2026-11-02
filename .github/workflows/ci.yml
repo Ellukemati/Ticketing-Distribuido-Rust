@@ -1,0 +1,75 @@
+name: CI Pipeline
+
+on:
+  push:
+    branches: [ main, "**" ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verificacion-calidad:
+    name: Verificación de Calidad
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Clonar repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache de dependencias de Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: 1. Prohibición estricta de unsafe
+        run: |
+          if [ -d "src" ]; then
+            if grep -rn "unsafe" src/; then
+              echo "Error: Bloque unsafe detectado en src/."
+              exit 1
+            fi
+          fi
+
+      - name: 2. Formato con cargo fmt
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            cargo fmt --all -- --check
+          fi
+
+      - name: 3. Linter con cargo clippy (Cero warnings)
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            cargo clippy --all-targets -- -D warnings
+          fi
+
+      - name: 4. Tests automatizados
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            cargo test --verbose
+          fi
+
+      - name: 5. Verificación de cargo doc
+        run: |
+          if [ -f "Cargo.toml" ]; then
+            cargo doc --no-deps
+          fi
+
+      - name: 6. Linting de Markdown
+        run: |
+          npx --yes markdownlint-cli2 "**/*.md"
+

@@ -84,3 +84,5 @@ Antes de cualquier entrega o Check-in, verifica sobre el código fuente en Rust:
    - Ejecuta `cargo test`
    - Ejecuta `cargo doc --no-deps` y verifica que no arroje warnings de
      documentación faltante.
+   - Ejecuta `npx markdownlint-cli2 "**/*.md"` y verifica 0 errores.
+     documentación faltante.

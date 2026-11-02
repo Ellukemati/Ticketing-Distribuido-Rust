@@ -27,6 +27,8 @@ académicas y técnicas de la cátedra:
   - Código formateado con `cargo fmt`.
   - **Todo** `struct`, `enum`, método y función debe tener documentación
     estándar de Rust (`///` o `//!`) válida para `cargo doc`.
+  - Toda la documentación en Markdown debe cumplir estrictamente las reglas
+    de `markdownlint` (cero warnings de `markdownlint-cli2`).
 - **Entradas/Salidas y Procesos**:
   - Cada instancia de cada aplicación (nodos del servidor, clientes, mocks,
     procesos batch) debe ejecutarse en un **proceso independiente** por línea
