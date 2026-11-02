@@ -3,6 +3,10 @@ target/
 **/*.rs.bk
 *.bk
 
+# Permitir src/bin de Rust (anula regla global bin/ en ~/.config/git/ignore)
+!src/bin/
+!src/bin/**
+
 # Cargo
 Cargo.lock
 
