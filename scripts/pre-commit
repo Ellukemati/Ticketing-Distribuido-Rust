@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
 # Hook de pre-commit para el TP de Programación Concurrente (FIUBA)
-# Instalar copiando o vinculando a .git/hooks/pre-commit:
-#   ln -sf ../../scripts/pre-commit .git/hooks/pre-commit
-#   chmod +x .git/hooks/pre-commit
+# Instalar ejecutando: ./scripts/instalar_hooks.sh
 
 set -e
 
-echo "==> [Pre-commit] Verificando que no haya bloques 'unsafe'..."
-if grep -rn "unsafe" src/ 2>/dev/null; then
-    echo "❌ ERROR: Se detectó el uso de 'unsafe' en src/."
-    exit 1
-fi
+echo "==> [Pre-commit] Verificando reglas estrictas de cátedra (unsafe y 1 struct/enum por archivo)..."
+python3 scripts/auditar_reglas.py
 
 echo "==> [Pre-commit] Verificando formato con cargo fmt..."
 cargo fmt --check
@@ -25,9 +20,8 @@ echo "==> [Pre-commit] Verificando documentación estándar (cargo doc)..."
 cargo doc --no-deps
 
 if command -v npx >/dev/null 2>&1; then
-    echo "==> [Pre-commit] Verificando linteo de Markdown (markdownlint)..."
-    npx --no-install markdownlint-cli2 "**/*.md" 2>/dev/null || true
+    echo "==> [Pre-commit] Verificando linteo de Markdown (markdownlint-cli2)..."
+    npx --yes markdownlint-cli2 "**/*.md"
 fi
 
 echo "✅ [Pre-commit] ¡Todas las verificaciones pasaron con éxito!"
-

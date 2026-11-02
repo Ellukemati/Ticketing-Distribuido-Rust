@@ -1,0 +1,17 @@
+# Configuración de markdownlint para el repositorio BestEffort
+config:
+  default: true
+  # Desactivar límite rígido de 80 caracteres en líneas de documentación técnica y tablas
+  MD013: false
+  # Permitir bloques HTML si se requieren (para alertas o alineaciones)
+  MD033: false
+  # Permitir URLs sin formato de link si fuera necesario
+  MD034: false
+  # Permitir estilos de listas estándar
+  MD024:
+    siblings_only: true
+ignores:
+  - "target/**"
+  - ".git/**"
+  - "node_modules/**"
+
