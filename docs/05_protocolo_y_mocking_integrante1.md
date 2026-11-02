@@ -173,11 +173,11 @@ Los mocks son binarios autónomos simples pero rigurosos en comportamiento.
 
 ---
 
-## 5. Entregables del Integrante 1 para el Check-in
+## 5. Entregables Concretados para el Check-in
 
-1. `proto/ticketing.proto` y script `build.rs` configurado con `tonic-build`.
-2. Estructura de tipos del dominio y protocolo respetando la regla de
-   **1 struct/enum por archivo `.rs`**.
-3. Binarios `mock_pagos` y `mock_mail` operativos con flags `--puerto`,
-   `--latencia-ms` y `--tasa-falla`.
-4. Trait `MotorReserva` testeado con un mock en memoria simple.
+1. **Protocolo Oficial NDJSON**: Contratos JSON completos y tipados en `src/protocolo/` sobre sockets TCP delimitados por nueva línea (`\n`).
+2. **Submódulo Protobuf Aislado para Benchmarks**: Contratos en `src/protocolo/proto/` (`prost`) y runner ejecutable `cargo run --bin benchmark_protocolo`, con reporte formal justificado en `docs/experimentos/01_benchmark_protocolos.md`.
+3. **Estructura Estricta**: Cada `struct` y `enum` en su propia unidad de compilación (`.rs`) con 0 warnings del compilador y Clippy.
+4. **Binarios de Mocks Operativos**: `mock_pagos` (puerto 9001, idempotencia y log JSONL) y `mock_mail` (puerto 9002, log de mails).
+5. **Dominio Base y Abstracción**: Trait `MotorReserva` testeado con `MotorReservaMock` y entidades `Evento`, `Asiento` y `Ticket`.
+6. **Centralización de Constantes**: Cero números mágicos en `src/constantes.rs`.

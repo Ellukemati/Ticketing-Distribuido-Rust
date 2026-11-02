@@ -126,21 +126,104 @@ modos de atención de sockets:
 
 ---
 
-## 6. Demostración en Vivo para el Check-in 1 (Martes)
+## 6. Demostración en Vivo para el Check-in (Flujo Interactivo y de Carga)
 
-Para la reunión con el ayudante, el Integrante 3 levanta el sistema completo
-en 3 terminales:
+Para la reunión de evaluación con los ayudantes, el sistema puede demostrarse tanto mediante estrés masivo como mediante **interacción manual por terminal (Modo REPL)**.
 
-1. **Terminal 1 (Mocks):** `cargo run --bin mock_pagos` y `mock_mail`.
-2. **Terminal 2 (Servidor):** `cargo run --bin nodo_backend -- --puerto 8080`.
-3. **Terminal 3 (Stress):**
+### A. Consola Interactiva por Terminal (`cliente_interactivo` o comando CLI)
 
+Permite ejecutar comandos interactivos por teclado para interactuar en tiempo real con el servidor a través de TCP con formato estético legible:
+
+1. **Crear Nuevo Evento:**
+   ```text
+   > crear "River vs Boca - Final Libertadores" 10 20
+   ┌──────────────────────────────────────────────────────────────┐
+   │ EVENTO CREADO EXITOSAMENTE                                   │
+   │ ID: 2 | Nombre: River vs Boca - Final Libertadores          │
+   │ Dimensiones: 10 filas x 20 asientos (Capacidad: 200)         │
+   └──────────────────────────────────────────────────────────────┘
+   ```
+
+2. **Pedir Sugerencia de Asientos Contiguos:**
+   ```text
+   > sugerir 2 4
+   ┌──────────────────────────────────────────────────────────────┐
+   │ SUGERENCIA DE ASIENTOS CONTIGUOS (Misma Fila)                │
+   │ Evento: 2 | Solicitados: 4                                   │
+   │ Asientos encontrados: [ Fila 1: #1, #2, #3, #4 ]             │
+   └──────────────────────────────────────────────────────────────┘
+   ```
+
+3. **Comprar / Reservar Asientos:**
+   ```text
+   > comprar 2 42 1 2 3 4
+   [1/3] Solicitando reserva temporal en servidor... [OK]
+   [2/3] Procesando cobro con Mock de Pagos (TCP 9001)... [APROBADO - TX-42-9812]
+   [3/3] Despachando ticket digital vía Mock de Mail (TCP 9002)... [ENVIADO]
+
+   ┌──────────────────────────────────────────────────────────────┐
+   │ COMPRA CONFIRMADA - TICKETS EMITIDOS                         │
+   │ Transacción: TX-42-9812 | Cliente ID: 42                     │
+   │ Tickets generados:                                           │
+   │  • TK-EV2-AS1-42 (Fila 1, Butaca 1)                          │
+   │  • TK-EV2-AS2-42 (Fila 1, Butaca 2)                          │
+   │  • TK-EV2-AS3-42 (Fila 1, Butaca 3)                          │
+   │  • TK-EV2-AS4-42 (Fila 1, Butaca 4)                          │
+   └──────────────────────────────────────────────────────────────┘
+   ```
+
+4. **Validar Ingreso en Molinete:**
+   ```text
+   # Primer intento: Ingreso legítimo
+   > validar 2 TK-EV2-AS1-42 1
+   ┌──────────────────────────────────────────────────────────────┐
+   │ MOLINETE #1: ACCESO PERMITIDO                                │
+   │ Ticket: TK-EV2-AS1-42 | Estado: VÁLIDO                       │
+   │ Mensaje: ¡Bienvenido al evento!                              │
+   └──────────────────────────────────────────────────────────────┘
+
+   # Segundo intento inmediato: Fraude por duplicación
+   > validar 2 TK-EV2-AS1-42 2
+   ┌──────────────────────────────────────────────────────────────┐
+   │ MOLINETE #2: [ALERTA DE SEGURIDAD] ACCESO DENEGADO           │
+   │ Ticket: TK-EV2-AS1-42 | Estado: FRAUDE DETECTADO             │
+   │ Motivo: El ticket ya fue utilizado para ingresar previamente.│
+   └──────────────────────────────────────────────────────────────┘
+   ```
+
+5. **Visualizar Mapa de Butacas del Estadio:**
+   ```text
+   > mapa 2
+   Tribuna Principal (Fila 1 a 10):
+   Fila 01: [X][X][X][X] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.]
+   Fila 02:  [.] [.] [.] [.]  [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.] [.]
+   ...
+   Referencias: [.] Libre  |  [R] Reservado  |  [X] Ocupado/Ingresado
+   ```
+
+---
+
+### B. Demostración de Estrés Concurrente en 3 Terminales
+
+Para evaluar la estabilidad concurrente bajo carga extrema:
+
+1. **Terminal 1 (Mocks):**
+   ```bash
+   cargo run --bin mock_pagos
+   # En otra pestaña/proceso:
+   cargo run --bin mock_mail
+   ```
+2. **Terminal 2 (Servidor):**
+   ```bash
+   cargo run --bin nodo_backend -- --puerto 8080 --modo async
+   ```
+3. **Terminal 3 (Stress Masivo):**
    ```bash
    cargo run --bin cliente_ventas -- --clientes 200 --evento 1 --concurrente
    ```
 
 4. **Resultado Visual a Mostrar:**
-   - En Terminal 1 se ven los pagos aprobándose en milisegundos con logs.
-   - En Terminal 2 se ve el flujo concurrente procesándose sin bloqueos.
-   - En Terminal 3 el cliente muestra:
-     `"200 solicitudes: 50 aprobadas, 150 rechazadas. 0 SOBREVENTAS."`
+   - En Terminal 1 se ven los pagos aprobándose en milisegundos con logs en `logs/pagos_mes.jsonl`.
+   - En Terminal 2 se ve el flujo concurrente procesándose sin contención destructiva ni deadlocks.
+   - En Terminal 3 el cliente muestra el resumen consolidado:
+     `"200 solicitudes simultáneas: 50 compras aprobadas, 150 rechazadas por capacidad. 0 SOBREVENTAS."`

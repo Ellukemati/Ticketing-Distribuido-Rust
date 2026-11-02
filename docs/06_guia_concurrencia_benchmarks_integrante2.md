@@ -9,6 +9,42 @@
 
 ---
 
+## 0. Punto de Partida: Componentes Listos en el Repositorio
+
+La etapa anterior (protocolo, mocks externos y scaffolding de dominio) dejó listos y testeados los siguientes componentes para arrancar directamente:
+
+1. **Trait Común de Abstracción ([`src/dominio/motor_reserva.rs`](../src/dominio/motor_reserva.rs))**:
+   ```rust
+   pub trait MotorReserva: Send + Sync {
+       fn sugerir_asientos(&self, evento_id: u32, cantidad: usize) -> Result<Vec<u32>, String>;
+       fn reservar_asientos(
+           &self,
+           evento_id: u32,
+           asientos: &[u32],
+           cliente_id: u32,
+       ) -> Result<ResultadoReserva, String>;
+       fn validar_ingreso(
+           &self,
+           evento_id: u32,
+           ticket_id: &str,
+           molinete_id: u32,
+       ) -> Result<bool, String>;
+   }
+   ```
+2. **Entidades de Dominio Validadas ([`src/dominio/`](../src/dominio))**:
+   - `Evento`: lógica de asientos, mapa de butacas y algoritmo de ventana deslizante para "Sugerir N".
+   - `Asiento`, `EstadoAsiento`, `Ticket`, `ResultadoReserva`.
+   - `MotorReservaMock`: implementación en memoria para usar de referencia de comportamiento y en tests unitarios.
+3. **Framework Modular de Benchmarks ([`src/benchmark/`](../src/benchmark))**:
+   - `RunnerBenchmark::ejecutar_secuencial` y `RunnerBenchmark::ejecutar_concurrente` (soporta múltiples hilos, cálculo de ops/seg, latencias p50/p95/p99 y throughput en MB/s).
+   - `ReporteComparativo`: genera automáticamente tablas comparativas formateadas en Markdown y consola Unicode.
+4. **Constantes del Sistema ([`src/constantes.rs`](../src/constantes.rs))**:
+   - Centraliza los valores por omisión, dimensiones del estadio (`EVENTO_DEFAULT_FILAS = 10`, `EVENTO_DEFAULT_ASIENTOS_POR_FILA = 20`), puertos y parámetros estadísticos.
+5. **Módulo de Concurrencia Creado ([`src/concurrencia/mod.rs`](../src/concurrencia/mod.rs))**:
+   - Declarado en `src/lib.rs` y con su archivo de módulo listo para recibir los 3 motores.
+
+---
+
 ## 1. El Planteo Arquitectónico: 1 Thread / Actor por Evento
 
 Para evitar contención artificial entre espectáculos no relacionados, el estado
@@ -27,6 +63,11 @@ se particiona por `EventoId`:
        [Evento 1 Worker]             [Evento 2 Worker]
       (Asientos 1..50.000)          (Asientos 1..50.000)
 ```
+
+> [!IMPORTANT]
+> **Regla de Negocio: Semántica de Asientos Contiguos**  
+> Dos o más asientos **solo se consideran contiguos si pertenecen a la misma fila y tienen números de columna adyacentes** (`asiento.fila == fila && asiento.columna == col_anterior + 1`).  
+> **No** se consideran contiguos asientos en distintas filas (por ejemplo el último asiento de la Fila 1 y el primero de la Fila 2, ya que en un recinto real están separados por escalones, pasillos de circulación y desniveles). Si una fila no tiene $N$ asientos contiguos disponibles, el algoritmo debe continuar buscando en las filas siguientes o aplicar la política de fallback.
 
 ---
 
@@ -104,14 +145,13 @@ Respetando la restricción de **1 tipo de dato por archivo**:
 src/concurrencia/
 ├── mod.rs
 ├── motor_reserva_mutex.rs      # impl MotorReserva con Mutex
-├── motor_reserva_mpsc.rs       # impl MotorReserva con Canales Tokio
+├── motor_reserva_mpsc.rs       # impl MotorReserva con Canales Tokio / std::sync::mpsc
 ├── motor_reserva_actix.rs      # impl MotorReserva con Actores Actix
 ├── comando_evento.rs           # enum ComandoEvento para MPSC
 ├── actor_evento.rs             # struct ActorEvento para Actix
 └── mensaje_reserva_actix.rs    # struct MensajeReservaActix
-benches/
-├── benchmark_motores.rs        # Runner de carga con tokio::task::JoinSet
-└── metricas_resultado.rs       # struct MetricasResultado para reporte
+src/bin/
+└── benchmark_concurrencia.rs   # Runner que reutiliza tp_besteffort::benchmark::RunnerBenchmark
 ```
 
 ---
