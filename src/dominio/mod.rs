@@ -7,7 +7,9 @@ pub mod evento;
 pub mod motor_reserva;
 pub mod motor_reserva_mock;
 pub mod resultado_reserva;
+pub mod sugerencia;
 pub mod ticket;
+pub mod tipo_sugerencia;
 
 /// Identificador de un pedido de compra, asignado por quien invoca al motor.
 pub type PedidoId = u64;
@@ -19,4 +21,6 @@ pub use evento::Evento;
 pub use motor_reserva::MotorReserva;
 pub use motor_reserva_mock::MotorReservaMock;
 pub use resultado_reserva::ResultadoReserva;
+pub use sugerencia::Sugerencia;
 pub use ticket::Ticket;
+pub use tipo_sugerencia::TipoSugerencia;

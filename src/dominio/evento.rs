@@ -8,6 +8,8 @@
 use crate::dominio::asiento::Asiento;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::estado_asiento::EstadoAsiento;
+use crate::dominio::sugerencia::Sugerencia;
+use crate::dominio::tipo_sugerencia::TipoSugerencia;
 use crate::dominio::PedidoId;
 use std::collections::HashMap;
 
@@ -21,7 +23,6 @@ use std::collections::HashMap;
 pub struct Evento {
     id: u32,
     nombre: String,
-    total_filas: u32,
     asientos: Vec<Asiento>,
     /// Asientos (ordenados por id) de cada pedido que tiene reserva o compra en curso.
     pedidos: HashMap<PedidoId, Vec<u32>>,
@@ -56,7 +57,6 @@ impl Evento {
         Ok(Self {
             id,
             nombre: nombre.into(),
-            total_filas: filas,
             asientos,
             pedidos: HashMap::new(),
         })
@@ -94,43 +94,46 @@ impl Evento {
         (libres, reservados, vendidos)
     }
 
-    /// Implementa el algoritmo de "Sugerir N" asientos contiguos en la misma fila.
+    /// Sugiere `n` asientos para una compra en el instante `ahora`, sin reservar nada.
     ///
-    /// Si no encuentra `n` asientos contiguos en una misma fila, realiza fallback
-    /// sugiriendo los primeros `n` asientos libres disponibles en el recinto.
-    pub fn sugerir_asientos_contiguos(&self, n: usize, ahora: u64) -> Option<Vec<u32>> {
+    /// Un asiento está libre si es `Libre` o tiene una reserva vencida
+    /// (`vence <= ahora`). Reglas, en orden:
+    ///
+    /// 1. **Contiguos:** `n` asientos libres en columnas consecutivas de la misma
+    ///    fila. Si hay varias opciones se elige la de menor fila y, dentro de ella,
+    ///    la de menor columna (el último asiento de una fila y el primero de la
+    ///    siguiente no son contiguos). Se devuelve como [`TipoSugerencia::Contigua`].
+    /// 2. **Fallback:** si no existe tal racha, los primeros `n` asientos libres
+    ///    del recinto en orden de id, como [`TipoSugerencia::NoContigua`].
+    ///
+    /// Falla con [`ErrorReserva::CantidadInvalida`] si `n` es 0, y con
+    /// [`ErrorReserva::SinDisponibilidad`] si hay menos de `n` asientos libres.
+    pub fn sugerir_asientos(&self, n: usize, ahora: u64) -> Result<Sugerencia, ErrorReserva> {
         if n == 0 {
-            return Some(Vec::new());
+            return Err(ErrorReserva::CantidadInvalida);
         }
 
-        // Búsqueda prioritaria: racha de N asientos contiguos en la misma fila
-        for fila in 1..=self.total_filas {
-            let mut racha_actual = Vec::with_capacity(n);
-            for asiento in self.asientos.iter().filter(|a| a.fila == fila) {
-                if asiento.esta_libre(ahora) {
-                    racha_actual.push(asiento.id);
-                    if racha_actual.len() == n {
-                        return Some(racha_actual);
-                    }
-                } else {
-                    racha_actual.clear();
-                }
-            }
+        if let Some(asientos) = self.buscar_racha(n, ahora) {
+            return Ok(Sugerencia {
+                asientos,
+                tipo: TipoSugerencia::Contigua,
+            });
         }
 
-        // Fallback: los primeros N asientos libres del recinto
-        let libres: Vec<u32> = self
+        let asientos: Vec<u32> = self
             .asientos
             .iter()
             .filter(|a| a.esta_libre(ahora))
             .map(|a| a.id)
             .take(n)
             .collect();
-
-        if libres.len() == n {
-            Some(libres)
+        if asientos.len() == n {
+            Ok(Sugerencia {
+                asientos,
+                tipo: TipoSugerencia::NoContigua,
+            })
         } else {
-            None
+            Err(ErrorReserva::SinDisponibilidad(n))
         }
     }
 
@@ -239,6 +242,31 @@ impl Evento {
             liberados += self.liberar_pedido(pedido)?;
         }
         Ok(liberados)
+    }
+
+    /// Primera racha de `n` asientos libres consecutivos de una misma fila, si existe.
+    ///
+    /// Recorre los asientos una sola vez (están ordenados por fila y columna) y
+    /// reinicia la racha al cambiar de fila o al encontrar un asiento ocupado.
+    fn buscar_racha(&self, n: usize, ahora: u64) -> Option<Vec<u32>> {
+        // Una racha nunca supera el total de asientos: evita reservar memoria de más con `n` enorme.
+        let mut racha = Vec::with_capacity(n.min(self.asientos.len()));
+        let mut fila_actual = 0;
+        for asiento in &self.asientos {
+            if asiento.fila != fila_actual {
+                racha.clear();
+                fila_actual = asiento.fila;
+            }
+            if asiento.esta_libre(ahora) {
+                racha.push(asiento.id);
+                if racha.len() == n {
+                    return Some(racha);
+                }
+            } else {
+                racha.clear();
+            }
+        }
+        None
     }
 
     /// Ordena los ids de una solicitud y rechaza las vacías o con asientos repetidos.

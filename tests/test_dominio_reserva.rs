@@ -7,10 +7,8 @@ const TTL: u64 = 1000;
 #[test]
 fn test_sugerir_asientos_contiguos_mismo_evento() {
     let evento = Evento::nuevo(1, "Boca vs River", 5, 10).expect("grilla válida");
-    let sugeridos = evento
-        .sugerir_asientos_contiguos(3, 0)
-        .expect("Debe sugerir 3");
-    assert_eq!(sugeridos, vec![1, 2, 3]);
+    let sugeridos = evento.sugerir_asientos(3, 0).expect("Debe sugerir 3");
+    assert_eq!(sugeridos.asientos, vec![1, 2, 3]);
 }
 
 #[test]
@@ -22,9 +20,9 @@ fn test_sugerir_asientos_contiguos_salto_fila() {
 
     // La fila 1 ya no tiene 3 contiguos. Pero la fila 2 (asientos 5..8) sí tiene 4 libres contiguos.
     let sugeridos = evento
-        .sugerir_asientos_contiguos(3, 0)
+        .sugerir_asientos(3, 0)
         .expect("Debe sugerir de la fila 2");
-    assert_eq!(sugeridos, vec![5, 6, 7]);
+    assert_eq!(sugeridos.asientos, vec![5, 6, 7]);
 }
 
 #[test]

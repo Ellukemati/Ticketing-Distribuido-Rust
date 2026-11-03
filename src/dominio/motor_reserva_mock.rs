@@ -77,8 +77,9 @@ impl MotorReserva for MotorReservaMock {
             .get(&evento_id)
             .ok_or_else(|| format!("Evento #{} no encontrado", evento_id))?;
         evento
-            .sugerir_asientos_contiguos(cantidad, AHORA_MOCK_MS)
-            .ok_or_else(|| format!("No hay {} asientos disponibles", cantidad))
+            .sugerir_asientos(cantidad, AHORA_MOCK_MS)
+            .map(|sugerencia| sugerencia.asientos)
+            .map_err(|error| error.to_string())
     }
 
     fn reservar_asientos(

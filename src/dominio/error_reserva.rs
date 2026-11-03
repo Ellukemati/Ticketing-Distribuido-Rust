@@ -10,6 +10,10 @@ pub enum ErrorReserva {
     DimensionInvalida,
     /// Se intentó reservar sin indicar ningún asiento.
     SolicitudVacia,
+    /// Se pidió una sugerencia de 0 asientos.
+    CantidadInvalida,
+    /// No hay suficientes asientos libres para la cantidad pedida.
+    SinDisponibilidad(usize),
     /// El asiento no existe en el evento.
     AsientoInexistente(u32),
     /// El mismo asiento figura más de una vez en la solicitud.
@@ -34,6 +38,10 @@ impl fmt::Display for ErrorReserva {
         match self {
             Self::DimensionInvalida => write!(f, "Dimensiones de evento inválidas"),
             Self::SolicitudVacia => write!(f, "La solicitud no incluye asientos"),
+            Self::CantidadInvalida => write!(f, "La cantidad de asientos debe ser al menos 1"),
+            Self::SinDisponibilidad(n) => {
+                write!(f, "No hay {} asientos disponibles", n)
+            }
             Self::AsientoInexistente(id) => {
                 write!(f, "El asiento #{} no existe en este evento", id)
             }

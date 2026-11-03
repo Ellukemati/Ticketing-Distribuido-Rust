@@ -355,15 +355,11 @@ fn s1_sugerir_trata_la_reserva_vencida_como_libre() {
     evento.reservar(1, &[2], 0, TTL).expect("reserva");
 
     // Reserva vigente: la fila 1 queda partida y se sugiere la fila 2.
-    assert_eq!(
-        evento.sugerir_asientos_contiguos(3, 999),
-        Some(vec![5, 6, 7])
-    );
+    let vigente = evento.sugerir_asientos(3, 999).expect("sugerencia");
+    assert_eq!(vigente.asientos, vec![5, 6, 7]);
     // Reserva vencida: el asiento 2 vuelve a contar y alcanza la fila 1.
-    assert_eq!(
-        evento.sugerir_asientos_contiguos(3, 1000),
-        Some(vec![1, 2, 3])
-    );
+    let vencida = evento.sugerir_asientos(3, 1000).expect("sugerencia");
+    assert_eq!(vencida.asientos, vec![1, 2, 3]);
 }
 
 #[test]
