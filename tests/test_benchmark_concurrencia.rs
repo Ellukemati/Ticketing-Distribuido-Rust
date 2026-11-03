@@ -153,6 +153,14 @@ fn comprobar_informe(informe: &InformeCorrida, config: &ConfiguracionCorrida) {
     assert!(informe.lat_p50_ns <= informe.lat_p95_ns);
     assert!(informe.lat_p95_ns <= informe.lat_p99_ns);
     assert!(informe.lat_p99_ns <= informe.lat_max_ns);
+    // En Linux se miden la CPU, los cambios de contexto y la memoria de la ventana.
+    #[cfg(target_os = "linux")]
+    {
+        assert!(informe.cpu_ventana_ms.is_some_and(|cpu| cpu > 0.0));
+        assert!(informe.ctx_voluntarios_ventana.is_some());
+        assert!(informe.ctx_involuntarios_ventana.is_some());
+        assert!(informe.rss_pico_ventana_kb.is_some_and(|kb| kb > 0));
+    }
 }
 
 #[test]
