@@ -24,3 +24,6 @@ path = "src/bin/mock_mail.rs"
 name = "benchmark_protocolo"
 path = "src/bin/benchmark_protocolo.rs"
 
+[[bin]]
+name = "benchmark_concurrencia"
+path = "src/bin/benchmark_concurrencia.rs"
