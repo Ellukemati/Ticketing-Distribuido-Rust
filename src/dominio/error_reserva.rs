@@ -32,6 +32,8 @@ pub enum ErrorReserva {
     ReservaNoVigente(PedidoId),
     /// Un lock quedó envenenado porque otro hilo entró en pánico con el estado tomado.
     LockEnvenenado,
+    /// El hilo que atiende el evento dejó de responder (por ejemplo, porque entró en pánico).
+    CanalCerrado,
     /// Invariante rota: el índice interno referencia un asiento que no existe.
     AsientoInconsistente(u32),
     /// Invariante rota: el índice de un pedido no concuerda con el estado de sus asientos.
@@ -48,6 +50,7 @@ impl fmt::Display for ErrorReserva {
                 f,
                 "Estado interno del motor inconsistente (lock envenenado)"
             ),
+            Self::CanalCerrado => write!(f, "El hilo que atiende el evento dejó de responder"),
             Self::CantidadInvalida => write!(f, "La cantidad de asientos debe ser al menos 1"),
             Self::SinDisponibilidad(n) => {
                 write!(f, "No hay {} asientos disponibles", n)
