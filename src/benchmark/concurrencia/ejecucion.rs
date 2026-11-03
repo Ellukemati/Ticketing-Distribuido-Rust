@@ -5,10 +5,13 @@
 //! libera, los eventos no se agotan y la carga no cambia a lo largo de la corrida.
 
 use super::azar::Azar;
+use super::barreras::Barreras;
 use super::configuracion_corrida::ConfiguracionCorrida;
 use super::confirmacion::Confirmacion;
+use super::consumo_ventana::ConsumoVentana;
 use super::error_benchmark::ErrorBenchmark;
 use super::informe_corrida::InformeCorrida;
+use super::muestra_recursos::MuestraRecursos;
 use super::plan_de_carga::PlanDeCarga;
 use super::resultado_hilo::ResultadoHilo;
 use super::servicio::Servicio;
@@ -22,7 +25,7 @@ use crate::constantes::{
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
 use crate::dominio::ticket::Ticket;
-use std::sync::Barrier;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::thread;
 use std::time::Instant;
 
@@ -62,13 +65,13 @@ fn correr<S: Servicio + Send>(
 
     let semilla = config.semilla;
     let presupuesto = config.llamadas.div_ceil(servicios.len());
-    let barrera = Barrier::new(servicios.len() + 1);
-    let (resultados, duracion) = thread::scope(|s| {
+    let barreras = Barreras::nuevo(servicios.len() + 1);
+    let (resultados, duracion, consumo) = thread::scope(|s| {
         let manejadores: Vec<_> = servicios
             .iter_mut()
             .enumerate()
             .map(|(hilo, servicio)| {
-                let (barrera, preventa) = (&barrera, preventa.as_slice());
+                let (barreras, preventa) = (&barreras, preventa.as_slice());
                 s.spawn(move || {
                     ejecutar_hilo(
                         servicio,
@@ -77,22 +80,40 @@ fn correr<S: Servicio + Send>(
                         hilo,
                         presupuesto,
                         semilla,
-                        barrera,
+                        barreras,
                     )
                 })
             })
             .collect();
 
-        // La ventana medida empieza cuando todos los hilos están listos y termina al último.
-        barrera.wait();
+        // La ventana medida va de que todos están listos a que el último termina. Las
+        // muestras de recursos se toman con todos los hilos de carga todavía vivos.
+        MuestraRecursos::reiniciar_pico_rss();
+        let antes = MuestraRecursos::tomar();
+        barreras.inicio.wait();
         let inicio = Instant::now();
+        barreras.fin.wait();
+        let duracion = inicio.elapsed();
+        let despues = MuestraRecursos::tomar();
+        let consumo = ConsumoVentana::entre(
+            antes.as_ref(),
+            despues.as_ref(),
+            MuestraRecursos::pico_rss_kb(),
+        );
+        barreras.salida.wait();
+
         let mut resultados = Vec::with_capacity(manejadores.len());
         for manejador in manejadores {
-            resultados.push(manejador.join().map_err(|_| {
-                ErrorBenchmark::CorridaInvalida("un hilo de carga entró en pánico".to_owned())
-            })?);
+            match manejador.join() {
+                Ok(Some(resultado)) => resultados.push(resultado),
+                _ => {
+                    return Err(ErrorBenchmark::CorridaInvalida(
+                        "un hilo de carga entró en pánico".to_owned(),
+                    ))
+                }
+            }
         }
-        Ok::<_, ErrorBenchmark>((resultados, inicio.elapsed()))
+        Ok::<_, ErrorBenchmark>((resultados, duracion, consumo))
     })?;
 
     verificar_que_no_se_agoto(&resultados)?;
@@ -104,6 +125,7 @@ fn correr<S: Servicio + Send>(
         duracion,
         &resultados,
         preventa.len(),
+        &consumo,
     ))
 }
 
@@ -129,7 +151,10 @@ fn preventa<S: Servicio>(
     Ok(tickets)
 }
 
-/// Cuerpo de un hilo de carga: repite el ciclo hasta completar su presupuesto de llamadas.
+/// Un hilo de carga: espera el inicio, carga, y espera la salida sin terminar antes de tiempo.
+///
+/// Devuelve `None` si la carga entró en pánico. Se atrapa el pánico para que el hilo igual
+/// llegue a las barreras: si no, el principal se quedaría esperándolo para siempre.
 fn ejecutar_hilo<S: Servicio>(
     servicio: &mut S,
     plan: &PlanDeCarga,
@@ -137,14 +162,31 @@ fn ejecutar_hilo<S: Servicio>(
     hilo: usize,
     presupuesto: usize,
     semilla: u64,
-    barrera: &Barrier,
+    barreras: &Barreras,
+) -> Option<ResultadoHilo> {
+    barreras.inicio.wait();
+    let resultado = catch_unwind(AssertUnwindSafe(|| {
+        cargar(servicio, plan, preventa, hilo, presupuesto, semilla)
+    }));
+    barreras.fin.wait();
+    barreras.salida.wait();
+    resultado.ok()
+}
+
+/// Cuerpo de la carga: repite el ciclo hasta completar el presupuesto de llamadas del hilo.
+fn cargar<S: Servicio>(
+    servicio: &mut S,
+    plan: &PlanDeCarga,
+    preventa: &[Ticket],
+    hilo: usize,
+    presupuesto: usize,
+    semilla: u64,
 ) -> ResultadoHilo {
     let mut azar = Azar::nuevo(semilla ^ (hilo as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut registro = ResultadoHilo::con_capacidad(presupuesto + BENCH_LLAMADAS_POR_CICLO);
     let capacidad = plan.capacidad();
     let mut contador = 0u64;
 
-    barrera.wait();
     while registro.latencias_ns.len() < presupuesto {
         let evento = plan.evento_al_azar(&mut azar);
 

@@ -1,6 +1,7 @@
 //! Resultado de una corrida, en una línea de CSV.
 
 use super::configuracion_corrida::ConfiguracionCorrida;
+use super::consumo_ventana::ConsumoVentana;
 use super::resultado_hilo::ResultadoHilo;
 use crate::constantes::{PERCENTIL_50, PERCENTIL_95, PERCENTIL_99};
 use std::time::Duration;
@@ -52,6 +53,14 @@ pub struct InformeCorrida {
     pub tickets: usize,
     /// Tickets que entraron al validarlos.
     pub ingresos_ok: usize,
+    /// CPU consumida por todos los hilos durante la ventana, en milisegundos.
+    pub cpu_ventana_ms: Option<f64>,
+    /// Cambios de contexto voluntarios durante la ventana.
+    pub ctx_voluntarios_ventana: Option<u64>,
+    /// Cambios de contexto involuntarios durante la ventana.
+    pub ctx_involuntarios_ventana: Option<u64>,
+    /// Pico de memoria residente durante la ventana, en KiB (incluye los datos ya cargados).
+    pub rss_pico_ventana_kb: Option<u64>,
 }
 
 impl InformeCorrida {
@@ -61,6 +70,7 @@ impl InformeCorrida {
         duracion: Duration,
         resultados: &[ResultadoHilo],
         tickets_de_preventa: usize,
+        consumo: &ConsumoVentana,
     ) -> Self {
         let mut latencias: Vec<u64> = resultados
             .iter()
@@ -107,6 +117,10 @@ impl InformeCorrida {
             confirmaciones,
             tickets: tickets_de_preventa + tickets_confirmados,
             ingresos_ok: resultados.iter().map(|r| r.ingresos.len()).sum(),
+            cpu_ventana_ms: consumo.cpu_ms,
+            ctx_voluntarios_ventana: consumo.cambios_voluntarios,
+            ctx_involuntarios_ventana: consumo.cambios_involuntarios,
+            rss_pico_ventana_kb: consumo.rss_pico_kb,
         }
     }
 
@@ -115,13 +129,14 @@ impl InformeCorrida {
         "variante,escenario,hilos,llamadas_objetivo,semilla,llamadas,duracion_s,\
          throughput_ops_s,lat_promedio_ns,lat_p50_ns,lat_p95_ns,lat_p99_ns,lat_max_ns,\
          reservas_ok,conflictos,sin_disponibilidad,liberaciones,confirmaciones,tickets,\
-         ingresos_ok"
+         ingresos_ok,cpu_ventana_ms,ctx_voluntarios_ventana,ctx_involuntarios_ventana,\
+         rss_pico_ventana_kb"
     }
 
     /// Una línea de CSV, sin saltos de línea, con las columnas de `encabezado_csv`.
     pub fn a_csv(&self) -> String {
         format!(
-            "{},{},{},{},{},{},{:.6},{:.2},{:.1},{},{},{},{},{},{},{},{},{},{},{}",
+            "{},{},{},{},{},{},{:.6},{:.2},{:.1},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.variante,
             self.escenario,
             self.hilos,
@@ -142,8 +157,19 @@ impl InformeCorrida {
             self.confirmaciones,
             self.tickets,
             self.ingresos_ok,
+            self.cpu_ventana_ms
+                .map(|ms| format!("{ms:.3}"))
+                .unwrap_or_default(),
+            texto(self.ctx_voluntarios_ventana),
+            texto(self.ctx_involuntarios_ventana),
+            texto(self.rss_pico_ventana_kb),
         )
     }
+}
+
+/// Un dato opcional como texto de CSV: vacío si no se pudo medir.
+fn texto(valor: Option<u64>) -> String {
+    valor.map(|v| v.to_string()).unwrap_or_default()
 }
 
 /// Valor del percentil `p` (entre 0 y 1) de una lista ya ordenada; 0 si está vacía.
