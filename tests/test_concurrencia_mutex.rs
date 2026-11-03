@@ -81,7 +81,7 @@ fn k7_eventos_independientes() {
 }
 
 #[test]
-fn c1_un_evento_inexistente_se_rechaza_en_todas_las_operaciones() {
+fn cat1_un_evento_inexistente_se_rechaza_en_todas_las_operaciones() {
     let motor = motor();
     let error = ErrorReserva::EventoInexistente(EVENTO_INEXISTENTE);
 
@@ -111,7 +111,7 @@ fn c1_un_evento_inexistente_se_rechaza_en_todas_las_operaciones() {
 }
 
 #[test]
-fn c2_un_ticket_solo_vale_en_su_evento() {
+fn cat2_un_ticket_solo_vale_en_su_evento() {
     let motor = motor();
     motor
         .reservar_asientos(EVENTO, &[1], 1, 0)
