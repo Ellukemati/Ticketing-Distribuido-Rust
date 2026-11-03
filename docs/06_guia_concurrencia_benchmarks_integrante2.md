@@ -1,5 +1,19 @@
 # Guía de Concurrencia y Benchmarking: Parte 2 (Integrante 2)
 
+> [!WARNING]
+> **Documento parcialmente reemplazado.** Esta guía es anterior al modelo de
+> dominio definido en [08_reglas_dominio.md](08_reglas_dominio.md) y ya no es
+> la referencia. Diferencias con lo implementado:
+>
+> - La firma del trait `MotorReserva` de la sección 0 es la vieja. La vigente
+>   está en `src/dominio/motor_reserva.rs` (con `ahora`, `PedidoId`,
+>   `confirmar_reserva`, `liberar_reserva` y `ErrorReserva`).
+> - Las variantes se implementan solo con `std`: `Mutex`, hilo dueño con
+>   `mpsc` y `RwLock`, más una referencia de un solo hilo. No se usan `tokio`
+>   ni `actix` (Motor C queda descartado por ahora).
+> - Las cargas y métricas de la sección 3 siguen siendo una referencia útil
+>   para el benchmark.
+
 > [!NOTE]
 > **Rol / Asignación:** Integrante 2  
 > **Objetivo:** Implementar los 3 motores de concurrencia bajo el trait común
