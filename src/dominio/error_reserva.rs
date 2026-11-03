@@ -1,0 +1,71 @@
+//! Errores propios del dominio de reservas.
+
+use crate::dominio::PedidoId;
+use std::fmt;
+
+/// Motivos por los que una operación sobre un evento puede ser rechazada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorReserva {
+    /// La grilla pedida no tiene filas o columnas, o su tamaño no entra en `u32`.
+    DimensionInvalida,
+    /// Se intentó reservar sin indicar ningún asiento.
+    SolicitudVacia,
+    /// El asiento no existe en el evento.
+    AsientoInexistente(u32),
+    /// El mismo asiento figura más de una vez en la solicitud.
+    AsientosDuplicados(u32),
+    /// El asiento está reservado (y vigente) o vendido.
+    AsientoNoDisponible(u32),
+    /// El pedido ya tiene una reserva vigente sobre otro conjunto de asientos.
+    PedidoConOtroConjunto(PedidoId),
+    /// El pedido ya fue confirmado, por lo que no admite reservar ni liberar.
+    PedidoYaConfirmado(PedidoId),
+    /// El pedido no tiene una reserva a su nombre (nunca existió, venció y fue
+    /// desalojada, o fue liberada).
+    ReservaNoVigente(PedidoId),
+    /// Invariante rota: el índice interno referencia un asiento que no existe.
+    AsientoInconsistente(u32),
+    /// Invariante rota: el índice de un pedido no concuerda con el estado de sus asientos.
+    PedidoInconsistente(PedidoId),
+}
+
+impl fmt::Display for ErrorReserva {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DimensionInvalida => write!(f, "Dimensiones de evento inválidas"),
+            Self::SolicitudVacia => write!(f, "La solicitud no incluye asientos"),
+            Self::AsientoInexistente(id) => {
+                write!(f, "El asiento #{} no existe en este evento", id)
+            }
+            Self::AsientosDuplicados(id) => {
+                write!(f, "El asiento #{} está repetido en la solicitud", id)
+            }
+            Self::AsientoNoDisponible(id) => {
+                write!(f, "El asiento #{} ya no se encuentra libre", id)
+            }
+            Self::PedidoConOtroConjunto(pedido) => write!(
+                f,
+                "El pedido {} ya reservó un conjunto distinto de asientos",
+                pedido
+            ),
+            Self::PedidoYaConfirmado(pedido) => {
+                write!(f, "El pedido {} ya fue confirmado", pedido)
+            }
+            Self::ReservaNoVigente(pedido) => {
+                write!(f, "El pedido {} no tiene una reserva vigente", pedido)
+            }
+            Self::AsientoInconsistente(id) => write!(
+                f,
+                "Estado inconsistente: el índice referencia el asiento #{}, que no existe",
+                id
+            ),
+            Self::PedidoInconsistente(pedido) => write!(
+                f,
+                "Estado inconsistente: el índice del pedido {} no concuerda con sus asientos",
+                pedido
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ErrorReserva {}

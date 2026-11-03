@@ -2,29 +2,27 @@
 
 use tp_besteffort::dominio::{Evento, MotorReserva, MotorReservaMock};
 
+const TTL: u64 = 1000;
+
 #[test]
 fn test_sugerir_asientos_contiguos_mismo_evento() {
-    let evento = Evento::nuevo(1, "Boca vs River", 5, 10);
+    let evento = Evento::nuevo(1, "Boca vs River", 5, 10).expect("grilla válida");
     let sugeridos = evento
-        .sugerir_asientos_contiguos(3)
+        .sugerir_asientos_contiguos(3, 0)
         .expect("Debe sugerir 3");
     assert_eq!(sugeridos, vec![1, 2, 3]);
 }
 
 #[test]
 fn test_sugerir_asientos_contiguos_salto_fila() {
-    let mut evento = Evento::nuevo(1, "Final Libertadores", 2, 4);
-    // Ocupamos el asiento 2 y 3 de la fila 1 (asientos 1..4)
-    evento.asientos[1].estado = tp_besteffort::dominio::EstadoAsiento::Vendido {
-        ticket_id: "T1".into(),
-    };
-    evento.asientos[2].estado = tp_besteffort::dominio::EstadoAsiento::Vendido {
-        ticket_id: "T2".into(),
-    };
+    let mut evento = Evento::nuevo(1, "Final Libertadores", 2, 4).expect("grilla válida");
+    // Vendemos los asientos 2 y 3 de la fila 1 (asientos 1..4)
+    evento.reservar(1, &[2, 3], 0, TTL).expect("reserva");
+    evento.confirmar(1).expect("confirmación");
 
     // La fila 1 ya no tiene 3 contiguos. Pero la fila 2 (asientos 5..8) sí tiene 4 libres contiguos.
     let sugeridos = evento
-        .sugerir_asientos_contiguos(3)
+        .sugerir_asientos_contiguos(3, 0)
         .expect("Debe sugerir de la fila 2");
     assert_eq!(sugeridos, vec![5, 6, 7]);
 }

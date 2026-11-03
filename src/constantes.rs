@@ -94,3 +94,8 @@ pub const EVENTO_DEFAULT_FILAS: u32 = 10;
 
 /// Cantidad de asientos por fila en el estadio del mock de referencia.
 pub const EVENTO_DEFAULT_ASIENTOS_POR_FILA: u32 = 20;
+
+/// Tiempo de vida por omisión de una reserva sin confirmar (en milisegundos).
+///
+/// Equivale a `ttl_reserva_segundos = 120` de `config.ini`.
+pub const TTL_RESERVA_MS_DEFAULT: u64 = 120_000;
