@@ -61,6 +61,55 @@ fila 2) con los asientos 1, 2, 3, 6, 7 y 8 ocupados, quedan libres el 4 y el 5.
 Pedir 2 asientos devuelve `[4, 5]` como `NoContigua`, porque están en filas
 distintas.
 
+## Interfaz `MotorReserva`
+
+Contrato que comparten todas las variantes de sincronización. Todos los
+métodos reciben `&self` y devuelven `Result<_, ErrorReserva>`.
+
+| Método | Qué hace |
+| :--- | :--- |
+| `sugerir_asientos(evento, cantidad, ahora)` | Propone asientos sin reservar. Devuelve `Sugerencia`. |
+| `reservar_asientos(evento, asientos, pedido, ahora)` | Reserva todo o nada. Idempotente por `pedido`. |
+| `confirmar_reserva(evento, pedido)` | Vende los asientos y emite un ticket por asiento. Idempotente. |
+| `liberar_reserva(evento, pedido)` | Devuelve los asientos a `Libre`. Falla si el pedido ya se confirmó. |
+| `validar_ingreso(evento, ticket, molinete)` | Consume el ticket. Devuelve `false` si no existe, es de otro evento o ya se usó. |
+
+- **Pedido:** `PedidoId` es un `u64` que asigna quien invoca al motor (el
+  servidor). Es la clave de la idempotencia.
+- **Tiempo:** `ahora` es un instante en milisegundos que provee el servidor; el
+  motor nunca lee el reloj. El TTL de las reservas es `TTL_RESERVA_MS_DEFAULT`
+  (120 000 ms).
+- **Confirmar no recibe `ahora`:** el vencimiento es perezoso, así que alcanza
+  con que los asientos sigan a nombre del pedido.
+
+### Orden del `ahora`
+
+El servidor toma `ahora` antes de invocar al motor y lo hace desde varios hilos,
+así que dos llamadas pueden llegar al motor con `ahora` desordenado: el hilo A
+mide `t1`, el hilo B mide `t2 > t1`, pero B toma primero el lock del evento. El
+motor no exige que `ahora` sea creciente ni lo corrige.
+
+- **Qué se mantiene:** nunca se asigna un asiento a dos pedidos ni se vende más
+  de la capacidad. Esas garantías salen del estado de los asientos (`Vendido`
+  es terminal y un asiento ocupado se rechaza), no del reloj.
+- **Qué depende de `ahora`:** solo si una reserva se considera vencida
+  (`vence <= ahora`). Con un `ahora` atrasado una reserva puede verse vigente un
+  poco más de lo debido, y con uno adelantado puede desalojarse un poco antes.
+  El error está acotado por la demora entre que el servidor mide el tiempo y
+  que el motor toma el lock.
+- **Reserva más corta que el TTL:** como `vence` se calcula con el `ahora` de
+  quien reserva, la reserva dura realmente el TTL menos esa demora.
+- **Qué no se garantiza:** que dos llamadas concurrentes se ordenen por `ahora`.
+  Si hiciera falta, una opción es que el evento recuerde el mayor `ahora` visto
+  y use ese valor como piso; hoy no está implementado.
+
+### Tickets
+
+El `ticket_id` se deriva de `(evento, asiento, pedido)` con el formato
+`EV{evento}-S{asiento}-P{pedido}`. Al ser determinista, reconfirmar un pedido
+devuelve los mismos tickets, y el motor conserva el ticket ya emitido para no
+volver a habilitar uno que ya se usó.
+
 ## Decisiones abiertas
 
 - **Fallback:** hoy es la opción B (primeros `N` libres). La alternativa es

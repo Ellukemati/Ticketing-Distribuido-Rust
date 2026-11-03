@@ -84,13 +84,18 @@ fn test_entidades_dominio_auxiliares() {
     assert_eq!(ticket.ticket_id, "TK-001");
     assert_eq!(ticket.evento_id, 1);
     assert_eq!(ticket.asiento_id, 1);
-    assert_eq!(ticket.cliente_id, 42);
+    assert_eq!(ticket.pedido_id, 42);
+    assert!(!ticket.usado);
 
-    let res_exito = ResultadoReserva::exitoso("TX-99", vec![ticket]);
-    assert!(res_exito.exito);
-    assert_eq!(res_exito.tickets.len(), 1);
+    let emitido = Ticket::emitir(1, 7, 42);
+    assert_eq!(emitido.ticket_id, "EV1-S7-P42");
+    assert_eq!(emitido.asiento_id, 7);
 
-    let res_fallo = ResultadoReserva::fallo("Asientos no disponibles");
-    assert!(!res_fallo.exito);
-    assert_eq!(res_fallo.mensaje_error, "Asientos no disponibles");
+    let resultado = ResultadoReserva {
+        pedido: 42,
+        evento_id: 1,
+        asientos: vec![7, 8],
+        vence: 1000,
+    };
+    assert_eq!(resultado.asientos.len(), 2);
 }

@@ -1,28 +1,64 @@
 //! Contrato y abstracción agnóstica para los motores de concurrencia de reservas.
 
+use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::sugerencia::Sugerencia;
+use crate::dominio::ticket::Ticket;
+use crate::dominio::PedidoId;
 
 /// Interfaz común que desacopla la sincronización interna del transporte de red y de los clientes.
 ///
 /// Permite intercambiar libremente las implementaciones subyacentes
-/// (Mutex, Canales Tokio/MPSC, o Actores Actix) sin alterar la capa de sockets ni los protocolos.
+/// (`Mutex`, `RwLock` o un hilo dueño del estado con canales `mpsc`) sin alterar
+/// la capa de sockets ni los protocolos.
+///
+/// La compra es en dos fases: [`reservar_asientos`](MotorReserva::reservar_asientos)
+/// retiene los asientos a nombre de un pedido hasta que vence el TTL, y
+/// [`confirmar_reserva`](MotorReserva::confirmar_reserva) los vende una vez cobrado el pago
+/// (o [`liberar_reserva`](MotorReserva::liberar_reserva) los devuelve si el pago falla).
+/// El tiempo (`ahora`, en milisegundos) lo pasa quien invoca, de modo que los
+/// vencimientos pueden probarse sin esperar.
 pub trait MotorReserva: Send + Sync {
-    /// Intenta sugerir `cantidad` asientos libres contiguos para un evento.
-    fn sugerir_asientos(&self, evento_id: u32, cantidad: usize) -> Result<Vec<u32>, String>;
+    /// Propone `cantidad` asientos libres, idealmente contiguos, sin reservarlos.
+    fn sugerir_asientos(
+        &self,
+        evento_id: u32,
+        cantidad: usize,
+        ahora: u64,
+    ) -> Result<Sugerencia, ErrorReserva>;
 
-    /// Ejecuta la reserva atómica de los asientos especificados para un cliente.
+    /// Reserva de forma atómica (todo o nada) los asientos para el `pedido`.
+    ///
+    /// Es idempotente por `pedido`: repetir la misma solicitud devuelve el mismo resultado.
     fn reservar_asientos(
         &self,
         evento_id: u32,
         asientos: &[u32],
-        cliente_id: u32,
-    ) -> Result<ResultadoReserva, String>;
+        pedido: PedidoId,
+        ahora: u64,
+    ) -> Result<ResultadoReserva, ErrorReserva>;
+
+    /// Confirma la compra del `pedido` y emite un ticket por asiento.
+    ///
+    /// Es idempotente: confirmar de nuevo devuelve los mismos tickets.
+    fn confirmar_reserva(
+        &self,
+        evento_id: u32,
+        pedido: PedidoId,
+    ) -> Result<Vec<Ticket>, ErrorReserva>;
+
+    /// Libera la reserva del `pedido`, por ejemplo si el pago fue rechazado.
+    ///
+    /// Es idempotente, pero falla si el pedido ya fue confirmado.
+    fn liberar_reserva(&self, evento_id: u32, pedido: PedidoId) -> Result<(), ErrorReserva>;
 
     /// Valida un ticket en molinete y lo consume atómicamente evitando reingresos.
+    ///
+    /// Devuelve `false` si el ticket no existe, es de otro evento o ya se usó.
     fn validar_ingreso(
         &self,
         evento_id: u32,
         ticket_id: &str,
         molinete_id: u32,
-    ) -> Result<bool, String>;
+    ) -> Result<bool, ErrorReserva>;
 }

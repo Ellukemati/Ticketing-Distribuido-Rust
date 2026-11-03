@@ -2,12 +2,15 @@
 
 use crate::dominio::PedidoId;
 use std::fmt;
+use std::sync::PoisonError;
 
 /// Motivos por los que una operación sobre un evento puede ser rechazada.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorReserva {
     /// La grilla pedida no tiene filas o columnas, o su tamaño no entra en `u32`.
     DimensionInvalida,
+    /// El evento no figura en el catálogo del motor.
+    EventoInexistente(u32),
     /// Se intentó reservar sin indicar ningún asiento.
     SolicitudVacia,
     /// Se pidió una sugerencia de 0 asientos.
@@ -27,6 +30,8 @@ pub enum ErrorReserva {
     /// El pedido no tiene una reserva a su nombre (nunca existió, venció y fue
     /// desalojada, o fue liberada).
     ReservaNoVigente(PedidoId),
+    /// Un lock quedó envenenado porque otro hilo entró en pánico con el estado tomado.
+    LockEnvenenado,
     /// Invariante rota: el índice interno referencia un asiento que no existe.
     AsientoInconsistente(u32),
     /// Invariante rota: el índice de un pedido no concuerda con el estado de sus asientos.
@@ -37,7 +42,12 @@ impl fmt::Display for ErrorReserva {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DimensionInvalida => write!(f, "Dimensiones de evento inválidas"),
+            Self::EventoInexistente(id) => write!(f, "El evento #{} no existe", id),
             Self::SolicitudVacia => write!(f, "La solicitud no incluye asientos"),
+            Self::LockEnvenenado => write!(
+                f,
+                "Estado interno del motor inconsistente (lock envenenado)"
+            ),
             Self::CantidadInvalida => write!(f, "La cantidad de asientos debe ser al menos 1"),
             Self::SinDisponibilidad(n) => {
                 write!(f, "No hay {} asientos disponibles", n)
@@ -77,3 +87,10 @@ impl fmt::Display for ErrorReserva {
 }
 
 impl std::error::Error for ErrorReserva {}
+
+/// Permite propagar con `?` un lock envenenado, sea cual sea el dato que protegía.
+impl<T> From<PoisonError<T>> for ErrorReserva {
+    fn from(_: PoisonError<T>) -> Self {
+        Self::LockEnvenenado
+    }
+}

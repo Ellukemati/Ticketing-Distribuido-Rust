@@ -30,19 +30,21 @@ fn test_reserva_y_validacion_molinete_mock() {
     let motor = MotorReservaMock::nuevo();
 
     // 1. Sugerir 2 asientos
-    let sugeridos = motor.sugerir_asientos(1, 2).expect("Debe sugerir");
-    assert_eq!(sugeridos.len(), 2);
+    let sugerencia = motor.sugerir_asientos(1, 2, 0).expect("Debe sugerir");
+    assert_eq!(sugerencia.asientos.len(), 2);
 
     // 2. Reservar asientos sugeridos
-    let res = motor
-        .reservar_asientos(1, &sugeridos, 42)
+    let reserva = motor
+        .reservar_asientos(1, &sugerencia.asientos, 42, 0)
         .expect("Reserva OK");
-    assert!(res.exito);
-    assert_eq!(res.tickets.len(), 2);
+    assert_eq!(reserva.asientos, sugerencia.asientos);
 
-    let ticket1 = &res.tickets[0];
+    // 3. Confirmar la compra: un ticket por asiento
+    let tickets = motor.confirmar_reserva(1, 42).expect("Confirmación OK");
+    assert_eq!(tickets.len(), 2);
+    let ticket1 = &tickets[0];
 
-    // 3. Primer ingreso en molinete: debe ser autorizado
+    // 4. Primer ingreso en molinete: debe ser autorizado
     let ingreso_ok = motor
         .validar_ingreso(1, &ticket1.ticket_id, 1)
         .expect("Molinete");
@@ -51,7 +53,7 @@ fn test_reserva_y_validacion_molinete_mock() {
         "El primer ingreso con ticket válido debe autorizarse"
     );
 
-    // 4. Segundo ingreso con el mismo ticket (fraude): debe ser rechazado
+    // 5. Segundo ingreso con el mismo ticket (fraude): debe ser rechazado
     let ingreso_duplicado = motor
         .validar_ingreso(1, &ticket1.ticket_id, 1)
         .expect("Molinete");
