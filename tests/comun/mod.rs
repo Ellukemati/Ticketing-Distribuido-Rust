@@ -33,7 +33,8 @@ const LIMITE_DE_TIEMPO: Duration = Duration::from_secs(30);
 /// Ejecuta `prueba` sobre `motor` en otro hilo y falla si tarda más de [`LIMITE_DE_TIEMPO`].
 ///
 /// Un deadlock no hace fallar un test: lo deja colgado. Con este límite se convierte en un
-/// fallo con mensaje. Si la prueba entra en pánico, el pánico se propaga a quien llama.
+/// fallo con mensaje. El límite cubre también el `Drop` del motor, que se ejecuta antes del
+/// aviso de fin. Si la prueba entra en pánico, el pánico se propaga a quien llama.
 pub fn con_limite<M, F>(motor: Arc<M>, prueba: F)
 where
     M: MotorReserva + 'static,
@@ -52,6 +53,9 @@ where
     let (fin, espera) = mpsc::channel();
     let hilo = thread::spawn(move || {
         prueba(motor.as_ref());
+        // Se suelta el motor antes de avisar, para que el límite también cubra su `Drop`
+        // (por ejemplo, el `join` de los hilos dueños de `MotorMpsc`).
+        drop(motor);
         // Si nadie espera ya el aviso, el test ya falló por tiempo.
         let _ = fin.send(());
     });
