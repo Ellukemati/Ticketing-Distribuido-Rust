@@ -4,6 +4,7 @@ pub mod concurrencia;
 pub mod configuracion_benchmark;
 pub mod reporte_comparativo;
 pub mod resultado_benchmark;
+pub mod resumen;
 pub mod runner_benchmark;
 
 pub use configuracion_benchmark::ConfiguracionBenchmark;
