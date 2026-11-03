@@ -99,7 +99,7 @@ Son predicciones antes de medir. Si los resultados las contradicen, se documenta
 
 1. **H1.** Con un evento caliente y secciones críticas cortas, `MotorMutex` rinde igual o mejor que `MotorMpsc`: los dos cambios de contexto por operación del canal cuestan más que esperar un lock.
 2. **H2.** `MotorMpsc` tiene la mejor cola de latencia (p99) bajo contención extrema por su orden FIFO, aunque su mediana (p50) sea peor.
-3. **H3.** `MotorMpsc` usa más memoria bajo sobrecarga por su cola sin límite; `MotorMutex` mantiene una memoria estable.
+3. **H3.** `MotorMpsc` usa más memoria bajo sobrecarga por su cola sin límite; `MotorMutex` mantiene una memoria estable. El benchmark actual no la puede validar: la carga es de lazo cerrado (cada hilo espera su respuesta antes de pedir otra cosa), así que la cola nunca tiene más mensajes que hilos. La diferencia de memoria que se observe vendrá de los hilos dueños y de los canales, no de una cola que crece.
 4. **H4.** Con muchos eventos repartidos, ambas escalan con la cantidad de núcleos; el mock actual no, por su lock global.
 
 ## 7. Alternativas descartadas o postergadas
@@ -135,11 +135,11 @@ Son predicciones antes de medir. Si los resultados las contradicen, se documenta
 **Métricas:**
 
 - Throughput (ops/s) y latencia promedio, p50, p95 y p99 con `RunnerBenchmark`.
-- Memoria pico, `% CPU` y cambios de contexto con `/usr/bin/time -v`, un proceso por variante y escenario.
+- CPU, cambios de contexto y memoria pico de la ventana medida, leídos de `/proc` dentro del proceso (CPU por hilo con `schedstat`, sin contar al hilo que mide). `/usr/bin/time -v` mide el proceso completo, con la preparación y la verificación, y se guarda aparte como contraste. Cada combinación es un proceso por repetición, orquestado por `scripts/correr_benchmark_concurrencia.sh`.
 - Complejidad del código: líneas por archivo, cantidad de primitivas de sincronización y de sitios con `lock()` o `send()`, y una valoración escrita de qué hay que razonar para convencerse de que es correcta.
 - Invariantes al final de cada corrida: tickets entregados menores o iguales a la capacidad y ningún asiento en dos tickets.
 
-**Limitación conocida de `RunnerBenchmark`:** su closure es `Fn() -> usize` sin índice de hilo ni de operación, así que cada operación necesita un identificador de pedido propio (un contador atómico). Tampoco mide CPU ni memoria, por eso se usa `/usr/bin/time -v`.
+**Por qué no se usa `RunnerBenchmark`:** su closure es `Fn() -> usize` sin estado por hilo ni identificador de pedido propio, no mide CPU ni memoria, y `ResultadoBenchmark` trunca las latencias a microsegundos enteros, que es más que lo que dura una llamada. El benchmark de concurrencia tiene su propio driver y calcula los percentiles en nanosegundos con las mismas constantes.
 
 ## 10. Archivos previstos
 
