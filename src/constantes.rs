@@ -22,9 +22,27 @@ pub const HOST_LOCAL_LOOPBACK: &str = "127.0.0.1";
 /// Longitud en bytes del encabezado de tamaño (length-prefix) en tramas binarias.
 pub const TAMANIO_HEADER_LONGITUD_BYTES: usize = 4;
 
+/// Puerto TCP por defecto en el que el nodo backend atiende a clientes externos.
+pub const PUERTO_NODO_BACKEND_DEFAULT: u16 = 8080;
+
+/// Puerto TCP por defecto reservado para la comunicación interna entre nodos.
+pub const PUERTO_CLUSTER_DEFAULT: u16 = 8081;
+
+/// Cantidad predeterminada de workers para el servidor bloqueante con ThreadPool.
+pub const CAPACIDAD_THREAD_POOL_DEFAULT: usize = 16;
+
+/// Duración predeterminada, en segundos, de una reserva temporal antes de vencer.
+pub const TTL_RESERVA_SEGUNDOS_DEFAULT: u64 = 120;
+
+/// Tamaño máximo, en bytes, de una línea NDJSON recibida por el nodo backend.
+pub const MAX_BYTES_LINEA_SOLICITUD: usize = 64 * 1024;
+
 // ============================================================================
 // Rutas de Archivos y Logs por Defecto
 // ============================================================================
+
+/// Ruta predeterminada del archivo INI de configuración del sistema.
+pub const RUTA_CONFIGURACION_DEFAULT: &str = "config.ini";
 
 /// Ruta predeterminada del log de transacciones para el proceso batch mensual de pagos.
 pub const RUTA_LOG_PAGOS_DEFAULT: &str = "logs/pagos_mes.jsonl";

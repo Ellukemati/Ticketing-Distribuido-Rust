@@ -1,0 +1,308 @@
+//! Configuración del listener TCP del nodo backend.
+
+use crate::cluster::nodo_par::NodoPar;
+use crate::constantes::{
+    CAPACIDAD_THREAD_POOL_DEFAULT, PUERTO_CLUSTER_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT,
+    RUTA_CONFIGURACION_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
+};
+use crate::red::modo_servidor::ModoServidor;
+use ini::Ini;
+use std::path::Path;
+use std::str::FromStr;
+
+/// Parámetros de red y concurrencia con los que inicia el nodo backend.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigRed {
+    /// Identificador único del nodo backend local dentro del cluster.
+    pub id_nodo: u32,
+    /// Puerto TCP de escucha para ventas, molinetes y demás clientes externos.
+    pub puerto_clientes: u16,
+    /// Puerto TCP reservado para futuras comunicaciones internas del cluster.
+    pub puerto_cluster: u16,
+    /// Cantidad de workers del servidor en modo [`ModoServidor::Pool`].
+    pub capacidad_thread_pool: usize,
+    /// Duración de una reserva temporal antes de liberarse automáticamente.
+    pub ttl_reserva_segundos: u64,
+    /// Estrategia de concurrencia utilizada para atender las conexiones.
+    pub modo: ModoServidor,
+    /// Nodos configurados para formar parte del cluster, incluido el nodo local.
+    pub nodos_cluster: Vec<NodoPar>,
+}
+
+impl Default for ConfigRed {
+    fn default() -> Self {
+        Self {
+            id_nodo: 1,
+            puerto_clientes: PUERTO_NODO_BACKEND_DEFAULT,
+            puerto_cluster: PUERTO_CLUSTER_DEFAULT,
+            capacidad_thread_pool: CAPACIDAD_THREAD_POOL_DEFAULT,
+            ttl_reserva_segundos: TTL_RESERVA_SEGUNDOS_DEFAULT,
+            modo: ModoServidor::default(),
+            nodos_cluster: Vec::new(),
+        }
+    }
+}
+
+impl ConfigRed {
+    /// Lee el archivo INI para el nodo indicado y carga sus pares de cluster.
+    pub fn desde_archivo_para_nodo(ruta: impl AsRef<Path>, id_nodo: u32) -> Result<Self, String> {
+        let ruta = ruta.as_ref();
+        let ini = Ini::load_from_file(ruta)
+            .map_err(|error| format!("No se pudo leer '{}': {error}", ruta.display()))?;
+        let seccion = ini
+            .section(Some("nodo_backend"))
+            .ok_or_else(|| format!("Falta la sección [nodo_backend] en '{}'", ruta.display()))?;
+        let mut config = Self {
+            id_nodo,
+            ..Self::default()
+        };
+
+        if let Some(valor) = seccion.get("puerto_clientes") {
+            config.puerto_clientes = valor.parse().map_err(|error| {
+                format!("puerto_clientes inválido en '{}': {error}", ruta.display())
+            })?;
+        }
+        if let Some(valor) = seccion.get("puerto_cluster") {
+            config.puerto_cluster = valor.parse().map_err(|error| {
+                format!("puerto_cluster inválido en '{}': {error}", ruta.display())
+            })?;
+        }
+        if let Some(valor) = seccion.get("capacidad_thread_pool") {
+            config.capacidad_thread_pool = valor.parse().map_err(|error| {
+                format!(
+                    "capacidad_thread_pool inválida en '{}': {error}",
+                    ruta.display()
+                )
+            })?;
+            if config.capacidad_thread_pool == 0 {
+                return Err(String::from(
+                    "capacidad_thread_pool debe ser mayor que cero",
+                ));
+            }
+        }
+        if let Some(valor) = seccion.get("ttl_reserva_segundos") {
+            config.ttl_reserva_segundos = valor.parse().map_err(|error| {
+                format!(
+                    "ttl_reserva_segundos inválido en '{}': {error}",
+                    ruta.display()
+                )
+            })?;
+        }
+        if let Some(valor) = seccion.get("modo") {
+            config.modo = ModoServidor::from_str(valor)?;
+        }
+
+        config.nodos_cluster = Self::leer_nodos_cluster(&ini, ruta)?;
+        if !config.nodos_cluster.is_empty() {
+            let nodo_local = config
+                .nodos_cluster
+                .iter()
+                .find(|nodo| nodo.id == id_nodo)
+                .ok_or_else(|| format!("El nodo #{id_nodo} no figura en la sección [cluster]"))?;
+            config.puerto_clientes = nodo_local.puerto_clientes;
+            config.puerto_cluster = nodo_local.puerto_cluster;
+        }
+
+        Ok(config)
+    }
+
+    /// Lee `config.ini` o la ruta indicada por `--config`, y luego aplica los argumentos CLI.
+    ///
+    /// Los argumentos `--id`, `--puerto`, `--puerto-cluster`,
+    /// `--capacidad-thread-pool`, `--ttl-reserva-segundos` y `--modo` tienen
+    /// prioridad sobre el archivo INI.
+    pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
+        let ruta = Self::ruta_configuracion(args)?;
+        let id_nodo = Self::id_nodo_argumentos(args)?;
+        let mut config = Self::desde_archivo_para_nodo(ruta, id_nodo)?;
+        config.aplicar_argumentos(args)?;
+        Ok(config)
+    }
+
+    fn ruta_configuracion(args: &[String]) -> Result<&str, String> {
+        let mut indice = 1;
+        let mut ruta = RUTA_CONFIGURACION_DEFAULT;
+
+        while indice < args.len() {
+            if args[indice] == "--config" {
+                ruta = args
+                    .get(indice + 1)
+                    .ok_or_else(|| String::from("Falta la ruta luego de --config"))?;
+                indice += 2;
+            } else {
+                indice += 1;
+            }
+        }
+
+        Ok(ruta)
+    }
+
+    fn id_nodo_argumentos(args: &[String]) -> Result<u32, String> {
+        let mut indice = 1;
+        let mut id_nodo = Self::default().id_nodo;
+
+        while indice < args.len() {
+            if args[indice] == "--id" {
+                id_nodo = Self::valor_argumento(args, indice, "--id")?
+                    .parse()
+                    .map_err(|error| format!("Valor inválido para --id: {error}"))?;
+                indice += 2;
+            } else {
+                indice += 1;
+            }
+        }
+
+        Ok(id_nodo)
+    }
+
+    fn leer_nodos_cluster(ini: &Ini, ruta: &Path) -> Result<Vec<NodoPar>, String> {
+        let Some(cluster) = ini.section(Some("cluster")) else {
+            return Ok(Vec::new());
+        };
+        let nodos = cluster
+            .get("nodos")
+            .ok_or_else(|| format!("Falta la clave nodos en [cluster] de '{}'", ruta.display()))?;
+        let mut resultado = Vec::new();
+
+        for id_texto in nodos.split(',').map(str::trim).filter(|id| !id.is_empty()) {
+            let id: u32 = id_texto.parse().map_err(|error| {
+                format!(
+                    "Identificador de nodo inválido '{id_texto}' en '{}': {error}",
+                    ruta.display()
+                )
+            })?;
+            let nombre_seccion = format!("nodo_{id}");
+            let nodo = ini.section(Some(&nombre_seccion)).ok_or_else(|| {
+                format!(
+                    "Falta la sección [{nombre_seccion}] en '{}'",
+                    ruta.display()
+                )
+            })?;
+            let host = nodo.get("host").ok_or_else(|| {
+                format!("Falta host en [{nombre_seccion}] de '{}'", ruta.display())
+            })?;
+            let puerto_clientes = nodo
+                .get("puerto_clientes")
+                .ok_or_else(|| {
+                    format!(
+                        "Falta puerto_clientes en [{nombre_seccion}] de '{}'",
+                        ruta.display()
+                    )
+                })?
+                .parse()
+                .map_err(|error| {
+                    format!(
+                        "puerto_clientes inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+            let puerto_cluster = nodo
+                .get("puerto_cluster")
+                .ok_or_else(|| {
+                    format!(
+                        "Falta puerto_cluster en [{nombre_seccion}] de '{}'",
+                        ruta.display()
+                    )
+                })?
+                .parse()
+                .map_err(|error| {
+                    format!(
+                        "puerto_cluster inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+            resultado.push(NodoPar::nuevo(id, host, puerto_clientes, puerto_cluster));
+        }
+
+        if resultado.is_empty() {
+            return Err(format!(
+                "La clave nodos en [cluster] de '{}' no contiene nodos válidos",
+                ruta.display()
+            ));
+        }
+
+        Ok(resultado)
+    }
+
+    fn aplicar_argumentos(&mut self, args: &[String]) -> Result<(), String> {
+        let mut indice = 1;
+
+        while indice < args.len() {
+            match args[indice].as_str() {
+                "--config" => {
+                    Self::valor_argumento(args, indice, "--config")?;
+                    indice += 2;
+                }
+                "--id" => {
+                    let id_nodo: u32 = Self::valor_argumento(args, indice, "--id")?
+                        .parse()
+                        .map_err(|error| format!("Valor inválido para --id: {error}"))?;
+                    if id_nodo != self.id_nodo {
+                        return Err(String::from(
+                            "El argumento --id debe aparecer una única vez",
+                        ));
+                    }
+                    indice += 2;
+                }
+                "--puerto" => {
+                    self.puerto_clientes = Self::valor_argumento(args, indice, "--puerto")?
+                        .parse()
+                        .map_err(|error| format!("Valor inválido para --puerto: {error}"))?;
+                    indice += 2;
+                }
+                "--puerto-cluster" => {
+                    self.puerto_cluster = Self::valor_argumento(args, indice, "--puerto-cluster")?
+                        .parse()
+                        .map_err(|error| {
+                            format!("Valor inválido para --puerto-cluster: {error}")
+                        })?;
+                    indice += 2;
+                }
+                "--capacidad-thread-pool" => {
+                    self.capacidad_thread_pool =
+                        Self::valor_argumento(args, indice, "--capacidad-thread-pool")?
+                            .parse()
+                            .map_err(|error| {
+                                format!("Valor inválido para --capacidad-thread-pool: {error}")
+                            })?;
+                    if self.capacidad_thread_pool == 0 {
+                        return Err(String::from(
+                            "--capacidad-thread-pool debe ser mayor que cero",
+                        ));
+                    }
+                    indice += 2;
+                }
+                "--ttl-reserva-segundos" => {
+                    self.ttl_reserva_segundos =
+                        Self::valor_argumento(args, indice, "--ttl-reserva-segundos")?
+                            .parse()
+                            .map_err(|error| {
+                                format!("Valor inválido para --ttl-reserva-segundos: {error}")
+                            })?;
+                    indice += 2;
+                }
+                "--modo" => {
+                    self.modo =
+                        ModoServidor::from_str(Self::valor_argumento(args, indice, "--modo")?)?;
+                    indice += 2;
+                }
+                argumento if argumento.starts_with("--") => {
+                    return Err(format!("Argumento desconocido: {argumento}"));
+                }
+                argumento => return Err(format!("Argumento posicional no soportado: {argumento}")),
+            }
+        }
+
+        Ok(())
+    }
+
+    fn valor_argumento<'a>(
+        args: &'a [String],
+        indice: usize,
+        nombre: &str,
+    ) -> Result<&'a str, String> {
+        args.get(indice + 1)
+            .map(String::as_str)
+            .ok_or_else(|| format!("Falta el valor luego de {nombre}"))
+    }
+}

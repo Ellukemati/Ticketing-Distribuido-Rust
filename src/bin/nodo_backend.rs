@@ -1,0 +1,102 @@
+//! Punto de entrada del nodo backend de venta y validación de tickets.
+
+use std::env;
+use std::sync::{Arc, RwLock};
+use tp_besteffort::cluster::EstadoCluster;
+use tp_besteffort::constantes::HOST_LOCAL_ESCUCHA;
+use tp_besteffort::dominio::{MotorReserva, MotorReservaMock};
+use tp_besteffort::red::{
+    ConfigRed, ModoServidor, ServidorTcpAsync, ServidorTcpPool, SesionCliente,
+};
+
+/// Inicia el nodo backend en modo Pool bloqueante o Tokio asíncrono.
+fn main() -> Result<(), String> {
+    let argumentos: Vec<String> = env::args().collect();
+    let config = ConfigRed::desde_argumentos(&argumentos)?;
+    let (sesion, descripcion_cluster) = crear_sesion(&config)?;
+    let direccion = direccion_escucha(&config);
+
+    match config.modo {
+        ModoServidor::Pool => iniciar_pool(&config, sesion, &direccion, &descripcion_cluster),
+        ModoServidor::Async => iniciar_async(&config, sesion, &direccion, &descripcion_cluster),
+    }
+}
+
+/// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
+fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), String> {
+    // Reemplazar la instancia de MotorReservaMock por el definitivo
+    let motor: Arc<dyn MotorReserva> = Arc::new(MotorReservaMock::nuevo());
+
+    if config.nodos_cluster.is_empty() {
+        return Ok((
+            Arc::new(SesionCliente::nuevo(motor)),
+            String::from("instancia única"),
+        ));
+    }
+
+    let estado = EstadoCluster::nuevo_estatico(config.id_nodo, &config.nodos_cluster)?;
+    let descripcion = format!(
+        "nodo #{} {:?}; líder #{} en {}",
+        estado.id_propio,
+        estado.rol,
+        estado.lider.id,
+        estado.lider.direccion_clientes()
+    );
+    let sesion = SesionCliente::con_cluster(motor, Arc::new(RwLock::new(estado)));
+
+    Ok((Arc::new(sesion), descripcion))
+}
+
+/// Determina la dirección de escucha del nodo local a partir de la configuración.
+fn direccion_escucha(config: &ConfigRed) -> String {
+    config
+        .nodos_cluster
+        .iter()
+        .find(|nodo| nodo.id == config.id_nodo)
+        .map(|nodo| nodo.direccion_clientes())
+        .unwrap_or_else(|| format!("{}:{}", HOST_LOCAL_ESCUCHA, config.puerto_clientes))
+}
+
+/// Inicia el servidor bloqueante basado en un ThreadPool fijo de workers.
+fn iniciar_pool(
+    config: &ConfigRed,
+    sesion: Arc<SesionCliente>,
+    direccion: &str,
+    descripcion_cluster: &str,
+) -> Result<(), String> {
+    let servidor = ServidorTcpPool::nuevo(direccion, config.capacidad_thread_pool, sesion)?;
+    println!(
+        "[NODO BACKEND] {} | modo pool | {} workers | escuchando en {}",
+        descripcion_cluster, config.capacidad_thread_pool, direccion
+    );
+    servidor
+        .servir()
+        .map_err(|error| format!("El servidor Pool finalizó con error: {error}"))
+}
+
+/// Inicia el runtime Tokio y el servidor asíncrono de tareas por conexión.
+fn iniciar_async(
+    _config: &ConfigRed,
+    sesion: Arc<SesionCliente>,
+    direccion: &str,
+    descripcion_cluster: &str,
+) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_io()
+        .build()
+        .map_err(|error| format!("No se pudo crear el runtime Tokio: {error}"))?;
+    let direccion = String::from(direccion);
+    let descripcion_cluster = String::from(descripcion_cluster);
+
+    runtime.block_on(async move {
+        let servidor = ServidorTcpAsync::nuevo(&direccion, sesion).await?;
+        println!(
+            "[NODO BACKEND] {} | modo async | escuchando en {}",
+            descripcion_cluster, direccion
+        );
+        servidor
+            .servir()
+            .await
+            .map_err(|error| format!("El servidor async finalizó con error: {error}"))
+    })
+}
