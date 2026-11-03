@@ -36,8 +36,7 @@ modo = async
 "#,
     );
 
-    let config =
-        ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect("Leer configuración");
+    let config = ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect("Leer configuración");
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
 
     assert_eq!(config.puerto_clientes, 8100);
@@ -94,8 +93,7 @@ puerto_clientes = 8123
 "#,
     );
 
-    let config =
-        ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect("Leer configuración");
+    let config = ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect("Leer configuración");
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
     let defaults = ConfigRed::default();
 
@@ -114,8 +112,7 @@ fn test_config_red_rechaza_valores_invalidos() {
 capacidad_thread_pool = 0
 "#,
     );
-    let error_ini =
-        ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect_err("Pool inválido");
+    let error_ini = ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect_err("Pool inválido");
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
 
     let argumentos = vec![
