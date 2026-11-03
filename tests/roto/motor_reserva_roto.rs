@@ -3,7 +3,7 @@
 //! Existe solo para comprobar que los casos de `tests/comun` detectan errores reales: un
 //! test que nunca falla no demuestra nada. Con [`Defecto::Ninguno`] es igual al mock; con
 //! los demás, rompe una operación puntual. Cada defecto ensancha la ventana de la carrera
-//! con una pausa ([`ensanchar_ventana`]): `yield_now` casi nunca cede la CPU cuando hay
+//! con una pausa (`ensanchar_ventana`): `yield_now` casi nunca cede la CPU cuando hay
 //! núcleos libres, y con eso la detección dependía del azar (K5 fallaba en ~30 % de las
 //! corridas). Lo que se prueba es la capacidad de detección de los casos, no la
 //! probabilidad de que la carrera ocurra sola.
@@ -18,17 +18,13 @@ use tp_besteffort::dominio::{
     ErrorReserva, Evento, MotorReserva, PedidoId, ResultadoReserva, Sugerencia, Ticket,
 };
 
-/// Duración de la pausa que abre la ventana de la carrera en cada defecto.
+/// Duración por omisión de la pausa que abre la ventana de la carrera en cada defecto.
 const VENTANA_DE_CARRERA: Duration = Duration::from_millis(5);
-
-/// Duerme [`VENTANA_DE_CARRERA`] para que los demás hilos entren en la sección que se pisa.
-fn ensanchar_ventana() {
-    thread::sleep(VENTANA_DE_CARRERA);
-}
 
 /// Motor con la misma estructura que `MotorReservaMock` y un [`Defecto`] a elección.
 pub struct MotorReservaRoto {
     defecto: Defecto,
+    ventana: Duration,
     eventos: RwLock<HashMap<u32, Evento>>,
     tickets: RwLock<HashMap<String, Ticket>>,
 }
@@ -36,8 +32,16 @@ pub struct MotorReservaRoto {
 impl MotorReservaRoto {
     /// Crea un motor sin eventos que se comportará según `defecto`.
     pub fn nuevo(defecto: Defecto) -> Self {
+        Self::con_ventana(defecto, VENTANA_DE_CARRERA)
+    }
+
+    /// Igual que [`MotorReservaRoto::nuevo`], con una `ventana` de carrera propia.
+    ///
+    /// Una ventana corta sirve cuando se hacen muchas llamadas (cada una duerme la ventana).
+    pub fn con_ventana(defecto: Defecto, ventana: Duration) -> Self {
         Self {
             defecto,
+            ventana,
             eventos: RwLock::new(HashMap::new()),
             tickets: RwLock::new(HashMap::new()),
         }
@@ -47,6 +51,11 @@ impl MotorReservaRoto {
     pub fn agregar_evento(&self, evento: Evento) -> Result<(), ErrorReserva> {
         self.eventos.write()?.insert(evento.id(), evento);
         Ok(())
+    }
+
+    /// Duerme la ventana de la carrera para que los demás hilos entren en la sección que se pisa.
+    fn ensanchar_ventana(&self) {
+        thread::sleep(self.ventana);
     }
 
     /// Reserva sobre una copia del evento y la escribe de vuelta ([`Defecto::ActualizacionPerdida`]).
@@ -65,7 +74,7 @@ impl MotorReservaRoto {
             .clone();
         let vence = copia.reservar(pedido, asientos, ahora, TTL_RESERVA_MS_DEFAULT)?;
         // Entre la lectura y la escritura otros hilos pueden haber reservado lo mismo.
-        ensanchar_ventana();
+        self.ensanchar_ventana();
         self.eventos.write()?.insert(evento_id, copia);
         Ok(vence)
     }
@@ -81,7 +90,7 @@ impl MotorReservaRoto {
             return Ok(false);
         }
         // Otro molinete puede haber pasado la misma comprobación.
-        ensanchar_ventana();
+        self.ensanchar_ventana();
         if let Some(ticket) = self.tickets.write()?.get_mut(ticket_id) {
             ticket.usado = true;
         }
@@ -159,7 +168,7 @@ impl MotorReserva for MotorReservaRoto {
         // Con este defecto se toma `tickets` antes que `eventos`: orden inverso al de confirmar.
         let _tickets = if self.defecto == Defecto::LocksInvertidos {
             let guarda = self.tickets.write()?;
-            ensanchar_ventana();
+            self.ensanchar_ventana();
             Some(guarda)
         } else {
             None

@@ -1,6 +1,8 @@
 //! Defectos de concurrencia que se pueden inyectar en `MotorReservaRoto`.
 
 /// Defecto deliberado de un motor de prueba. Cada uno es un error clásico de concurrencia.
+// Cada archivo de tests incluye este módulo y puede no usar todas las variantes.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Defecto {
     /// Control: el motor se comporta bien. Sirve para comprobar que, si un caso falla con
