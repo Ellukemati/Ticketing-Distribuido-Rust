@@ -99,3 +99,59 @@ pub const EVENTO_DEFAULT_ASIENTOS_POR_FILA: u32 = 20;
 ///
 /// Equivale a `ttl_reserva_segundos = 120` de `config.ini`.
 pub const TTL_RESERVA_MS_DEFAULT: u64 = 120_000;
+
+// ============================================================================
+// Benchmark de Concurrencia
+// ============================================================================
+
+/// Cantidad de eventos del escenario "eventos repartidos" (E2).
+pub const BENCH_EVENTOS_REPARTIDOS: u32 = 50;
+
+/// Llamadas al trait que, como máximo, hace un ciclo de carga (sugerir, reservar,
+/// confirmar o liberar, y validar).
+pub const BENCH_LLAMADAS_POR_CICLO: usize = 4;
+
+/// Porcentaje de las reservas aceptadas que se confirma; el resto se libera.
+pub const BENCH_PORCENTAJE_CONFIRMAR: u64 = 10;
+
+/// Máximo de asientos de una sugerencia o de una reserva (se elige entre 1 y este valor).
+pub const BENCH_MAX_ASIENTOS_POR_PEDIDO: u64 = 4;
+
+/// Cuántas veces supera la capacidad de un evento a los asientos que se prevé vender.
+pub const BENCH_MARGEN_CAPACIDAD: usize = 4;
+
+/// Capacidad mínima de un evento del benchmark.
+pub const BENCH_CAPACIDAD_MINIMA: usize = 200;
+
+/// Cantidad mínima de tickets vendidos de antemano para validar en molinete.
+pub const BENCH_PREVENTA_MINIMA: usize = 100;
+
+/// La preventa es 1/N de las llamadas (con el mínimo de `BENCH_PREVENTA_MINIMA`).
+pub const BENCH_PREVENTA_DIVISOR: usize = 10;
+
+/// Instante (ms) que reciben todas las operaciones del benchmark: nada vence.
+pub const BENCH_AHORA: u64 = 0;
+
+/// Molinete con el que se valida en el benchmark.
+pub const BENCH_MOLINETE: u32 = 1;
+
+/// Porcentaje máximo de sugerencias sin disponibilidad antes de invalidar la corrida.
+pub const BENCH_MAX_AGOTAMIENTO_PORCENTAJE: usize = 1;
+
+/// Bits del contador de pedidos de cada hilo; los bits altos identifican al hilo.
+pub const BENCH_BITS_CONTADOR_PEDIDO: u32 = 40;
+
+/// El calentamiento usa 1/N de las llamadas (con el mínimo de `BENCH_CALENTAMIENTO_MINIMO`).
+pub const BENCH_CALENTAMIENTO_DIVISOR: usize = 10;
+
+/// Cantidad mínima de llamadas del calentamiento.
+pub const BENCH_CALENTAMIENTO_MINIMO: usize = 100;
+
+/// Máximo de llamadas que acepta una corrida, para no reservar memoria sin sentido.
+pub const BENCH_MAX_LLAMADAS: usize = 50_000_000;
+
+/// Semilla por omisión de una corrida.
+pub const BENCH_SEMILLA_DEFAULT: u64 = 1;
+
+/// Máximo de fallas que se detallan en el mensaje de invariantes rotos.
+pub const BENCH_MAX_FALLAS_DETALLADAS: usize = 10;
