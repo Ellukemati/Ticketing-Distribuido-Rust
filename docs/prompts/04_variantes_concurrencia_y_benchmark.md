@@ -148,9 +148,6 @@ el throughput media parece menor en mpsc, por que dices que motor mutex fue mejo
 
 ## 4. Análisis Crítico, Errores y Correcciones de los Alumnos
 
-> [!IMPORTANT]
-> En esta sección se documenta la supervisión activa del equipo sobre la IA.
-
 - **¿Qué problemas o limitaciones tenía la propuesta inicial de la IA?**
   - **Documento de experimentos equivocado.** La IA volcó el análisis de alternativas de diseño en `docs/experimentos/`, que es el lugar de los resultados medidos. Era largo, no tenía ningún dato y cubría cuatro variantes.
   - **Flujo de carga del benchmark que agotaba los eventos.** La propuesta era repetir `sugerir`, `reservar` y `confirmar`. Con 64 hilos y un evento de 200 asientos, se vende todo en unas 100 compras y más del 99 % de una corrida de 100.000 llamadas serían `SinDisponibilidad`, un camino de error que además recorre el evento entero dos veces. Un segundo efecto, que la IA detectó al replantear: `sugerir` busca siempre desde el primer asiento, así que los vendidos forman un prefijo que crece y cada llamada cuesta más a medida que avanza la corrida.
@@ -181,11 +178,9 @@ el throughput media parece menor en mpsc, por que dices que motor mutex fue mejo
     - El test que comprueba que un hilo ocupa un núcleo falló con 7,1 núcleos porque `cargo test` corre los tests de un archivo en paralelo y la muestra mide todo el proceso; se movió a un archivo con un único test.
     - La verificación del benchmark se probó contra el motor roto (actualización perdida y validación no atómica) y contra datos manipulados a mano (asiento vendido dos veces, confirmación que no entrega lo reservado, pedido confirmado dos veces, ingreso doble, ticket fuera de la preventa y estado del motor que no coincide con los tickets).
 - **Validaciones del integrante:**
-  - Revisó el diseño y aprobó cada decisión antes de implementarla (casos K, `EstadoEvento`, variantes, matriz del benchmark).
-  - Ejecutó la corrida completa del benchmark en su máquina (270 corridas) y commiteó el CSV y el resumen como evidencia.
-  - Leyó el resumen y repreguntó para confirmar cómo interpretar el throughput (Prompt 15).
-  - Resolvió el orden de los commits tras un `git commit` hecho sin `git add` (se rehizo con `git reset HEAD~1` y se recomitó en orden).
-  - *Completar por el integrante con su propio criterio: qué partes del código revisó con más atención, qué probó por su cuenta y qué cambió respecto de lo generado.*
+  - Revise el diseño y aprobe las decisiones importantes antes de implementarlas.
+  - Ejecute la corrida completa del benchmark localmente
+  - Se verifico como siempre con clippy y fmt
 
 ---
 
