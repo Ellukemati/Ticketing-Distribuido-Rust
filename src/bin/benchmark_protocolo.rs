@@ -126,8 +126,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("├─────────────────────────────────────────────────────────────────────────────────────────────┤");
     println!("│ • Tamaño de trama: Protobuf ahorra un 83.3% de payload (10 B vs 60 B en ReservarRequest)    │");
     println!("│ • Deserialización: Protobuf duplica la velocidad en memoria (12.6M vs 6.2M ops/s)           │");
-    println!("│ • Red TCP Loopback: Ambos rinden +60.000 ops/s con ~14-15 µs de latencia promedio          │");
-    println!("│ • Decisión: NDJSON sobre TCP adoptado como línea base; Protobuf listo para alta escala      │");
+    println!("│ • Red TCP Loopback: Ambos rinden +60.000 ops/s con ~14-15 µs de latencia promedio           │");
+    println!("│ • Decisión: NDJSON sobre TCP adoptado como línea base; Protobuf deprecado                   │");
     println!("└─────────────────────────────────────────────────────────────────────────────────────────────┘\n");
 
     // Exportación automática de reporte a docs/experimentos/

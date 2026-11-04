@@ -9,13 +9,17 @@
 //! - [`mocks`]: Servidores de simulación para APIs externas (Pagos y Notificaciones por Mail).
 //! - [`dominio`]: Lógica de negocio (Eventos, Asientos, Tickets) y trait agnóstico [`dominio::MotorReserva`].
 //! - [`concurrencia`]: Implementaciones concurrentes de sincronización interna.
+//! - [`red`]: Adaptadores entre solicitudes NDJSON y el motor de reservas.
+//! - [`cluster`]: Estado y roles para la coordinación líder-seguidor entre nodos.
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
 
 pub mod benchmark;
+pub mod cluster;
 pub mod concurrencia;
 pub mod constantes;
 pub mod dominio;
 pub mod mocks;
 pub mod protocolo;
+pub mod red;

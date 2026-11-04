@@ -8,12 +8,12 @@
 
 | Escenario / Protocolo | Operaciones | Throughput | Latencia Promedio | Latencia p95 | Latencia p99 | Ancho de Banda |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Serializar NDJSON | 50000 | 479539.68 ops/s | 1.96 µs | 2 µs | 2 µs | 27.44 MB/s |
-| Serializar Protobuf | 50000 | 1608466.09 ops/s | 0.01 µs | 0 µs | 0 µs | 15.34 MB/s |
-| Deserializar NDJSON | 50000 | 577975.45 ops/s | 1.03 µs | 1 µs | 2 µs | 2.20 MB/s |
-| Deserializar Protobuf | 50000 | 2881228.45 ops/s | 0.00 µs | 0 µs | 0 µs | 10.99 MB/s |
-| TCP Roundtrip NDJSON | 5000 | 54702.31 ops/s | 17.77 µs | 23 µs | 31 µs | 9.44 MB/s |
-| TCP Roundtrip Protobuf | 5000 | 59195.71 ops/s | 16.27 µs | 21 µs | 26 µs | 3.84 MB/s |
+| Serializar NDJSON | 50000 | 502645.97 ops/s | 1.02 µs | 1 µs | 2 µs | 28.76 MB/s |
+| Serializar Protobuf | 50000 | 1777563.71 ops/s | 0.01 µs | 0 µs | 0 µs | 16.95 MB/s |
+| Deserializar NDJSON | 50000 | 614560.23 ops/s | 1.01 µs | 1 µs | 1 µs | 2.34 MB/s |
+| Deserializar Protobuf | 50000 | 2988159.12 ops/s | 0.00 µs | 0 µs | 0 µs | 11.40 MB/s |
+| TCP Roundtrip NDJSON | 5000 | 59423.41 ops/s | 16.52 µs | 20 µs | 25 µs | 10.26 MB/s |
+| TCP Roundtrip Protobuf | 5000 | 62218.68 ops/s | 15.56 µs | 19 µs | 23 µs | 4.03 MB/s |
 
 ## 2. Análisis Crítico de Resultados
 
