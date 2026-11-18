@@ -4,6 +4,9 @@ use crate::dominio::estado_asiento::EstadoAsiento;
 use serde::{Deserialize, Serialize};
 
 /// Asiento identificado por número global, fila y columna dentro del recinto.
+///
+/// El estado solo puede cambiarse desde el propio crate (a través de
+/// [`Evento`](crate::dominio::Evento)); desde afuera es de solo lectura.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Asiento {
     /// Identificador numérico único dentro del evento (1..N).
@@ -12,8 +15,7 @@ pub struct Asiento {
     pub fila: u32,
     /// Número de butaca dentro de la fila.
     pub columna: u32,
-    /// Estado actual de disponibilidad.
-    pub estado: EstadoAsiento,
+    pub(crate) estado: EstadoAsiento,
 }
 
 impl Asiento {
@@ -27,8 +29,19 @@ impl Asiento {
         }
     }
 
-    /// Retorna `true` si el asiento está libre para sugerir o reservar.
-    pub fn esta_libre(&self) -> bool {
-        matches!(self.estado, EstadoAsiento::Libre)
+    /// Estado actual del asiento, tal cual está almacenado.
+    pub fn estado(&self) -> &EstadoAsiento {
+        &self.estado
+    }
+
+    /// Retorna `true` si el asiento puede sugerirse o reservarse en el instante `ahora`.
+    ///
+    /// Un asiento `Reservado` cuya reserva ya venció (`vence <= ahora`) cuenta como libre.
+    pub fn esta_libre(&self, ahora: u64) -> bool {
+        match self.estado {
+            EstadoAsiento::Libre => true,
+            EstadoAsiento::Reservado { vence, .. } => vence <= ahora,
+            EstadoAsiento::Vendido { .. } => false,
+        }
     }
 }

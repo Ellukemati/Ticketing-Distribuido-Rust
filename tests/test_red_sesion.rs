@@ -43,8 +43,8 @@ fn test_sesion_reserva_y_devuelve_tickets() {
         respuesta,
         RespuestaServidor::ResultadoReserva(
             tp_besteffort::protocolo::ReservarResponseJson::exitosa(
-                "TX-1-CLI42",
-                vec!["EV1-S1-CLI42".into(), "EV1-S2-CLI42".into()],
+                "TX-1-P1",
+                vec!["EV1-S1-P1".into(), "EV1-S2-P1".into()],
             )
         )
     );
@@ -61,7 +61,9 @@ fn test_sesion_rechaza_reserva_de_asiento_ya_vendido() {
     assert_eq!(
         respuesta,
         RespuestaServidor::ResultadoReserva(
-            tp_besteffort::protocolo::ReservarResponseJson::fallida("El asiento #1 ya fue ocupado")
+            tp_besteffort::protocolo::ReservarResponseJson::fallida(
+                "El asiento #1 ya no se encuentra libre"
+            )
         )
     );
 }
@@ -74,7 +76,7 @@ fn test_sesion_consume_ticket_en_un_solo_molinete() {
         r#"{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1],"cliente_id":42}"#,
     );
     let ingreso =
-        r#"{"tipo":"ValidarIngreso","evento_id":1,"ticket_id":"EV1-S1-CLI42","molinete_id":1}"#;
+        r#"{"tipo":"ValidarIngreso","evento_id":1,"ticket_id":"EV1-S1-P1","molinete_id":1}"#;
 
     let primer_intento = procesar(&sesion, ingreso);
     let segundo_intento = procesar(&sesion, ingreso);
@@ -108,6 +110,6 @@ fn test_sesion_devuelve_error_para_json_invalido_y_error_del_motor() {
     );
     assert_eq!(
         evento_inexistente,
-        RespuestaServidor::error("Evento #99 no encontrado")
+        RespuestaServidor::error("El evento #99 no existe")
     );
 }

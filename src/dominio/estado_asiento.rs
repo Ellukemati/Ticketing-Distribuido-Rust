@@ -1,22 +1,26 @@
 //! Representación del estado de ciclo de vida de un asiento.
 
+use crate::dominio::PedidoId;
 use serde::{Deserialize, Serialize};
 
-/// Estados posibles de un asiento en un evento deportivo o recital.
+/// Estados posibles de un asiento.
+///
+/// Transiciones válidas: `Libre` → `Reservado` → `Vendido`, y
+/// `Reservado` → `Libre` (liberación o vencimiento). `Vendido` es terminal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EstadoAsiento {
-    /// Asiento libre disponible para sugerencia o reserva.
+    /// Asiento disponible para sugerir o reservar.
     Libre,
-    /// Asiento pre-reservado temporalmente a la espera de confirmación del pago externo (TTL).
-    ReservadoTemporal {
-        /// Identificador del cliente que inició la compra.
-        cliente_id: u32,
-        /// Timestamp UNIX en milisegundos a partir del cual expira la reserva.
-        timestamp_expiracion: u64,
+    /// Asiento retenido a nombre de un pedido mientras se espera el pago.
+    Reservado {
+        /// Pedido que retiene el asiento.
+        pedido: PedidoId,
+        /// Instante (ms) a partir del cual la reserva se considera vencida.
+        vence: u64,
     },
-    /// Asiento vendido definitivamente con ticket emitido.
+    /// Asiento vendido definitivamente.
     Vendido {
-        /// Identificador único del ticket generado.
-        ticket_id: String,
+        /// Pedido que lo compró.
+        pedido: PedidoId,
     },
 }

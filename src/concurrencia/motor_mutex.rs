@@ -1,0 +1,93 @@
+//! Motor de reservas con memoria compartida: un `Mutex` por evento.
+//!
+//! Diseño en `docs/09_diseno_variantes_concurrencia.md`, sección 4.1.
+
+use crate::concurrencia::estado_evento::EstadoEvento;
+use crate::constantes::TTL_RESERVA_MS_DEFAULT;
+use crate::dominio::error_reserva::ErrorReserva;
+use crate::dominio::evento::Evento;
+use crate::dominio::motor_reserva::MotorReserva;
+use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::sugerencia::Sugerencia;
+use crate::dominio::ticket::Ticket;
+use crate::dominio::PedidoId;
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+/// Motor de reservas donde cada evento está protegido por su propio [`Mutex`].
+///
+/// El catálogo de eventos se fija al construirlo, así que se consulta sin lock. Eventos
+/// distintos no comparten ningún lock, y operaciones sobre un mismo evento se serializan.
+///
+/// **Sin deadlock:** cada operación toma exactamente un lock (el de su evento) y lo suelta
+/// antes de devolver; nunca se pide un segundo lock con uno tomado, por lo que no hay
+/// "mantener y esperar" ni espera circular.
+pub struct MotorMutex {
+    eventos: HashMap<u32, Mutex<EstadoEvento>>,
+}
+
+impl MotorMutex {
+    /// Crea un motor con `eventos`. Si dos eventos tienen el mismo id, queda el último.
+    pub fn nuevo(eventos: Vec<Evento>) -> Self {
+        let eventos = eventos
+            .into_iter()
+            .map(|evento| (evento.id(), Mutex::new(EstadoEvento::nuevo(evento))))
+            .collect();
+        Self { eventos }
+    }
+
+    /// Estado protegido del evento, o `EventoInexistente` si no está en el catálogo.
+    fn estado(&self, evento_id: u32) -> Result<&Mutex<EstadoEvento>, ErrorReserva> {
+        self.eventos
+            .get(&evento_id)
+            .ok_or(ErrorReserva::EventoInexistente(evento_id))
+    }
+}
+
+impl MotorReserva for MotorMutex {
+    fn sugerir_asientos(
+        &self,
+        evento_id: u32,
+        cantidad: usize,
+        ahora: u64,
+    ) -> Result<Sugerencia, ErrorReserva> {
+        self.estado(evento_id)?.lock()?.sugerir(cantidad, ahora)
+    }
+
+    fn reservar_asientos(
+        &self,
+        evento_id: u32,
+        asientos: &[u32],
+        pedido: PedidoId,
+        ahora: u64,
+    ) -> Result<ResultadoReserva, ErrorReserva> {
+        self.estado(evento_id)?
+            .lock()?
+            .reservar(pedido, asientos, ahora, TTL_RESERVA_MS_DEFAULT)
+    }
+
+    fn confirmar_reserva(
+        &self,
+        evento_id: u32,
+        pedido: PedidoId,
+    ) -> Result<Vec<Ticket>, ErrorReserva> {
+        self.estado(evento_id)?.lock()?.confirmar(pedido)
+    }
+
+    fn liberar_reserva(&self, evento_id: u32, pedido: PedidoId) -> Result<(), ErrorReserva> {
+        self.estado(evento_id)?.lock()?.liberar(pedido)
+    }
+
+    /// Un evento inexistente devuelve `Ok(false)`, igual que un ticket que no existe.
+    fn validar_ingreso(
+        &self,
+        evento_id: u32,
+        ticket_id: &str,
+        _molinete_id: u32,
+    ) -> Result<bool, ErrorReserva> {
+        match self.eventos.get(&evento_id) {
+            Some(estado) => Ok(estado.lock()?.validar_ingreso(ticket_id)),
+            None => Ok(false),
+        }
+    }
+}

@@ -1,0 +1,109 @@
+//! Estado completo de un evento, sin sincronización, para que las variantes lo envuelvan.
+//!
+//! Agrupa el [`Evento`] con los tickets que se emitieron para él. No tiene locks: `sugerir`
+//! recibe `&self` y las operaciones que mutan reciben `&mut self`, así que la exclusión mutua
+//! la aporta quien lo envuelva (un `Mutex`, un hilo dueño con `mpsc`, etc.). Toda variante
+//! ejecuta exactamente esta lógica, por lo que solo difieren en la sincronización.
+
+use crate::dominio::error_reserva::ErrorReserva;
+use crate::dominio::evento::Evento;
+use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::sugerencia::Sugerencia;
+use crate::dominio::ticket::Ticket;
+use crate::dominio::PedidoId;
+use std::collections::HashMap;
+
+/// Un [`Evento`] junto con sus tickets emitidos, indexados por `ticket_id`.
+///
+/// Los tickets viven acá porque `validar_ingreso` ya conoce el evento: así ninguna operación
+/// necesita más de un lock.
+#[derive(Debug, Clone)]
+pub struct EstadoEvento {
+    evento: Evento,
+    tickets: HashMap<String, Ticket>,
+}
+
+impl EstadoEvento {
+    /// Envuelve `evento` sin tickets emitidos.
+    pub fn nuevo(evento: Evento) -> Self {
+        Self {
+            evento,
+            tickets: HashMap::new(),
+        }
+    }
+
+    /// Evento subyacente, de solo lectura.
+    pub fn evento(&self) -> &Evento {
+        &self.evento
+    }
+
+    /// Propone `cantidad` asientos libres, idealmente contiguos, sin reservarlos.
+    ///
+    /// Ver [`Evento::sugerir_asientos`].
+    pub fn sugerir(&self, cantidad: usize, ahora: u64) -> Result<Sugerencia, ErrorReserva> {
+        self.evento.sugerir_asientos(cantidad, ahora)
+    }
+
+    /// Reserva (todo o nada) los asientos para `pedido` hasta `ahora + ttl_ms`.
+    ///
+    /// Es idempotente por pedido. Devuelve los asientos ordenados de menor a mayor.
+    /// Ver [`Evento::reservar`].
+    pub fn reservar(
+        &mut self,
+        pedido: PedidoId,
+        asientos: &[u32],
+        ahora: u64,
+        ttl_ms: u64,
+    ) -> Result<ResultadoReserva, ErrorReserva> {
+        let vence = self.evento.reservar(pedido, asientos, ahora, ttl_ms)?;
+        let mut ordenados = asientos.to_vec();
+        ordenados.sort_unstable();
+        Ok(ResultadoReserva {
+            pedido,
+            evento_id: self.evento.id(),
+            asientos: ordenados,
+            vence,
+        })
+    }
+
+    /// Confirma la compra de `pedido` y emite un ticket por asiento.
+    ///
+    /// Es idempotente: reconfirmar devuelve los mismos tickets, conservando el ticket ya
+    /// emitido (`or_insert`) para no volver a habilitar uno que ya se usó. Si el evento
+    /// rechaza la confirmación no se emite ningún ticket.
+    pub fn confirmar(&mut self, pedido: PedidoId) -> Result<Vec<Ticket>, ErrorReserva> {
+        let asientos = self.evento.confirmar(pedido)?;
+        let evento_id = self.evento.id();
+        Ok(asientos
+            .into_iter()
+            .map(|asiento| {
+                let ticket = Ticket::emitir(evento_id, asiento, pedido);
+                self.tickets
+                    .entry(ticket.ticket_id.clone())
+                    .or_insert(ticket)
+                    .clone()
+            })
+            .collect())
+    }
+
+    /// Libera la reserva de `pedido`. Falla si el pedido ya fue confirmado.
+    ///
+    /// Ver [`Evento::liberar`].
+    pub fn liberar(&mut self, pedido: PedidoId) -> Result<(), ErrorReserva> {
+        self.evento.liberar(pedido)
+    }
+
+    /// Consume el ticket si existe y no se usó. Devuelve `false` si no existe o ya se usó.
+    ///
+    /// La comprobación y el marcado son una sola operación sobre `&mut self`, así que con
+    /// exclusión mutua dos molinetes nunca pueden aceptar el mismo ticket.
+    pub fn validar_ingreso(&mut self, ticket_id: &str) -> bool {
+        match self.tickets.get_mut(ticket_id) {
+            Some(ticket) if !ticket.usado => {
+                ticket.usado = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}

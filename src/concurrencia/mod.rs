@@ -1,6 +1,18 @@
 //! Módulos de concurrencia y sincronización interna.
 //!
-//! Aquí se ubicarán los motores concurrentes que implementan `MotorReserva`:
-//! - `motor_reserva_mutex.rs` (Memoria compartida con RwLock/Mutex)
-//! - `motor_reserva_mpsc.rs`  (Paso de mensajes con canales)
-//! - `motor_reserva_actix.rs` (Modelo de actores con Actix)
+//! - [`EstadoEvento`]: el evento y sus tickets, sin sincronización. Lo envuelven todas las variantes.
+//! - [`MotorMutex`]: memoria compartida, un `Mutex` por evento.
+//! - [`MotorMpsc`]: paso de mensajes, un hilo dueño por evento y canales `mpsc`.
+//! - [`ComandoEvento`]: los mensajes que recibe cada hilo dueño de [`MotorMpsc`].
+//!
+//! El diseño completo está en `docs/09_diseno_variantes_concurrencia.md`.
+
+pub mod comando_evento;
+pub mod estado_evento;
+pub mod motor_mpsc;
+pub mod motor_mutex;
+
+pub use comando_evento::ComandoEvento;
+pub use estado_evento::EstadoEvento;
+pub use motor_mpsc::MotorMpsc;
+pub use motor_mutex::MotorMutex;

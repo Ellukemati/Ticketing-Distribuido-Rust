@@ -3,8 +3,12 @@
 use std::env;
 use std::sync::{Arc, RwLock};
 use tp_besteffort::cluster::EstadoCluster;
-use tp_besteffort::constantes::HOST_LOCAL_ESCUCHA;
-use tp_besteffort::dominio::{MotorReserva, MotorReservaMock};
+use tp_besteffort::concurrencia::MotorMutex;
+use tp_besteffort::constantes::{
+    EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
+    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA,
+};
+use tp_besteffort::dominio::{Evento, MotorReserva};
 use tp_besteffort::red::{
     ConfigRed, ModoServidor, ServidorTcpAsync, ServidorTcpPool, SesionCliente,
 };
@@ -24,8 +28,14 @@ fn main() -> Result<(), String> {
 
 /// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
 fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), String> {
-    // Reemplazar la instancia de MotorReservaMock por el definitivo
-    let motor: Arc<dyn MotorReserva> = Arc::new(MotorReservaMock::nuevo());
+    let evento = Evento::nuevo(
+        EVENTO_DEFAULT_ID,
+        EVENTO_DEFAULT_NOMBRE,
+        EVENTO_DEFAULT_FILAS,
+        EVENTO_DEFAULT_ASIENTOS_POR_FILA,
+    )
+    .map_err(|error| error.to_string())?;
+    let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
 
     if config.nodos_cluster.is_empty() {
         return Ok((

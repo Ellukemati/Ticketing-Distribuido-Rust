@@ -26,6 +26,13 @@ name = "benchmark_protocolo"
 path = "src/bin/benchmark_protocolo.rs"
 
 [[bin]]
+name = "benchmark_concurrencia"
+path = "src/bin/benchmark_concurrencia.rs"
+
+[[bin]]
+name = "resumir_benchmark"
+path = "src/bin/resumir_benchmark.rs"
+
+[[bin]]
 name = "nodo_backend"
 path = "src/bin/nodo_backend.rs"
-

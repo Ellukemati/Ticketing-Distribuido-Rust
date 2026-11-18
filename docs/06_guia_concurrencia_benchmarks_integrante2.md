@@ -9,6 +9,22 @@
 
 ---
 
+> [!WARNING]
+> **Documento parcialmente reemplazado.** Esta guía es anterior al modelo de
+> dominio definido en [08_reglas_dominio.md](08_reglas_dominio.md) y ya no es
+> la referencia. Diferencias con lo implementado:
+>
+> - La firma del trait `MotorReserva` de la sección 0 es la vieja. La vigente
+>   está en `src/dominio/motor_reserva.rs` (con `ahora`, `PedidoId`,
+>   `confirmar_reserva`, `liberar_reserva` y `ErrorReserva`).
+> - Las variantes se implementan solo con `std`: `MotorMutex` y `MotorMpsc`
+>   (hilo dueño con `mpsc`), más una referencia de un solo hilo; `RwLock`
+>   queda postergada. No se usan `tokio` ni `actix` (Motor C queda descartado
+>   por ahora). El detalle está en
+>   [09_diseno_variantes_concurrencia.md](09_diseno_variantes_concurrencia.md).
+> - Las cargas y métricas de la sección 3 siguen siendo una referencia útil
+>   para el benchmark.
+
 ## 0. Punto de Partida: Componentes Listos en el Repositorio
 
 La etapa anterior (protocolo, mocks externos y scaffolding de dominio) dejó listos y testeados los siguientes componentes para arrancar directamente:
