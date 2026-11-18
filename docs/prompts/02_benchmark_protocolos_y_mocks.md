@@ -1,7 +1,7 @@
 # Registro de Interacción con IA #02 - Benchmarking de Protocolos y Mocks Externos
 
 - **Fecha**: 2026-11-02
-- **Autor / Equipo**: Equipo BestEffort
+- **Autor / Equipo**: Matias Ezequiel Dundic
 - **Componente / Decisión**: Benchmarking comparativo NDJSON vs Protobuf / gRPC, arquitectura modular del runner de métricas, mocks de Pagos y Mail con idempotencia, y definición desacoplada del trait `MotorReserva`.
 - **Modelo / Herramienta utilizada**: Antigravity (Gemini 3.8 Flash)
 
@@ -73,61 +73,22 @@ Protobuf binario sobre sockets TCP nativos tiene contras? es todo lo bueno de rp
 
 ---
 
-## 4. Análisis Crítico, Errores Detectados y Correcciones del Equipo (CRÍTICO)
+## 4. Análisis Crítico, Errores y Correcciones
 
-> [!IMPORTANT]
-> En esta sección se documentan las correcciones técnicas, de arquitectura y de concurrencia que el equipo introdujo para asegurar la calidad académica y la viabilidad del proyecto.
-
-### A. Eliminación de Dependencias C++ Pesadas (`protoc` / CMake)
-
-- **Error / Cuello de botella detectado:** Al intentar utilizar `tonic-build` con `protobuf-src`, el entorno requería compilar todo el motor C++ de Protocol Buffers mediante CMake. Esto provocaba tiempos de compilación de más de 10 minutos, consumos excesivos de memoria y riesgo de incompatibilidad si los ayudantes o compañeros no tenían `cmake`/`g++` instalados.
-- **Corrección del equipo:** Se descartó la compilación de C++ en `build.rs` y se adoptó **`prost` con macros de derivación idiomáticas en pure Rust (`prost-derive`)**. Esto permitió contrastar con total fidelidad el formato binario de Protocol Buffers (tags numéricos, varints, compacidad de trama) frente a NDJSON sin agregar dependencias externas complejas ni violar el espíritu de simplicidad del enunciado.
-
-### B. Resolución de Deadlock Concurrente en Sockets TCP (`try_clone` + Join)
-
-- **Error / Bug de concurrencia detectado:** Durante la ejecución del benchmark de red loopback, el proceso cliente se bloqueaba indefinidamente al intentar cerrar el servidor. El cliente hacía `stream.try_clone()` para envolverlo en un `BufReader`. Al finalizar las iteraciones, la IA propuso hacer `drop(stream)` y luego `server_handle.join()`. Sin embargo, como el `BufReader` todavía conservaba abierto el descriptor duplicado del socket, el kernel nunca enviaba la señal de EOF (fin de archivo) al servidor; el hilo servidor permanecía bloqueado en `read_line`, dejando al cliente bloqueado en el `join()`.
-- **Corrección del equipo:** Se identificó la condición de bloqueo mutuo y se refactorizó el cierre de sockets invocando explícitamente `stream.shutdown(std::net::Shutdown::Both)` y liberando todas las referencias clonadas antes de esperar la sincronización del hilo (`join`).
-
-### C. Mitigación de Latencia Artificial por Nagle's Algorithm (`TCP_NODELAY`)
-
-- **Error detectado:** En pruebas iniciales de ida y vuelta por TCP de mensajes pequeños (60 bytes en JSON o 10 bytes en Protobuf), los tiempos de respuesta se disparaban a decenas de milisegundos por paquete debido al algoritmo de Nagle y el delayed ACK de la pila TCP de Linux.
-- **Corrección del equipo:** Se configuró `stream.set_nodelay(true)` en ambos extremos de la conexión y se agrupó el length-prefix y el payload de Protobuf en un único buffer de escritura atómico, elevando el throughput de la prueba a más de **60.000 operaciones por segundo** en loopback.
-
-### D. Eliminación de Aleatoriedad y Adopción de Mocks 100% Deterministas
-
-- **Problema detectado:** La simulación de fallos mediante números aleatorios (sea a través de crates no autorizados como `rand` o generadores pseudoaleatorios artesanales) introduce no-determinismo y riesgo de *flakiness* en las pruebas unitarias y de concurrencia.
-- **Corrección del equipo:** Se eliminó por completo el generador de números aleatorios. El mock de pagos y los tests operan de forma **100% determinista** mediante disparadores explícitos:
-  - Cobros normales: Aprobación inmediata y registro en log.
-  - Reintentos: Detección por cache de idempotencia devolviendo el resultado previo.
-  - Rechazos por fondos insuficientes: Disparados deterministamente mediante flag CLI `--forzar-rechazo` o configuración `forzar_rechazo: true`.
-  - Errores de servicio: Disparados deterministamente mediante flag CLI `--forzar-error` o configuración `forzar_error: true`.
-  Se descartó el uso de IDs numéricos mágicos para evitar cualquier riesgo de colisión accidental en benchmarks de carga o tests concurrentes masivos.
-  Esto garantiza que las pruebas de integración sean predecibles, reproducibles y sin código superfluo.
-
-### E. Cumplimiento Estricto de "1 Tipo de Dato por Archivo" y Eliminación de Números Mágicos
-
-- **Auditoría preventiva:** Se estructuró cada `struct` y `enum` en su propio archivo `.rs`, incluso los mensajes de solicitud/respuesta y las configuraciones de los mocks. Los ejecutables en `src/bin/` no definen tipos de datos; únicamente instancian y orquestan los componentes de la biblioteca `tp_besteffort`.
-- **Eliminación sistemática de números mágicos:** Se extrajeron todos los literales numéricos, puertos de red (`9001`, `9002`), factores de percentiles (`0.50`, `0.95`, `0.99`), parámetros del generador LCG, tasas estocásticas y rutas de archivos a un módulo centralizado [`src/constantes.rs`](../../src/constantes.rs), implementando el rasgo `Default` para configuraciones de mocks.
-- **Cobertura de testing y robustez:** Se incorporaron 19 pruebas automáticas (unitarias y de integración) que evalúan los percentiles estadísticos, generador de números pseudoaleatorios, flags CLI, fallos de reserva temporal y el ciclo completo de comunicación TCP.
-
-### F. Evaluación Profunda de Trade-offs: Tonic (HTTP/2) vs Protobuf sobre TCP Crudo vs NDJSON
-
-- **Análisis de bytes en la red vs HTTP/2:** Se analizó si el ahorro del 83.3% de Protobuf justificaba incorporar Tonic. Se descubrió la paradoja de los mensajes ultracortos: para mensajes de 10 a 20 bytes, el encabezado HTTP/2 (9 bytes de frame header + 5 bytes de gRPC header + headers HPACK) introduce un overhead que licúa parte del ahorro de ancho de banda a menos que se mantengan streams activos de larga duración.
-- **Análisis de Protobuf sobre TCP crudo (Protocolo binario custom):** Se evaluó si enviar Protobuf con length-prefix sobre TCP nativo es "todo lo bueno de RPC sin Tonic". Se concluyó que no es gratuito: exige asumir el trabajo del transporte que Tonic resuelve automáticamente:
-  1. *Framing de longitud manual:* TCP es un stream de bytes y requiere `[len u32][payload]` atómico.
-  2. *Falta de auto-identificación de mensajes:* Protobuf no transporta metadatos del tipo de struct; requiere un OpCode de 1 byte manual y un dispatcher en el servidor.
-  3. *Ausencia de multiplexación:* Requiere 1 conexión TCP por cliente o un Connection Pool para evitar que hilos concurrentes entremezclen bytes.
-  4. *Protocolo cerrado:* Pierde compatibilidad con herramientas de terceros como `grpcurl`.
-- **Decisión final fundamentada:** Para las necesidades del TP y la escala del estadio, **NDJSON sobre TCP** es el compromiso óptimo: alcanza 67.000 ops/s en red, es 100% auditable con herramientas Unix estándar (`nc`, `cat`), y la arquitectura queda lista para alternar a Protobuf binario sin modificar el dominio.
+- **Evitar dependencias pesadas de C++:** Se descartó compilar `tonic-build` con el runtime C++ de Protobuf vía CMake (tiempos de compilación excesivos y dependencias de sistema). Se adoptó `prost` con macros en pure Rust (`prost-derive`), permitiendo medir el formato binario sin fricción técnica.
+- **Deadlock en cierre de sockets TCP:** Al cerrar la conexión en el benchmark de red, un descriptor duplicado con `try_clone()` mantenía abierto el socket e impedía el EOF al hilo servidor, bloqueando el `join()`. Se corrigió aplicando `stream.shutdown(Shutdown::Both)` antes de esperar al hilo.
+- **Latencia por algoritmo de Nagle (`TCP_NODELAY`):** En tramas pequeñas, el delayed ACK elevaba artificialmente los tiempos de respuesta. Se activó `set_nodelay(true)` y se agrupó el length-prefix y el payload en un único buffer de escritura atómico.
+- **Testing 100% determinista sin aleatoriedad:** Se eliminó la simulación de fallos por generadores pseudoaleatorios para evitar flakiness. Los rechazos y caídas técnicas en `mock_pagos` se controlan con flags explícitos (`--forzar-rechazo`, `--forzar-error`).
+- **Reglas de código de la cátedra:** Se mantuvo estrictamente un único `struct` o `enum` por archivo `.rs`, cero bloques `unsafe`, constantes centralizadas en `src/constantes.rs` y documentación `///` completa para `cargo doc`.
 
 ---
 
 ## 5. Conclusión y Decisiones Tomadas
 
 1. **Decisión del Protocolo:**
-   - Protobuf demostró ser un **83.3% más compacto** en tamaño de paquete (10 bytes vs 60 bytes en `ReservarRequest`) y aproximadamente el doble de rápido en CPU para serialización/deserialización pura.
-   - Sin embargo, en roundtrip TCP real sobre red local, ambos protocolos alcanzan tasas masivas superiores a **60.000 ops/seg** con latencias del orden de los **14 a 15 microsegundos**.
-   - **Elección final adoptada:** Se ratifica el uso de **NDJSON sobre sockets TCP** como el protocolo estándar del sistema. Ofrece un rendimiento ampliamente superior a la capacidad requerida por el estadio, simplifica radicalmente el desarrollo (evita wrappers binarios complejos) y permite inspección directa en terminal y archivos de logs sin intermediarios. Los datos formales quedaron asentados en [`docs/experimentos/01_benchmark_protocolos.md`](../experimentos/01_benchmark_protocolos.md).
+   - Protobuf demostró ser un **83.3% más compacto** en tamaño de paquete (10 bytes vs 60 bytes en `ReservarRequest`) y aproximadamente el doble de rápido en CPU para serialización pura.
+   - Sin embargo, en roundtrip TCP real sobre red local, ambos protocolos alcanzan tasas superiores a **55.000 ops/seg** con ~16 µs de latencia.
+   - **Elección final adoptada:** Se ratifica el uso de **NDJSON sobre sockets TCP** como el protocolo estándar del sistema. Ofrece un rendimiento ampliamente superior a la capacidad requerida por el estadio, simplifica el desarrollo y permite inspección directa en terminal y archivos de logs. El reporte formal quedó asentado en [`docs/experimentos/01_protocolos/reporte.md`](../experimentos/01_protocolos/reporte.md) y el dataset en [`docs/experimentos/01_protocolos/datos_crudos.csv`](../experimentos/01_protocolos/datos_crudos.csv).
 2. **Estado de los Mocks:**
    - Binarios `mock_pagos` y `mock_mail` 100% operativos, probados con reintentos idempotentes y persistencia de logs en `logs/`.
 3. **Puntapié para Concurrencia:**
@@ -182,6 +143,6 @@ Protobuf binario sobre sockets TCP nativos tiene contras? es todo lo bueno de rp
   - `tests/test_mocks_y_configuraciones.rs`
   - `tests/test_protocolo_serializacion.rs`
 - **Documentación de Experimentos:**
-  - `docs/experimentos/01_benchmark_protocolos.md`
+  - `docs/experimentos/01_protocolos/reporte.md` y `datos_crudos.csv`
 - **Registro de Prompt:**
   - `docs/prompts/02_benchmark_protocolos_y_mocks.md`

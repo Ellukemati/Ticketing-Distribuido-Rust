@@ -100,6 +100,11 @@ fn test_reporte_comparativo() {
     assert!(md.contains("Escenario B"));
     assert!(md.contains("| Escenario / Protocolo |"));
 
+    let csv = reporte.generar_csv();
+    assert!(csv.starts_with("escenario,iteraciones,throughput_ops_sec"));
+    assert!(csv.contains("Escenario A,1,"));
+    assert!(csv.contains("Escenario B,1,"));
+
     // Verifica que imprimir_consola no falle
     reporte.imprimir_consola();
 }
