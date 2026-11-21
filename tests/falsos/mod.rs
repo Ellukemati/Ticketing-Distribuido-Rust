@@ -1,5 +1,7 @@
 //! Dobles de prueba para los tests de compra.
+//!
+//! Cada archivo de tests usa solo una parte de estos dobles, por eso se permite código sin usar.
+#![allow(dead_code)]
 
 pub mod gestor_pagos_falso;
-
-pub use gestor_pagos_falso::GestorPagosFalso;
+pub mod procesador_falso;

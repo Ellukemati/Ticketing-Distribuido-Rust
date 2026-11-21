@@ -34,6 +34,17 @@ pub const CAPACIDAD_THREAD_POOL_DEFAULT: usize = 16;
 /// Duración predeterminada, en segundos, de una reserva temporal antes de vencer.
 pub const TTL_RESERVA_SEGUNDOS_DEFAULT: u64 = 120;
 
+/// Tiempo máximo, en milisegundos, que se espera cada paso de un cobro (conectar, enviar y
+/// recibir la respuesta) antes de darlo por incierto.
+///
+/// Tiene que ser bastante menor que el TTL de la reserva (`TTL_RESERVA_MS_DEFAULT`): el TTL
+/// cubre la compra entera, y el cobro es una parte de ella.
+pub const TIMEOUT_COBRO_MS_DEFAULT: u64 = 25_000;
+
+/// Precio provisorio de un asiento. El enunciado no define precios: el monto de una compra
+/// es este valor por la cantidad de asientos, hasta que el equipo decida otra cosa.
+pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
+
 /// Tamaño máximo, en bytes, de una línea NDJSON recibida por el nodo backend.
 pub const MAX_BYTES_LINEA_SOLICITUD: usize = 64 * 1024;
 

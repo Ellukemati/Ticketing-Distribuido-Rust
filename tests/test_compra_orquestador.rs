@@ -2,7 +2,7 @@
 
 mod falsos;
 
-use falsos::GestorPagosFalso;
+use falsos::gestor_pagos_falso::GestorPagosFalso;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use tp_besteffort::compra::{OrquestadorCompra, ResultadoCobro, ResultadoCompra, SolicitudCompra};
