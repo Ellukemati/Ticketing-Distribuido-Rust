@@ -1,6 +1,10 @@
 //! Despacho de solicitudes NDJSON recibidas en una conexión de cliente.
 
 use crate::cluster::estado_cluster::EstadoCluster;
+use crate::compra::{
+    GestorPagos, GestorPagosSinCobro, OrquestadorCompra, ResultadoCompra, SolicitudCompra,
+};
+use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
 use crate::dominio::PedidoId;
@@ -13,11 +17,13 @@ use std::time::Instant;
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
 ///
-/// Mientras no esté integrado el cobro, una reserva se confirma de inmediato:
-/// el pedido que exige el motor lo numera la sesión y el tiempo (`ahora`) se mide
-/// en milisegundos desde que se creó.
+/// Sugerir asientos y validar ingresos van directo al motor. Una compra pasa por el
+/// [`OrquestadorCompra`], que reserva, cobra y confirma o libera. El pedido que exige
+/// el motor lo numera la sesión y el tiempo (`ahora`) se mide en milisegundos desde
+/// que se creó.
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
+    orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
     inicio: Instant,
     ultimo_pedido: Mutex<PedidoId>,
@@ -25,13 +31,26 @@ pub struct SesionCliente {
 
 impl SesionCliente {
     /// Crea una sesión que delega las operaciones de negocio en el motor indicado.
+    ///
+    /// Sin un gestor de pagos real (ver [`con_pagos`](Self::con_pagos)) las compras no
+    /// se cobran: se confirman en el acto.
     pub fn nuevo(motor: Arc<dyn MotorReserva>) -> Self {
         Self {
+            orquestador: OrquestadorCompra::nuevo(
+                Arc::clone(&motor),
+                Arc::new(GestorPagosSinCobro),
+            ),
             motor,
             estado_cluster: None,
             inicio: Instant::now(),
             ultimo_pedido: Mutex::new(0),
         }
+    }
+
+    /// Hace que las compras de la sesión se cobren con el gestor de pagos indicado.
+    pub fn con_pagos(mut self, pagos: Arc<dyn GestorPagos>) -> Self {
+        self.orquestador = OrquestadorCompra::nuevo(Arc::clone(&self.motor), pagos);
+        self
     }
 
     /// Crea una sesión que acepta solicitudes solo cuando el estado de cluster local es líder.
@@ -57,30 +76,24 @@ impl SesionCliente {
         Ok(*ultimo)
     }
 
-    /// Reserva los asientos y confirma la compra en el acto, sin cobro.
+    /// Compra los asientos: reserva, cobra y confirma (o libera) con el orquestador.
     ///
-    /// Si la reserva se acepta pero la confirmación falla, los asientos quedan
-    /// reservados hasta que vence el TTL del motor.
+    /// El monto es provisorio: el precio por asiento por la cantidad de asientos.
     fn reservar(&self, solicitud: &ReservarRequestJson) -> RespuestaServidor {
-        let evento_id = solicitud.evento_id;
         let compra = self.nuevo_pedido().and_then(|pedido| {
-            self.motor.reservar_asientos(
-                evento_id,
-                &solicitud.asientos,
+            let compra = SolicitudCompra::nuevo(
                 pedido,
-                self.ahora_ms(),
-            )?;
-            let tickets = self.motor.confirmar_reserva(evento_id, pedido)?;
-            Ok((pedido, tickets))
+                solicitud.evento_id,
+                solicitud.asientos.clone(),
+                solicitud.cliente_id,
+                monto_total(solicitud.asientos.len()),
+            );
+            let resultado = self.orquestador.comprar(&compra, self.ahora_ms())?;
+            Ok((compra.transaccion_id(), resultado))
         });
 
         match compra {
-            Ok((pedido, tickets)) => {
-                RespuestaServidor::ResultadoReserva(ReservarResponseJson::exitosa(
-                    format!("TX-{evento_id}-P{pedido}"),
-                    tickets.into_iter().map(|ticket| ticket.ticket_id).collect(),
-                ))
-            }
+            Ok((transaccion_id, resultado)) => respuesta_de_compra(transaccion_id, resultado),
             Err(error) if es_rechazo_de_negocio(&error) => RespuestaServidor::ResultadoReserva(
                 ReservarResponseJson::fallida(error.to_string()),
             ),
@@ -168,6 +181,35 @@ impl SesionCliente {
                 .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
         }
     }
+}
+
+/// Monto provisorio de una compra: el precio por asiento por la cantidad de asientos.
+fn monto_total(cantidad_asientos: usize) -> u64 {
+    let cantidad = u64::try_from(cantidad_asientos).unwrap_or(u64::MAX);
+    PRECIO_ASIENTO_DEFAULT.saturating_mul(cantidad)
+}
+
+/// Traduce el resultado de una compra a la respuesta que recibe el cliente.
+///
+/// El protocolo solo distingue éxito de falla: los casos de falla se diferencian
+/// por el mensaje.
+fn respuesta_de_compra(transaccion_id: String, resultado: ResultadoCompra) -> RespuestaServidor {
+    let respuesta = match resultado {
+        ResultadoCompra::Confirmada { tickets, .. } => ReservarResponseJson::exitosa(
+            transaccion_id,
+            tickets.into_iter().map(|ticket| ticket.ticket_id).collect(),
+        ),
+        ResultadoCompra::Rechazada { motivo } => {
+            ReservarResponseJson::fallida(format!("Pago rechazado: {motivo}"))
+        }
+        ResultadoCompra::PagoIncierto { pedido, motivo } => ReservarResponseJson::fallida(format!(
+            "No se pudo confirmar el cobro del pedido {pedido}; la compra quedó pendiente: {motivo}"
+        )),
+        ResultadoCompra::ConfirmacionFallida { pedido, motivo } => ReservarResponseJson::fallida(
+            format!("Se cobró el pedido {pedido} pero no se pudo confirmar la compra: {motivo}"),
+        ),
+    };
+    RespuestaServidor::ResultadoReserva(respuesta)
 }
 
 /// Indica si el error es un rechazo esperable de la compra (asientos inválidos o ya

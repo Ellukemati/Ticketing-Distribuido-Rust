@@ -2,8 +2,9 @@
 
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
-    CAPACIDAD_THREAD_POOL_DEFAULT, PUERTO_CLUSTER_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT,
-    RUTA_CONFIGURACION_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
+    CAPACIDAD_THREAD_POOL_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_CLUSTER_DEFAULT,
+    PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT,
+    TIMEOUT_COBRO_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
 };
 use crate::red::modo_servidor::ModoServidor;
 use ini::Ini;
@@ -27,6 +28,12 @@ pub struct ConfigRed {
     pub modo: ModoServidor,
     /// Nodos configurados para formar parte del cluster, incluido el nodo local.
     pub nodos_cluster: Vec<NodoPar>,
+    /// Si es `false`, las compras no se cobran: se confirman en el acto.
+    pub cobrar: bool,
+    /// Dirección `host:puerto` del procesador de pagos.
+    pub direccion_pagos: String,
+    /// Tiempo máximo, en milisegundos, que se espera cada paso de un cobro.
+    pub timeout_cobro_ms: u64,
 }
 
 impl Default for ConfigRed {
@@ -39,6 +46,9 @@ impl Default for ConfigRed {
             ttl_reserva_segundos: TTL_RESERVA_SEGUNDOS_DEFAULT,
             modo: ModoServidor::default(),
             nodos_cluster: Vec::new(),
+            cobrar: true,
+            direccion_pagos: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_MOCK_PAGOS_DEFAULT}"),
+            timeout_cobro_ms: TIMEOUT_COBRO_MS_DEFAULT,
         }
     }
 }
@@ -91,6 +101,24 @@ impl ConfigRed {
         if let Some(valor) = seccion.get("modo") {
             config.modo = ModoServidor::from_str(valor)?;
         }
+        if let Some(valor) = seccion.get("timeout_cobro_ms") {
+            config.timeout_cobro_ms = valor.parse().map_err(|error| {
+                format!("timeout_cobro_ms inválido en '{}': {error}", ruta.display())
+            })?;
+        }
+        if let Some(pagos) = ini.section(Some("servidor_pagos")) {
+            let host = pagos.get("host").unwrap_or(HOST_LOCAL_LOOPBACK);
+            let puerto: u16 = match pagos.get("puerto") {
+                Some(valor) => valor.parse().map_err(|error| {
+                    format!(
+                        "puerto inválido en [servidor_pagos] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?,
+                None => PUERTO_MOCK_PAGOS_DEFAULT,
+            };
+            config.direccion_pagos = format!("{host}:{puerto}");
+        }
 
         config.nodos_cluster = Self::leer_nodos_cluster(&ini, ruta)?;
         if !config.nodos_cluster.is_empty() {
@@ -109,8 +137,8 @@ impl ConfigRed {
     /// Lee `config.ini` o la ruta indicada por `--config`, y luego aplica los argumentos CLI.
     ///
     /// Los argumentos `--id`, `--puerto`, `--puerto-cluster`,
-    /// `--capacidad-thread-pool`, `--ttl-reserva-segundos` y `--modo` tienen
-    /// prioridad sobre el archivo INI.
+    /// `--capacidad-thread-pool`, `--ttl-reserva-segundos`, `--modo`, `--pagos`,
+    /// `--timeout-cobro-ms` y `--sin-pagos` tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let ruta = Self::ruta_configuracion(args)?;
         let id_nodo = Self::id_nodo_argumentos(args)?;
@@ -285,6 +313,24 @@ impl ConfigRed {
                     self.modo =
                         ModoServidor::from_str(Self::valor_argumento(args, indice, "--modo")?)?;
                     indice += 2;
+                }
+                "--pagos" => {
+                    self.direccion_pagos =
+                        Self::valor_argumento(args, indice, "--pagos")?.to_owned();
+                    indice += 2;
+                }
+                "--timeout-cobro-ms" => {
+                    self.timeout_cobro_ms =
+                        Self::valor_argumento(args, indice, "--timeout-cobro-ms")?
+                            .parse()
+                            .map_err(|error| {
+                                format!("Valor inválido para --timeout-cobro-ms: {error}")
+                            })?;
+                    indice += 2;
+                }
+                "--sin-pagos" => {
+                    self.cobrar = false;
+                    indice += 1;
                 }
                 argumento if argumento.starts_with("--") => {
                     return Err(format!("Argumento desconocido: {argumento}"));
