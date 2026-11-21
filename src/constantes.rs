@@ -61,8 +61,9 @@ pub const RUTA_LOG_PAGOS_DEFAULT: &str = "logs/pagos_mes.jsonl";
 /// Ruta predeterminada del log de despachos de tickets digitales por correo.
 pub const RUTA_LOG_MAILS_DEFAULT: &str = "logs/mails_enviados.log";
 
-/// Ruta de salida para el reporte de benchmarks de protocolos.
-pub const RUTA_REPORTE_BENCHMARK_PROTOCOLOS: &str = "docs/experimentos/01_benchmark_protocolos.md";
+/// Ruta de salida para los datos crudos del benchmark de protocolos en formato CSV.
+pub const RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV: &str =
+    "docs/experimentos/01_protocolos/datos_crudos.csv";
 
 // ============================================================================
 // Simulación y Casos de Prueba Deterministas del Mock de Pagos

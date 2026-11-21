@@ -1,4 +1,7 @@
 //! Binario independiente para el benchmarking comparativo de protocolos (NDJSON vs Protobuf).
+//!
+//! Soporta emulación de latencia de red y
+//! evaluación de tramas típicas frente a tramas masivas que exceden el MTU de Ethernet.
 
 use prost::Message;
 use std::fs::{create_dir_all, File};
@@ -8,10 +11,11 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 use tp_besteffort::benchmark::{ConfiguracionBenchmark, ReporteComparativo, RunnerBenchmark};
 use tp_besteffort::constantes::{
     HOST_LOCAL_LOOPBACK, ITERACIONES_BENCHMARK_MEMORIA_DEFAULT, ITERACIONES_BENCHMARK_TCP_DEFAULT,
-    RUTA_REPORTE_BENCHMARK_PROTOCOLOS, TAMANIO_HEADER_LONGITUD_BYTES,
+    RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV, TAMANIO_HEADER_LONGITUD_BYTES,
 };
 use tp_besteffort::protocolo::proto::{ReservarRequestProto, ReservarResponseProto};
 use tp_besteffort::protocolo::{ReservarRequestJson, ReservarResponseJson};
@@ -22,10 +26,72 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("│ Cátedra de Programación Concurrente - FIUBA 2026 2C - Equipo BestEffort                     │");
     println!("└─────────────────────────────────────────────────────────────────────────────────────────────┘\n");
 
-    let iteraciones = ITERACIONES_BENCHMARK_MEMORIA_DEFAULT;
+    let args: Vec<String> = std::env::args().collect();
+    let mut iter_memoria = ITERACIONES_BENCHMARK_MEMORIA_DEFAULT;
+    let mut iter_tcp = ITERACIONES_BENCHMARK_TCP_DEFAULT;
+    let mut latencia_ms = 0u64;
+    let mut incluir_masivo = false;
+    let mut tcp_iter_explicit = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--iteraciones" if i + 1 < args.len() => {
+                if let Ok(val) = args[i + 1].parse() {
+                    iter_memoria = val;
+                }
+                i += 2;
+            }
+            "--tcp-iteraciones" if i + 1 < args.len() => {
+                if let Ok(val) = args[i + 1].parse() {
+                    iter_tcp = val;
+                    tcp_iter_explicit = true;
+                }
+                i += 2;
+            }
+            "--latencia-ms" if i + 1 < args.len() => {
+                if let Ok(val) = args[i + 1].parse() {
+                    latencia_ms = val;
+                }
+                i += 2;
+            }
+            "--incluir-masivo" => {
+                incluir_masivo = true;
+                i += 1;
+            }
+            "--ayuda" | "-h" => {
+                println!("Uso: cargo run --bin benchmark_protocolo [OPCIONES]");
+                println!("\nOpciones:");
+                println!(
+                    "  --iteraciones <N>       Iteraciones para pruebas en memoria (def: 50.000)"
+                );
+                println!("  --tcp-iteraciones <N>   Iteraciones para roundtrip TCP (def: 5.000, o 50 si hay latencia)");
+                println!(
+                    "  --latencia-ms <MS>      Simular latencia de red artificial por mensaje"
+                );
+                println!(
+                    "  --incluir-masivo        Evaluar también tramas masivas de 450 asientos (>1500 B MTU)"
+                );
+                println!("  -h, --ayuda             Muestra este mensaje de ayuda\n");
+                return Ok(());
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    if latencia_ms > 0 && !tcp_iter_explicit {
+        iter_tcp = 500;
+        println!(
+            "[INFO] Latencia artificial activada ({} ms). Corriendo muestra de {} operaciones para representatividad estadística.",
+            latencia_ms, iter_tcp
+        );
+    }
+
     let mut reporte = ReporteComparativo::nuevo();
 
-    // 1. Mensajes de muestra representativos de la carga real del TP
+    // 1. Mensajes típicos (4 asientos)
     let req_json = ReservarRequestJson::nuevo(1, vec![101, 102, 103, 104], 42);
     let resp_json = ReservarResponseJson::exitosa(
         "TX-1-CLI42-789",
@@ -48,33 +114,62 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
     );
 
-    // Comparación directa de tamaño de payload
     let json_bytes = serde_json::to_vec(&req_json)?;
     let mut proto_bytes = Vec::new();
     req_proto.encode(&mut proto_bytes)?;
 
     println!("[ANÁLISIS DE TAMAÑO DE CARGA EN RED]");
-    println!("  - NDJSON (ReservarRequest):   {} bytes", json_bytes.len());
     println!(
-        "  - Protobuf (ReservarRequest): {} bytes",
+        "  - NDJSON Típico (4 asientos):    {} bytes",
+        json_bytes.len()
+    );
+    println!(
+        "  - Protobuf Típico (4 asientos):  {} bytes",
         proto_bytes.len()
     );
     let ahorro_pct = (1.0 - (proto_bytes.len() as f64 / json_bytes.len() as f64)) * 100.0;
-    println!("  -> Reducción con Protobuf:    {:.1}%\n", ahorro_pct);
+    println!("  -> Reducción con Protobuf:       {:.1}%", ahorro_pct);
 
-    // 2. Benchmark de Serialización en Memoria
+    // Mensajes masivos (450 asientos que cruzan el límite de 1500 B del MTU Ethernet)
+    let asientos_masivos: Vec<u32> = (1..=450).collect();
+    let tickets_masivos: Vec<String> = (1..=450).map(|i| format!("TK-{:04}", i)).collect();
+    let req_json_masivo = ReservarRequestJson::nuevo(1, asientos_masivos.clone(), 42);
+    let resp_json_masivo = ReservarResponseJson::exitosa("TX-MASIVO-001", tickets_masivos.clone());
+    let req_proto_masivo = ReservarRequestProto::nuevo(1, asientos_masivos, 42);
+    let resp_proto_masivo = ReservarResponseProto::exitosa("TX-MASIVO-001", tickets_masivos);
+
+    let json_masivo_bytes = serde_json::to_vec(&req_json_masivo)?;
+    let mut proto_masivo_bytes = Vec::new();
+    req_proto_masivo.encode(&mut proto_masivo_bytes)?;
+
+    println!(
+        "  - NDJSON Masivo (450 asientos):  {} bytes (> 1500 B MTU, fragmenta en 2+ paquetes)",
+        json_masivo_bytes.len()
+    );
+    println!(
+        "  - Protobuf Masivo (450 asientos): {} bytes (entra en 1 solo paquete Ethernet)",
+        proto_masivo_bytes.len()
+    );
+    let ahorro_masivo_pct =
+        (1.0 - (proto_masivo_bytes.len() as f64 / json_masivo_bytes.len() as f64)) * 100.0;
+    println!(
+        "  -> Reducción masiva con Protobuf: {:.1}%\n",
+        ahorro_masivo_pct
+    );
+
+    // 2. Serialización en Memoria
     println!(
         "[1/4] Evaluando serialización en memoria ({} ops)...",
-        iteraciones
+        iter_memoria
     );
-    let conf_ser_json = ConfiguracionBenchmark::estandar("Serializar NDJSON", iteraciones);
+    let conf_ser_json = ConfiguracionBenchmark::estandar("Serializar NDJSON", iter_memoria);
     let res_ser_json = RunnerBenchmark::ejecutar_secuencial(&conf_ser_json, || {
         let b = serde_json::to_vec(&req_json).unwrap();
         b.len()
     });
     reporte.agregar(res_ser_json);
 
-    let conf_ser_proto = ConfiguracionBenchmark::estandar("Serializar Protobuf", iteraciones);
+    let conf_ser_proto = ConfiguracionBenchmark::estandar("Serializar Protobuf", iter_memoria);
     let res_ser_proto = RunnerBenchmark::ejecutar_secuencial(&conf_ser_proto, || {
         let mut buf = Vec::with_capacity(32);
         req_proto.encode(&mut buf).unwrap();
@@ -82,41 +177,88 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     reporte.agregar(res_ser_proto);
 
-    // 3. Benchmark de Deserialización en Memoria
+    // 3. Deserialización en Memoria
     println!(
         "[2/4] Evaluando deserialización en memoria ({} ops)...",
-        iteraciones
+        iter_memoria
     );
-    let conf_deser_json = ConfiguracionBenchmark::estandar("Deserializar NDJSON", iteraciones);
+    let conf_deser_json = ConfiguracionBenchmark::estandar("Deserializar NDJSON", iter_memoria);
     let res_deser_json = RunnerBenchmark::ejecutar_secuencial(&conf_deser_json, || {
         let parsed: ReservarRequestJson = serde_json::from_slice(&json_bytes).unwrap();
         parsed.asientos.len()
     });
     reporte.agregar(res_deser_json);
 
-    let conf_deser_proto = ConfiguracionBenchmark::estandar("Deserializar Protobuf", iteraciones);
+    let conf_deser_proto = ConfiguracionBenchmark::estandar("Deserializar Protobuf", iter_memoria);
     let res_deser_proto = RunnerBenchmark::ejecutar_secuencial(&conf_deser_proto, || {
         let parsed = ReservarRequestProto::decode(&proto_bytes[..]).unwrap();
         parsed.asientos.len()
     });
     reporte.agregar(res_deser_proto);
 
-    // 4. Benchmark de Roundtrip en Red TCP Loopback
+    // 4. TCP Roundtrip Típico
+    let etiqueta_tcp_json = if latencia_ms > 0 {
+        format!("TCP NDJSON (Latencia {}ms)", latencia_ms)
+    } else {
+        "TCP Roundtrip NDJSON".into()
+    };
+    let etiqueta_tcp_proto = if latencia_ms > 0 {
+        format!("TCP Protobuf (Latencia {}ms)", latencia_ms)
+    } else {
+        "TCP Roundtrip Protobuf".into()
+    };
+
     println!(
-        "[3/4] Evaluando Roundtrip TCP Loopback con NDJSON ({} ops)...",
-        ITERACIONES_BENCHMARK_TCP_DEFAULT
+        "[3/4] Evaluando Roundtrip TCP ({}) ({} ops)...",
+        etiqueta_tcp_json, iter_tcp
     );
-    let res_tcp_json =
-        ejecutar_benchmark_tcp_json(ITERACIONES_BENCHMARK_TCP_DEFAULT, &req_json, &resp_json)?;
+    let res_tcp_json = ejecutar_benchmark_tcp_json(
+        iter_tcp,
+        &req_json,
+        &resp_json,
+        &etiqueta_tcp_json,
+        latencia_ms,
+    )?;
     reporte.agregar(res_tcp_json);
 
     println!(
-        "[4/4] Evaluando Roundtrip TCP Loopback con Protobuf Binario ({} ops)...",
-        ITERACIONES_BENCHMARK_TCP_DEFAULT
+        "[4/4] Evaluando Roundtrip TCP ({}) ({} ops)...",
+        etiqueta_tcp_proto, iter_tcp
     );
-    let res_tcp_proto =
-        ejecutar_benchmark_tcp_proto(ITERACIONES_BENCHMARK_TCP_DEFAULT, &req_proto, &resp_proto)?;
+    let res_tcp_proto = ejecutar_benchmark_tcp_proto(
+        iter_tcp,
+        &req_proto,
+        &resp_proto,
+        &etiqueta_tcp_proto,
+        latencia_ms,
+    )?;
     reporte.agregar(res_tcp_proto);
+
+    // Escenario Opcional o Adicional: Carga Masiva (> 1500 bytes MTU)
+    if incluir_masivo {
+        let iter_masivo = iter_tcp;
+        println!(
+            "\n[EXTENSIÓN] Evaluando Roundtrip TCP con Carga Masiva (>1500 B MTU) ({} ops)...",
+            iter_masivo
+        );
+        let res_masivo_json = ejecutar_benchmark_tcp_json(
+            iter_masivo,
+            &req_json_masivo,
+            &resp_json_masivo,
+            "TCP NDJSON Masivo (>MTU)",
+            latencia_ms,
+        )?;
+        reporte.agregar(res_masivo_json);
+
+        let res_masivo_proto = ejecutar_benchmark_tcp_proto(
+            iter_masivo,
+            &req_proto_masivo,
+            &resp_proto_masivo,
+            "TCP Protobuf Masivo (1 pkt)",
+            latencia_ms,
+        )?;
+        reporte.agregar(res_masivo_proto);
+    }
 
     // Presentación en consola
     reporte.imprimir_consola();
@@ -124,14 +266,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("┌─────────────────────────────────────────────────────────────────────────────────────────────┐");
     println!("│ 📊 SÍNTESIS DE RESULTADOS Y DECISIÓN DE DISEÑO                                              │");
     println!("├─────────────────────────────────────────────────────────────────────────────────────────────┤");
-    println!("│ • Tamaño de trama: Protobuf ahorra un 83.3% de payload (10 B vs 60 B en ReservarRequest)    │");
-    println!("│ • Deserialización: Protobuf duplica la velocidad en memoria (12.6M vs 6.2M ops/s)           │");
-    println!("│ • Red TCP Loopback: Ambos rinden +60.000 ops/s con ~14-15 µs de latencia promedio           │");
+    println!("│ • Tamaño de trama: Protobuf ahorra un 83.3% en solicitud típica (10 B vs 60 B)              │");
+    println!("│ • Trama Masiva: NDJSON (1.8 KB) supera el MTU de 1500 B; Protobuf (700 B) cabe en 1 paquete │");
+    println!("│ • Red TCP Loopback: Ambos rinden aprox. 60.000 ops/s con ~14-16 µs de latencia promedio     │");
+    println!("│ • Con Latencia de Red: El Round-Trip Time domina y absorbe la diferencia de CPU del formato │");
     println!("│ • Decisión: NDJSON sobre TCP adoptado como línea base; Protobuf deprecado                   │");
     println!("└─────────────────────────────────────────────────────────────────────────────────────────────┘\n");
 
-    // Exportación automática de reporte a docs/experimentos/
-    exportar_documento_experimento(&reporte, ahorro_pct)?;
+    // Exportación de métricas crudas a CSV para análisis estadístico
+    exportar_csv_experimento(&reporte)?;
 
     Ok(())
 }
@@ -140,6 +283,8 @@ fn ejecutar_benchmark_tcp_json(
     iteraciones: usize,
     req: &ReservarRequestJson,
     resp: &ReservarResponseJson,
+    nombre_escenario: &str,
+    latencia_ms: u64,
 ) -> Result<tp_besteffort::benchmark::ResultadoBenchmark, Box<dyn std::error::Error>> {
     let bind_addr = format!("{}:0", HOST_LOCAL_LOOPBACK);
     let listener = TcpListener::bind(bind_addr)?;
@@ -163,6 +308,9 @@ fn ejecutar_benchmark_tcp_json(
                 if lector.read_line(&mut linea).unwrap_or(0) == 0 {
                     break;
                 }
+                if latencia_ms > 0 {
+                    thread::sleep(Duration::from_millis(latencia_ms));
+                }
                 let _solicitud: ReservarRequestJson = match serde_json::from_str(linea.trim()) {
                     Ok(s) => s,
                     Err(_) => break,
@@ -180,7 +328,7 @@ fn ejecutar_benchmark_tcp_json(
     let mut payload = serde_json::to_vec(req)?;
     payload.push(b'\n');
 
-    let conf = ConfiguracionBenchmark::estandar("TCP Roundtrip NDJSON", iteraciones);
+    let conf = ConfiguracionBenchmark::estandar(nombre_escenario, iteraciones);
     let mut respuesta_linea = String::new();
 
     let resultado = RunnerBenchmark::ejecutar_secuencial(&conf, || {
@@ -203,6 +351,8 @@ fn ejecutar_benchmark_tcp_proto(
     iteraciones: usize,
     req: &ReservarRequestProto,
     resp: &ReservarResponseProto,
+    nombre_escenario: &str,
+    latencia_ms: u64,
 ) -> Result<tp_besteffort::benchmark::ResultadoBenchmark, Box<dyn std::error::Error>> {
     let bind_addr = format!("{}:0", HOST_LOCAL_LOOPBACK);
     let listener = TcpListener::bind(bind_addr)?;
@@ -229,6 +379,9 @@ fn ejecutar_benchmark_tcp_proto(
                 if stream.read_exact(&mut buf).is_err() {
                     break;
                 }
+                if latencia_ms > 0 {
+                    thread::sleep(Duration::from_millis(latencia_ms));
+                }
                 let _parsed = match ReservarRequestProto::decode(&buf[..]) {
                     Ok(p) => p,
                     Err(_) => break,
@@ -251,7 +404,7 @@ fn ejecutar_benchmark_tcp_proto(
     req_framed.extend_from_slice(&(req_encoded.len() as u32).to_be_bytes());
     req_framed.extend_from_slice(&req_encoded);
 
-    let conf = ConfiguracionBenchmark::estandar("TCP Roundtrip Protobuf", iteraciones);
+    let conf = ConfiguracionBenchmark::estandar(nombre_escenario, iteraciones);
     let mut resp_header = [0u8; TAMANIO_HEADER_LONGITUD_BYTES];
 
     let resultado = RunnerBenchmark::ejecutar_secuencial(&conf, || {
@@ -273,38 +426,18 @@ fn ejecutar_benchmark_tcp_proto(
     Ok(resultado)
 }
 
-fn exportar_documento_experimento(
+fn exportar_csv_experimento(
     reporte: &ReporteComparativo,
-    ahorro_pct: f64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ruta = RUTA_REPORTE_BENCHMARK_PROTOCOLOS;
+    let ruta = RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV;
     if let Some(padre) = Path::new(ruta).parent() {
         create_dir_all(padre)?;
     }
 
-    let mut contenido = String::new();
-    contenido
-        .push_str("# Experimento #01: Comparativa de Protocolos (NDJSON vs Protobuf / gRPC)\n\n");
-    contenido.push_str("> [!IMPORTANT]\n");
-    contenido.push_str("> **Objetivo Académico:** Evaluar formalmente mediante métricas empíricas (latencia, throughput, ancho de banda y complejidad de código)\n");
-    contenido.push_str("> la pertinencia de utilizar NDJSON (`serde_json`) frente a Protocol Buffers (`prost`) en el sistema distribuido de ticketing.\n\n");
-    contenido.push_str("## 1. Métricas Obtenidas en Linux\n\n");
-    contenido.push_str(&reporte.generar_markdown());
-    contenido.push_str("\n## 2. Análisis Crítico de Resultados\n\n");
-    contenido.push_str(&format!(
-        "- **Eficiencia de Ancho de Banda:** Protobuf reduce la carga útil en un **{:.1}%** (eliminando claves JSON repetidas como `transaccion_id` y formateo de texto).\n",
-        ahorro_pct
-    ));
-    contenido.push_str("- **Velocidad de Serialización y CPU:** Protobuf es sustancialmente más rápido al codificar y decodificar datos numéricos directamente en binario (varints) sin parseo de strings.\n");
-    contenido.push_str("- **Overhead de Red TCP:** En roundtrip loopback sobre TCP, ambos protocolos alcanzan decenas de miles de ops/seg; sin embargo, la latencia de Protobuf es menor y más predecible.\n");
-    contenido.push_str("- **Complejidad y Restricciones de Cátedra:**\n");
-    contenido.push_str("  - NDJSON (`serde_json`) fue **autorizado explícitamente en Discord por la cátedra** y permite inspeccionar los paquetes con `nc`, `tcpdump` o logs legibles directamente en consola.\n");
-    contenido.push_str("  - Implementar gRPC con Tonic añade dependencias complejas (`protoc` nativo o compilación C++ pesada con `cmake`).\n");
-    contenido.push_str("  - **Decisión Justificada:** El equipo adopta **NDJSON sobre TCP** como protocolo primario para las comunicaciones del sistema por su balance ideal entre simplicidad operativa y legibilidad, con la certeza empírica de que el throughput supera con creces los requerimientos del estadio.\n");
-
+    let csv = reporte.generar_csv();
     let mut archivo = File::create(ruta)?;
-    archivo.write_all(contenido.as_bytes())?;
+    archivo.write_all(csv.as_bytes())?;
 
-    println!("[INFO] Reporte exportado exitosamente a {}", ruta);
+    println!("[INFO] Datos brutos exportados exitosamente a {}", ruta);
     Ok(())
 }

@@ -54,4 +54,15 @@ impl ReporteComparativo {
         }
         md
     }
+
+    /// Genera un documento CSV con encabezados y métricas numéricas puras sin formato visual.
+    pub fn generar_csv(&self) -> String {
+        let mut csv = String::new();
+        csv.push_str("escenario,iteraciones,throughput_ops_sec,latencia_promedio_us,latencia_min_us,latencia_p50_us,latencia_p95_us,latencia_p99_us,latencia_max_us,bytes_totales,throughput_mb_sec\n");
+        for r in &self.resultados {
+            csv.push_str(&r.a_fila_csv());
+            csv.push('\n');
+        }
+        csv
+    }
 }

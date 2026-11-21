@@ -116,4 +116,22 @@ impl ResultadoBenchmark {
             self.throughput_mb_sec
         )
     }
+
+    /// Retorna los valores estadísticos formateados como una fila CSV con datos puros.
+    pub fn a_fila_csv(&self) -> String {
+        format!(
+            "{},{},{:.2},{:.2},{},{},{},{},{},{},{:.2}",
+            self.nombre,
+            self.iteraciones,
+            self.throughput_ops_sec,
+            self.latencia_promedio_us,
+            self.latencia_min_us,
+            self.latencia_p50_us,
+            self.latencia_p95_us,
+            self.latencia_p99_us,
+            self.latencia_max_us,
+            self.bytes_totales,
+            self.throughput_mb_sec
+        )
+    }
 }
