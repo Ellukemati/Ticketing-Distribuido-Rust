@@ -2,7 +2,9 @@
 
 use std::env;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tp_besteffort::cluster::EstadoCluster;
+use tp_besteffort::compra::GestorPagosTcp;
 use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::constantes::{
     EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
@@ -26,8 +28,26 @@ fn main() -> Result<(), String> {
     }
 }
 
-/// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
+/// Construye la sesión del nodo y la configura para cobrar contra el procesador de pagos.
+///
+/// Con `--sin-pagos` las compras no se cobran y se confirman en el acto.
 fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), String> {
+    let (sesion, descripcion) = crear_sesion_base(config)?;
+    if !config.cobrar {
+        return Ok((Arc::new(sesion), format!("{descripcion}; sin cobros")));
+    }
+
+    let timeout = Duration::from_millis(config.timeout_cobro_ms);
+    let pagos = GestorPagosTcp::nuevo(config.direccion_pagos.clone(), timeout);
+    let descripcion = format!(
+        "{descripcion}; cobros en {} (timeout {} ms)",
+        config.direccion_pagos, config.timeout_cobro_ms
+    );
+    Ok((Arc::new(sesion.con_pagos(Arc::new(pagos))), descripcion))
+}
+
+/// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
+fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
     let evento = Evento::nuevo(
         EVENTO_DEFAULT_ID,
         EVENTO_DEFAULT_NOMBRE,
@@ -38,10 +58,7 @@ fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), Stri
     let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
 
     if config.nodos_cluster.is_empty() {
-        return Ok((
-            Arc::new(SesionCliente::nuevo(motor)),
-            String::from("instancia única"),
-        ));
+        return Ok((SesionCliente::nuevo(motor), String::from("instancia única")));
     }
 
     let estado = EstadoCluster::nuevo_estatico(config.id_nodo, &config.nodos_cluster)?;
@@ -54,7 +71,7 @@ fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), Stri
     );
     let sesion = SesionCliente::con_cluster(motor, Arc::new(RwLock::new(estado)));
 
-    Ok((Arc::new(sesion), descripcion))
+    Ok((sesion, descripcion))
 }
 
 /// Determina la dirección de escucha del nodo local a partir de la configuración.
