@@ -58,6 +58,23 @@ fn test_servidor_pool_atiende_varias_solicitudes_en_la_misma_conexion() {
 }
 
 #[test]
+fn test_servidor_pool_deja_de_servir_al_detenerlo() {
+    let motor = Arc::new(MotorReservaMock::nuevo());
+    let sesion = Arc::new(SesionCliente::nuevo(motor));
+    let servidor =
+        Arc::new(ServidorTcpPool::nuevo("0.0.0.0:0", 1, sesion).expect("Crear servidor"));
+    let hilo = {
+        let servidor = Arc::clone(&servidor);
+        thread::spawn(move || servidor.servir())
+    };
+
+    servidor.detener().expect("Detener servidor");
+    hilo.join()
+        .expect("El hilo de servir no entró en pánico")
+        .expect("servir termina sin error");
+}
+
+#[test]
 fn test_servidor_pool_descarta_lineas_que_exceden_el_limite() {
     let direccion = iniciar_servidor();
     let mut cliente = TcpStream::connect(direccion).expect("Conectar cliente");

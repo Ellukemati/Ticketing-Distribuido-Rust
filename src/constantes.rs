@@ -28,6 +28,10 @@ pub const PUERTO_NODO_BACKEND_DEFAULT: u16 = 8080;
 /// Cantidad predeterminada de workers para el servidor bloqueante con ThreadPool.
 pub const CAPACIDAD_THREAD_POOL_DEFAULT: usize = 16;
 
+/// Tiempo máximo, en milisegundos, de la conexión a la propia dirección que desbloquea
+/// el `accept` de un listener al detenerlo. Es una conexión local, así que debe ser corta.
+pub const TIMEOUT_DESBLOQUEO_LISTENER_MS: u64 = 500;
+
 /// Duración predeterminada, en segundos, de una reserva temporal antes de vencer.
 pub const TTL_RESERVA_SEGUNDOS_DEFAULT: u64 = 120;
 
@@ -44,6 +48,47 @@ pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
 
 /// Tamaño máximo, en bytes, de una línea NDJSON recibida por el nodo backend.
 pub const MAX_BYTES_LINEA_SOLICITUD: usize = 64 * 1024;
+
+// ============================================================================
+// Cluster: plano de control
+// ============================================================================
+
+/// Tiempo máximo, en milisegundos, para conectar con el puerto de control de otro nodo.
+///
+/// Si se supera, el nodo se considera caído y el mensaje del anillo pasa al siguiente.
+pub const TIMEOUT_CONEXION_CONTROL_MS: u64 = 500;
+
+/// Tiempo máximo, en milisegundos, que se espera el `Ack` de un mensaje del anillo.
+pub const TIMEOUT_RESPUESTA_CONTROL_MS: u64 = 1_000;
+
+/// Tiempo máximo, en milisegundos, que puede durar una elección sin que llegue el
+/// anuncio `Coordinador`. Al vencer, el nodo inicia una elección en una ronda nueva.
+pub const TIMEOUT_ELECCION_MS: u64 = 5_000;
+
+/// Período, en milisegundos, entre dos heartbeats al sucesor del anillo.
+pub const INTERVALO_HEARTBEAT_MS: u64 = 1_000;
+
+/// Tiempo máximo, en milisegundos, sin `Ack` de heartbeat del sucesor antes de
+/// considerarlo caído. Es varias veces el intervalo para tolerar un heartbeat perdido.
+pub const TIMEOUT_HEARTBEAT_MS: u64 = 3_000;
+
+/// Tiempo máximo, en milisegundos, que un seguidor espera la respuesta del líder a una
+/// operación reenviada. Una compra incluye el cobro, así que supera a
+/// `TIMEOUT_COBRO_MS_DEFAULT` con margen para conectar con el servicio de pagos.
+pub const TIMEOUT_RESPUESTA_OPERACION_MS: u64 = 2 * TIMEOUT_COBRO_MS_DEFAULT;
+
+/// Tiempo máximo, en milisegundos, que un seguidor espera a conocer un líder (o uno
+/// nuevo, tras una falla) antes de responder error al cliente. Cubre la detección de la
+/// caída por heartbeat más una elección completa.
+pub const TIMEOUT_ESPERA_LIDER_MS: u64 = TIMEOUT_HEARTBEAT_MS + TIMEOUT_ELECCION_MS;
+
+/// Período, en milisegundos, con el que un seguidor vuelve a leer la copia del estado
+/// mientras espera a que se conozca el líder.
+pub const INTERVALO_CONSULTA_LIDER_MS: u64 = 100;
+
+/// Máximo de nodos a los que un seguidor envía una misma operación (por `NoSoyLider` o
+/// por un líder que no acepta conexiones) antes de responder error al cliente.
+pub const MAX_INTENTOS_REENVIO_LIDER: usize = 4;
 
 // ============================================================================
 // Rutas de Archivos y Logs por Defecto
