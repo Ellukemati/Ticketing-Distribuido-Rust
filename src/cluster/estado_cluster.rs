@@ -11,16 +11,16 @@ pub struct EstadoCluster {
     pub id_propio: u32,
     /// Rol actual del nodo local.
     pub rol: RolNodo,
-    /// Información de red del líder actual.
-    pub lider: NodoPar,
+    /// Identificador del líder actual, o `None` mientras no haya terminado una elección.
+    pub lider: Option<u32>,
 }
 
 impl EstadoCluster {
-    /// Crea un estado estático cuyo líder es el nodo de mayor identificador.
+    /// Crea el estado inicial de un nodo: sin líder conocido y con rol pasivo.
     ///
-    /// En etapas posteriores, los heartbeats y la elección Bully actualizarán
-    /// `rol` y `lider` ante la caída del líder actual.
-    pub fn nuevo_estatico(id_propio: u32, nodos: &[NodoPar]) -> Result<Self, String> {
+    /// Falla si no hay nodos configurados, si un identificador se repite o si el
+    /// nodo local no figura entre los pares.
+    pub fn nuevo(id_propio: u32, nodos: &[NodoPar]) -> Result<Self, String> {
         if nodos.is_empty() {
             return Err(String::from(
                 "No se puede crear un cluster sin nodos configurados",
@@ -43,21 +43,10 @@ impl EstadoCluster {
             ));
         }
 
-        let lider = nodos
-            .iter()
-            .max_by_key(|nodo| nodo.id)
-            .cloned()
-            .ok_or_else(|| String::from("No se pudo determinar el líder"))?;
-        let rol = if lider.id == id_propio {
-            RolNodo::Lider
-        } else {
-            RolNodo::Replica
-        };
-
         Ok(Self {
             id_propio,
-            rol,
-            lider,
+            rol: RolNodo::Replica,
+            lider: None,
         })
     }
 

@@ -81,12 +81,6 @@ fn test_respuestas_formato_plano_con_tipo() {
         json!({"tipo": "ResultadoIngreso", "permitido": true, "motivo": "Acceso autorizado"})
     );
 
-    let no_lider = RespuestaServidor::no_soy_lider(3, "127.0.0.1:8083");
-    assert_eq!(
-        como_valor(&no_lider),
-        json!({"tipo": "NoSoyLider", "lider_id": 3, "direccion": "127.0.0.1:8083"})
-    );
-
     let error = RespuestaServidor::error("JSON inválido");
     assert_eq!(
         como_valor(&error),
@@ -104,7 +98,6 @@ fn test_roundtrip_respuestas() {
         )),
         RespuestaServidor::ResultadoReserva(ReservarResponseJson::fallida("Asiento ocupado")),
         RespuestaServidor::ResultadoIngreso(IngresoResponseJson::denegado("Ticket ya utilizado")),
-        RespuestaServidor::no_soy_lider(2, "127.0.0.1:8082"),
         RespuestaServidor::error("Evento #9 no encontrado"),
     ];
     for respuesta in respuestas {

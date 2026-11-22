@@ -1,6 +1,5 @@
 //! Despacho de solicitudes NDJSON recibidas en una conexión de cliente.
 
-use crate::cluster::estado_cluster::EstadoCluster;
 use crate::compra::{
     GestorPagos, GestorPagosSinCobro, OrquestadorCompra, ResultadoCompra, SolicitudCompra,
 };
@@ -12,7 +11,7 @@ use crate::protocolo::{
     IngresoResponseJson, ReservarRequestJson, ReservarResponseJson, RespuestaServidor,
     SolicitudCliente, SugerirResponseJson,
 };
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
@@ -24,7 +23,6 @@ use std::time::Instant;
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
     orquestador: OrquestadorCompra,
-    estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
     inicio: Instant,
     ultimo_pedido: Mutex<PedidoId>,
 }
@@ -41,7 +39,6 @@ impl SesionCliente {
                 Arc::new(GestorPagosSinCobro),
             ),
             motor,
-            estado_cluster: None,
             inicio: Instant::now(),
             ultimo_pedido: Mutex::new(0),
         }
@@ -51,17 +48,6 @@ impl SesionCliente {
     pub fn con_pagos(mut self, pagos: Arc<dyn GestorPagos>) -> Self {
         self.orquestador = OrquestadorCompra::nuevo(Arc::clone(&self.motor), pagos);
         self
-    }
-
-    /// Crea una sesión que acepta solicitudes solo cuando el estado de cluster local es líder.
-    pub fn con_cluster(
-        motor: Arc<dyn MotorReserva>,
-        estado_cluster: Arc<RwLock<EstadoCluster>>,
-    ) -> Self {
-        Self {
-            estado_cluster: Some(estado_cluster),
-            ..Self::nuevo(motor)
-        }
     }
 
     /// Milisegundos transcurridos desde la creación de la sesión (el `ahora` del motor).
@@ -124,28 +110,6 @@ impl SesionCliente {
 
     /// Ejecuta una solicitud ya deserializada contra el motor de reservas.
     pub fn procesar_solicitud(&self, solicitud: SolicitudCliente) -> RespuestaServidor {
-        // Modularizar el codigo para manejar el estado del cluster en otra funcion aparte.
-        if let Some(estado_compartido) = &self.estado_cluster {
-            let redireccion = {
-                let estado = match estado_compartido.read() {
-                    Ok(estado) => estado,
-                    Err(_) => {
-                        return RespuestaServidor::error(
-                            "El estado compartido del cluster se encuentra envenenado",
-                        );
-                    }
-                };
-                if estado.es_lider() {
-                    None
-                } else {
-                    Some((estado.lider.id, estado.lider.direccion_clientes()))
-                }
-            };
-            if let Some((lider_id, direccion)) = redireccion {
-                return RespuestaServidor::no_soy_lider(lider_id, direccion);
-            }
-        }
-
         match solicitud {
             SolicitudCliente::SugerirAsientos(solicitud) => self
                 .motor

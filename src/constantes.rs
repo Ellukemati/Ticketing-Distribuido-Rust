@@ -25,9 +25,6 @@ pub const TAMANIO_HEADER_LONGITUD_BYTES: usize = 4;
 /// Puerto TCP por defecto en el que el nodo backend atiende a clientes externos.
 pub const PUERTO_NODO_BACKEND_DEFAULT: u16 = 8080;
 
-/// Puerto TCP por defecto reservado para la comunicación interna entre nodos.
-pub const PUERTO_CLUSTER_DEFAULT: u16 = 8081;
-
 /// Cantidad predeterminada de workers para el servidor bloqueante con ThreadPool.
 pub const CAPACIDAD_THREAD_POOL_DEFAULT: usize = 16;
 

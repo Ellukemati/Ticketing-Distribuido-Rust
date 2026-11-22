@@ -2,9 +2,9 @@
 
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
-    CAPACIDAD_THREAD_POOL_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_CLUSTER_DEFAULT,
-    PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT,
-    TIMEOUT_COBRO_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
+    CAPACIDAD_THREAD_POOL_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_MOCK_PAGOS_DEFAULT,
+    PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT,
+    TTL_RESERVA_SEGUNDOS_DEFAULT,
 };
 use crate::red::modo_servidor::ModoServidor;
 use ini::Ini;
@@ -18,8 +18,6 @@ pub struct ConfigRed {
     pub id_nodo: u32,
     /// Puerto TCP de escucha para ventas, molinetes y demás clientes externos.
     pub puerto_clientes: u16,
-    /// Puerto TCP reservado para futuras comunicaciones internas del cluster.
-    pub puerto_cluster: u16,
     /// Cantidad de workers del servidor en modo [`ModoServidor::Pool`].
     pub capacidad_thread_pool: usize,
     /// Duración de una reserva temporal antes de liberarse automáticamente.
@@ -41,7 +39,6 @@ impl Default for ConfigRed {
         Self {
             id_nodo: 1,
             puerto_clientes: PUERTO_NODO_BACKEND_DEFAULT,
-            puerto_cluster: PUERTO_CLUSTER_DEFAULT,
             capacidad_thread_pool: CAPACIDAD_THREAD_POOL_DEFAULT,
             ttl_reserva_segundos: TTL_RESERVA_SEGUNDOS_DEFAULT,
             modo: ModoServidor::default(),
@@ -70,11 +67,6 @@ impl ConfigRed {
         if let Some(valor) = seccion.get("puerto_clientes") {
             config.puerto_clientes = valor.parse().map_err(|error| {
                 format!("puerto_clientes inválido en '{}': {error}", ruta.display())
-            })?;
-        }
-        if let Some(valor) = seccion.get("puerto_cluster") {
-            config.puerto_cluster = valor.parse().map_err(|error| {
-                format!("puerto_cluster inválido en '{}': {error}", ruta.display())
             })?;
         }
         if let Some(valor) = seccion.get("capacidad_thread_pool") {
@@ -128,7 +120,6 @@ impl ConfigRed {
                 .find(|nodo| nodo.id == id_nodo)
                 .ok_or_else(|| format!("El nodo #{id_nodo} no figura en la sección [cluster]"))?;
             config.puerto_clientes = nodo_local.puerto_clientes;
-            config.puerto_cluster = nodo_local.puerto_cluster;
         }
 
         Ok(config)
@@ -136,8 +127,7 @@ impl ConfigRed {
 
     /// Lee `config.ini` o la ruta indicada por `--config`, y luego aplica los argumentos CLI.
     ///
-    /// Los argumentos `--id`, `--puerto`, `--puerto-cluster`,
-    /// `--capacidad-thread-pool`, `--ttl-reserva-segundos`, `--modo`, `--pagos`,
+    /// Los argumentos `--id`, `--puerto`, `--capacidad-thread-pool`, `--ttl-reserva-segundos`, `--modo`, `--pagos`,
     /// `--timeout-cobro-ms` y `--sin-pagos` tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let ruta = Self::ruta_configuracion(args)?;
@@ -276,14 +266,6 @@ impl ConfigRed {
                     self.puerto_clientes = Self::valor_argumento(args, indice, "--puerto")?
                         .parse()
                         .map_err(|error| format!("Valor inválido para --puerto: {error}"))?;
-                    indice += 2;
-                }
-                "--puerto-cluster" => {
-                    self.puerto_cluster = Self::valor_argumento(args, indice, "--puerto-cluster")?
-                        .parse()
-                        .map_err(|error| {
-                            format!("Valor inválido para --puerto-cluster: {error}")
-                        })?;
                     indice += 2;
                 }
                 "--capacidad-thread-pool" => {

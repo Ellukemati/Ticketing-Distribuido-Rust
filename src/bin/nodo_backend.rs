@@ -1,7 +1,7 @@
 //! Punto de entrada del nodo backend de venta y validación de tickets.
 
 use std::env;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tp_besteffort::cluster::EstadoCluster;
 use tp_besteffort::compra::GestorPagosTcp;
@@ -46,7 +46,7 @@ fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), Stri
     Ok((Arc::new(sesion.con_pagos(Arc::new(pagos))), descripcion))
 }
 
-/// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
+/// Construye la sesión del nodo y valida la membresía del cluster si está configurada.
 fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
     let evento = Evento::nuevo(
         EVENTO_DEFAULT_ID,
@@ -61,17 +61,13 @@ fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), Stri
         return Ok((SesionCliente::nuevo(motor), String::from("instancia única")));
     }
 
-    let estado = EstadoCluster::nuevo_estatico(config.id_nodo, &config.nodos_cluster)?;
+    let estado = EstadoCluster::nuevo(config.id_nodo, &config.nodos_cluster)?;
     let descripcion = format!(
-        "nodo #{} {:?}; líder #{} en {}",
-        estado.id_propio,
-        estado.rol,
-        estado.lider.id,
-        estado.lider.direccion_clientes()
+        "nodo #{} {:?}; líder pendiente de elección",
+        estado.id_propio, estado.rol
     );
-    let sesion = SesionCliente::con_cluster(motor, Arc::new(RwLock::new(estado)));
 
-    Ok((sesion, descripcion))
+    Ok((SesionCliente::nuevo(motor), descripcion))
 }
 
 /// Determina la dirección de escucha del nodo local a partir de la configuración.

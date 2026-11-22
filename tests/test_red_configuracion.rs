@@ -29,7 +29,6 @@ fn test_config_red_lee_seccion_nodo_backend() {
         r#"
 [nodo_backend]
 puerto_clientes = 8100
-puerto_cluster = 8101
 capacidad_thread_pool = 24
 ttl_reserva_segundos = 45
 modo = async
@@ -40,7 +39,6 @@ modo = async
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
 
     assert_eq!(config.puerto_clientes, 8100);
-    assert_eq!(config.puerto_cluster, 8101);
     assert_eq!(config.capacidad_thread_pool, 24);
     assert_eq!(config.ttl_reserva_segundos, 45);
     assert_eq!(config.modo, ModoServidor::Async);
@@ -52,7 +50,6 @@ fn test_cli_tiene_prioridad_sobre_archivo_ini() {
         r#"
 [nodo_backend]
 puerto_clientes = 8100
-puerto_cluster = 8101
 capacidad_thread_pool = 24
 ttl_reserva_segundos = 45
 modo = pool
@@ -64,8 +61,6 @@ modo = pool
         ruta.clone(),
         String::from("--puerto"),
         String::from("8200"),
-        String::from("--puerto-cluster"),
-        String::from("8201"),
         String::from("--capacidad-thread-pool"),
         String::from("8"),
         String::from("--ttl-reserva-segundos"),
@@ -78,7 +73,6 @@ modo = pool
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
 
     assert_eq!(config.puerto_clientes, 8200);
-    assert_eq!(config.puerto_cluster, 8201);
     assert_eq!(config.capacidad_thread_pool, 8);
     assert_eq!(config.ttl_reserva_segundos, 90);
     assert_eq!(config.modo, ModoServidor::Async);
@@ -98,7 +92,6 @@ puerto_clientes = 8123
     let defaults = ConfigRed::default();
 
     assert_eq!(config.puerto_clientes, 8123);
-    assert_eq!(config.puerto_cluster, defaults.puerto_cluster);
     assert_eq!(config.capacidad_thread_pool, defaults.capacidad_thread_pool);
     assert_eq!(config.ttl_reserva_segundos, defaults.ttl_reserva_segundos);
     assert_eq!(config.modo, ModoServidor::Pool);
@@ -162,6 +155,6 @@ puerto_cluster = 8083
 
     assert_eq!(config.id_nodo, 2);
     assert_eq!(config.puerto_clientes, 8082);
-    assert_eq!(config.puerto_cluster, 8083);
     assert_eq!(config.nodos_cluster.len(), 2);
+    assert_eq!(config.nodos_cluster[1].puerto_cluster, 8083);
 }

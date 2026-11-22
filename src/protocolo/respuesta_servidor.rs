@@ -18,13 +18,6 @@ pub enum RespuestaServidor {
     ResultadoReserva(ReservarResponseJson),
     /// Resultado de una petición `ValidarIngreso`.
     ResultadoIngreso(IngresoResponseJson),
-    /// El nodo es una réplica y no atiende peticiones; el cliente debe reintentar contra el líder.
-    NoSoyLider {
-        /// Identificador del nodo líder actual.
-        lider_id: u32,
-        /// Dirección `host:puerto` donde el líder atiende clientes.
-        direccion: String,
-    },
     /// La petición no pudo procesarse (JSON inválido, evento inexistente, etc.).
     Error {
         /// Descripción del problema.
@@ -37,14 +30,6 @@ impl RespuestaServidor {
     pub fn error(mensaje: impl Into<String>) -> Self {
         Self::Error {
             mensaje: mensaje.into(),
-        }
-    }
-
-    /// Construye una respuesta de rechazo indicando dónde se encuentra el líder.
-    pub fn no_soy_lider(lider_id: u32, direccion: impl Into<String>) -> Self {
-        Self::NoSoyLider {
-            lider_id,
-            direccion: direccion.into(),
         }
     }
 }
