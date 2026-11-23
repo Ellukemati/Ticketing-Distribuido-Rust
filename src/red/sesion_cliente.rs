@@ -8,10 +8,10 @@ use crate::compra::{
 use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
-use crate::dominio::PedidoId;
+use crate::dominio::{PedidoId, ResumenEvento};
 use crate::protocolo::{
-    IngresoResponseJson, ReservarRequestJson, ReservarResponseJson, RespuestaServidor,
-    SolicitudCliente, SugerirResponseJson,
+    EventoResumenJson, IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson,
+    ReservarResponseJson, RespuestaServidor, SolicitudCliente, SugerirResponseJson,
 };
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -181,6 +181,15 @@ impl SesionCliente {
         }
 
         match solicitud {
+            SolicitudCliente::ListarEventos => self
+                .motor
+                .listar_eventos(ahora_unix_ms())
+                .map(|resumenes| {
+                    RespuestaServidor::EventosListados(ListarEventosResponseJson::nuevo(
+                        resumenes.iter().map(evento_resumen_json).collect(),
+                    ))
+                })
+                .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
             SolicitudCliente::SugerirAsientos(solicitud) => self
                 .motor
                 .sugerir_asientos(
@@ -228,6 +237,21 @@ fn ahora_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|desde_epoca| u64::try_from(desde_epoca.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Traduce el resumen de un evento del dominio al mensaje de la cartelera.
+///
+/// Las cantidades pasan de `usize` a `u64`, que siempre alcanza.
+fn evento_resumen_json(resumen: &ResumenEvento) -> EventoResumenJson {
+    let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
+    EventoResumenJson::nuevo(
+        resumen.evento_id,
+        resumen.nombre.clone(),
+        a_u64(resumen.total),
+        a_u64(resumen.libres),
+        a_u64(resumen.reservados),
+        a_u64(resumen.vendidos),
+    )
 }
 
 /// Monto provisorio de una compra: el precio por asiento por la cantidad de asientos.

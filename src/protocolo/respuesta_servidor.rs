@@ -1,6 +1,7 @@
 //! Sobre NDJSON que identifica el tipo de respuesta emitida por el nodo backend.
 
 use crate::protocolo::ingreso_response_json::IngresoResponseJson;
+use crate::protocolo::listar_eventos_response_json::ListarEventosResponseJson;
 use crate::protocolo::reservar_response_json::ReservarResponseJson;
 use crate::protocolo::sugerir_response_json::SugerirResponseJson;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tipo")]
 pub enum RespuestaServidor {
+    /// Resultado de una petición `ListarEventos`.
+    EventosListados(ListarEventosResponseJson),
     /// Resultado de una petición `SugerirAsientos`.
     AsientosSugeridos(SugerirResponseJson),
     /// Resultado de una petición `ReservarAsientos`.

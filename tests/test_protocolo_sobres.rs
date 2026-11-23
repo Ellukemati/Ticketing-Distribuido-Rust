@@ -59,7 +59,7 @@ fn test_solicitud_sin_tipo_o_desconocida_es_rechazada() {
     let sin_tipo = r#"{"evento_id": 1, "cantidad": 3}"#;
     assert!(serde_json::from_str::<SolicitudCliente>(sin_tipo).is_err());
 
-    let tipo_desconocido = r#"{"tipo": "ListarEventos"}"#;
+    let tipo_desconocido = r#"{"tipo": "ComprarEntradas"}"#;
     assert!(serde_json::from_str::<SolicitudCliente>(tipo_desconocido).is_err());
 
     let campos_faltantes = r#"{"tipo": "ReservarAsientos", "evento_id": 1}"#;

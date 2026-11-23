@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tipo")]
 pub enum SolicitudCliente {
+    /// Pedido de la cartelera: los eventos en oferta y sus asientos disponibles.
+    ///
+    /// No lleva campos: `{"tipo":"ListarEventos"}`.
+    ListarEventos,
     /// Pedido de sugerencia de N asientos libres para un evento.
     SugerirAsientos(SugerirRequestJson),
     /// Pedido de reserva atómica de asientos específicos.
