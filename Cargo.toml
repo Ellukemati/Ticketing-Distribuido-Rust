@@ -36,3 +36,7 @@ path = "src/bin/resumir_benchmark.rs"
 [[bin]]
 name = "nodo_backend"
 path = "src/bin/nodo_backend.rs"
+
+[[bin]]
+name = "reporte_batch"
+path = "src/bin/reporte_batch.rs"

@@ -12,6 +12,7 @@
 //! - [`compra`]: Orquestación de la compra (reserva, cobro y confirmación o liberación).
 //! - [`red`]: Adaptadores entre solicitudes NDJSON y el motor de reservas.
 //! - [`cluster`]: Estado y roles para la coordinación líder-seguidor entre nodos.
+//! - [`persistencia`]: Motor Sharded WAL, recuperación tras caídas y procesos batch impositivos.
 
 #![deny(missing_docs)]
 #![deny(unsafe_code)]
@@ -23,5 +24,6 @@ pub mod concurrencia;
 pub mod constantes;
 pub mod dominio;
 pub mod mocks;
+pub mod persistencia;
 pub mod protocolo;
 pub mod red;
