@@ -23,8 +23,9 @@ pub struct WalEvento {
 impl WalEvento {
     /// Abre (o crea) el archivo `wal_evento_{evento_id}.jsonl` dentro de `directorio`.
     ///
-    /// Si el archivo ya existe, lee sus registros para retomar la numeración monótona de `seq`.
-    /// Si una caída previa dejó la última línea truncada, la descarta de forma segura.
+    /// Si el archivo ya existe, escanea sus registros en streaming para retomar `seq`. Si una
+    /// caída previa (`kill -9`) dejó la última línea truncada, **trunca físicamente esa cola
+    /// corrupta** (`set_len`) antes de abrir en modo `append`, evitando corromper futuras líneas.
     pub fn abrir(directorio: impl AsRef<Path>, evento_id: u32) -> Result<Self, ErrorPersistencia> {
         Self::abrir_con_opciones(directorio, evento_id, true)
     }
@@ -40,7 +41,14 @@ impl WalEvento {
         let ruta = Self::ruta_para_evento(dir, evento_id);
 
         let ultimo_seq = if ruta.exists() {
-            let registros = Self::leer_registros_desde_ruta(&ruta)?;
+            let (registros, offset_valido, tuvo_cola_corrupta) = Self::escanear_streaming(&ruta)?;
+            if tuvo_cola_corrupta {
+                let archivo_trunc = OpenOptions::new().write(true).open(&ruta)?;
+                archivo_trunc.set_len(offset_valido)?;
+                if sincronizar_disco {
+                    archivo_trunc.sync_data()?;
+                }
+            }
             registros.last().map_or(0, |r| r.seq)
         } else {
             0
@@ -137,11 +145,12 @@ impl WalEvento {
         Self::leer_registros_desde_ruta(&self.ruta)
     }
 
-    /// Lee todos los registros válidos de un archivo WAL NDJSON en `ruta`.
+    /// Lee en streaming todos los registros válidos de un archivo WAL NDJSON en `ruta`.
     ///
-    /// Tolerancia a caídas (*crash recovery*): si la **última** línea del archivo está truncada o
-    /// corrupta (típico de un `kill -9` a mitad de escritura), se ignora para recuperar todo el
-    /// prefijo consistente. Una línea corrupta en el medio del archivo sí devuelve error.
+    /// Usa un único buffer reutilizable (`read_line`) en lugar de cargar el archivo completo en
+    /// memoria. Si la **última** línea del archivo está truncada o corrupta (típico de un `kill -9`
+    /// a mitad de escritura), se ignora para recuperar todo el prefijo consistente; una línea
+    /// corrupta seguida de más líneas devuelve [`ErrorPersistencia::Deserializacion`].
     pub fn leer_registros_desde_ruta(
         ruta: impl AsRef<Path>,
     ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
@@ -149,35 +158,62 @@ impl WalEvento {
         if !ruta.exists() {
             return Ok(Vec::new());
         }
+        let (registros, _, _) = Self::escanear_streaming(ruta)?;
+        Ok(registros)
+    }
 
+    /// Escanea el archivo línea por línea devolviendo `(registros, offset_valido, tuvo_cola_corrupta)`.
+    fn escanear_streaming(
+        ruta: &Path,
+    ) -> Result<(Vec<RegistroWalEvento>, u64, bool), ErrorPersistencia> {
         let archivo = File::open(ruta)?;
-        let lector = BufReader::new(archivo);
-        let lineas: Vec<String> = lector.lines().collect::<Result<Vec<_>, _>>()?;
-        let total = lineas.len();
-        let mut registros = Vec::with_capacity(total);
+        let mut lector = BufReader::new(archivo);
+        let mut registros = Vec::new();
+        let mut linea = String::new();
+        let mut numero_linea: usize = 0;
+        let mut offset_actual: u64 = 0;
+        let mut offset_valido: u64 = 0;
+        let mut error_pendiente: Option<(usize, String)> = None;
 
-        for (indice, linea) in lineas.into_iter().enumerate() {
+        loop {
+            linea.clear();
+            let bytes_leidos = lector.read_line(&mut linea)?;
+            if bytes_leidos == 0 {
+                break;
+            }
+            numero_linea += 1;
+            let siguiente_offset = offset_actual.saturating_add(bytes_leidos as u64);
+
+            // Si la línea anterior estaba corrupta y todavía hay contenido detrás, era corrupción
+            // intermedia (no una cola truncada al final del archivo).
+            if let Some((linea_err, detalle)) = error_pendiente.take() {
+                return Err(ErrorPersistencia::Deserializacion {
+                    linea: linea_err,
+                    detalle,
+                });
+            }
+
             let texto = linea.trim();
             if texto.is_empty() {
+                offset_actual = siguiente_offset;
+                offset_valido = siguiente_offset;
                 continue;
             }
+
             match serde_json::from_str::<RegistroWalEvento>(texto) {
-                Ok(registro) => registros.push(registro),
+                Ok(registro) => {
+                    registros.push(registro);
+                    offset_valido = siguiente_offset;
+                }
                 Err(error) => {
-                    let es_ultima = indice + 1 == total;
-                    if es_ultima {
-                        // Cola truncada por caída abrupta del proceso: se descarta.
-                        break;
-                    }
-                    return Err(ErrorPersistencia::Deserializacion {
-                        linea: indice + 1,
-                        detalle: error.to_string(),
-                    });
+                    error_pendiente = Some((numero_linea, error.to_string()));
                 }
             }
+            offset_actual = siguiente_offset;
         }
 
-        Ok(registros)
+        let tuvo_cola_corrupta = error_pendiente.is_some();
+        Ok((registros, offset_valido, tuvo_cola_corrupta))
     }
 
     /// Serializa un registro en NDJSON, lo escribe al final del archivo y fuerza el volcado a disco.
