@@ -53,11 +53,11 @@ compila en modo release, corre cada combinación en un proceso aparte y resume l
 ./scripts/correr_benchmark_concurrencia.sh una mutex e1 16 100000
 
 # Corrida completa (unos 80 s, 270 corridas): guarda el CSV y el resumen en
-# docs/experimentos/datos/, que son la evidencia de las ejecuciones.
+# docs/experimentos/02_concurrencia/, que son la evidencia de las ejecuciones.
 ./scripts/correr_benchmark_concurrencia.sh todo
 
 # Volver a resumir un CSV que ya existe.
-./scripts/correr_benchmark_concurrencia.sh resumir docs/experimentos/datos/ARCHIVO.csv
+./scripts/correr_benchmark_concurrencia.sh resumir docs/experimentos/02_concurrencia/ARCHIVO.csv
 ```
 
 | Parámetro | Valores |
