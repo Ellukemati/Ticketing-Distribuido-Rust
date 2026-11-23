@@ -165,3 +165,39 @@ puerto_cluster = 8083
     assert_eq!(config.puerto_cluster, 8083);
     assert_eq!(config.nodos_cluster.len(), 2);
 }
+
+#[test]
+fn test_config_red_usa_wal_en_data_por_defecto() {
+    let config = ConfigRed::default();
+
+    assert!(config.usar_wal);
+    assert_eq!(config.dir_datos, "data");
+}
+
+#[test]
+fn test_config_red_wal_se_configura_por_ini_y_cli() {
+    let ruta = crear_configuracion(
+        r#"
+[nodo_backend]
+dir_datos = /var/tmp/datos_ini
+"#,
+    );
+    let args = |extra: &[&str]| -> Vec<String> {
+        ["nodo_backend", "--config", ruta.as_str()]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    let del_ini = ConfigRed::desde_argumentos(&args(&[])).expect("Leer configuración");
+    let por_cli = ConfigRed::desde_argumentos(&args(&["--dir-datos", "/var/tmp/datos_cli"]))
+        .expect("Leer configuración");
+    let sin_wal = ConfigRed::desde_argumentos(&args(&["--sin-wal"])).expect("Leer configuración");
+    fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
+
+    assert_eq!(del_ini.dir_datos, "/var/tmp/datos_ini");
+    assert!(del_ini.usar_wal);
+    assert_eq!(por_cli.dir_datos, "/var/tmp/datos_cli");
+    assert!(!sin_wal.usar_wal);
+}

@@ -2,7 +2,7 @@
 
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
-    CAPACIDAD_THREAD_POOL_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_CLUSTER_DEFAULT,
+    CAPACIDAD_THREAD_POOL_DEFAULT, DIR_DATOS_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_CLUSTER_DEFAULT,
     PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT,
     RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT, TIMEOUT_MAIL_MS_DEFAULT,
     TTL_RESERVA_SEGUNDOS_DEFAULT,
@@ -41,6 +41,10 @@ pub struct ConfigRed {
     pub direccion_mail: String,
     /// Tiempo máximo, en milisegundos, que se espera cada paso de un envío de mail.
     pub timeout_mail_ms: u64,
+    /// Si es `false`, el estado vive solo en memoria: no se escribe ni se recupera el WAL.
+    pub usar_wal: bool,
+    /// Directorio base de los datos; el WAL de cada nodo queda en `{dir_datos}/nodo_{id}/`.
+    pub dir_datos: String,
 }
 
 impl Default for ConfigRed {
@@ -59,6 +63,8 @@ impl Default for ConfigRed {
             enviar_mails: true,
             direccion_mail: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_MOCK_MAIL_DEFAULT}"),
             timeout_mail_ms: TIMEOUT_MAIL_MS_DEFAULT,
+            usar_wal: true,
+            dir_datos: String::from(DIR_DATOS_DEFAULT),
         }
     }
 }
@@ -116,6 +122,9 @@ impl ConfigRed {
                 format!("timeout_cobro_ms inválido en '{}': {error}", ruta.display())
             })?;
         }
+        if let Some(valor) = seccion.get("dir_datos") {
+            config.dir_datos = valor.to_owned();
+        }
         if let Some(valor) = seccion.get("timeout_mail_ms") {
             config.timeout_mail_ms = valor.parse().map_err(|error| {
                 format!("timeout_mail_ms inválido en '{}': {error}", ruta.display())
@@ -166,8 +175,8 @@ impl ConfigRed {
     ///
     /// Los argumentos `--id`, `--puerto`, `--puerto-cluster`,
     /// `--capacidad-thread-pool`, `--ttl-reserva-segundos`, `--modo`, `--pagos`,
-    /// `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms` y `--sin-mail`
-    /// tienen prioridad sobre el archivo INI.
+    /// `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms`, `--sin-mail`,
+    /// `--dir-datos` y `--sin-wal` tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let ruta = Self::ruta_configuracion(args)?;
         let id_nodo = Self::id_nodo_argumentos(args)?;
@@ -376,6 +385,14 @@ impl ConfigRed {
                 }
                 "--sin-mail" => {
                     self.enviar_mails = false;
+                    indice += 1;
+                }
+                "--dir-datos" => {
+                    self.dir_datos = Self::valor_argumento(args, indice, "--dir-datos")?.to_owned();
+                    indice += 2;
+                }
+                "--sin-wal" => {
+                    self.usar_wal = false;
                     indice += 1;
                 }
                 argumento if argumento.starts_with("--") => {
