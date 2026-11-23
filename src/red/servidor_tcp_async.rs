@@ -8,11 +8,17 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 /// Listener TCP asíncrono que crea una tarea Tokio por cada conexión de cliente.
+///
+/// Se puede detener desde cualquier hilo con [`ServidorTcpAsync::detener`]: `servir`
+/// espera a la vez el próximo `accept` y la señal de detención, y termina en cuanto
+/// llega la señal.
 pub struct ServidorTcpAsync {
     listener: TcpListener,
     sesion: Arc<SesionCliente>,
+    detencion: watch::Sender<bool>,
 }
 
 impl ServidorTcpAsync {
@@ -21,7 +27,12 @@ impl ServidorTcpAsync {
         let listener = TcpListener::bind(direccion)
             .await
             .map_err(|error| format!("No se pudo abrir el listener TCP asíncrono: {error}"))?;
-        Ok(Self { listener, sesion })
+        let (detencion, _) = watch::channel(false);
+        Ok(Self {
+            listener,
+            sesion,
+            detencion,
+        })
     }
 
     /// Devuelve la dirección local asignada al listener.
@@ -29,15 +40,31 @@ impl ServidorTcpAsync {
         self.listener.local_addr()
     }
 
-    /// Acepta conexiones indefinidamente y crea una tarea Tokio por cada una.
+    /// Acepta conexiones y crea una tarea Tokio por cada una, hasta que se llame a
+    /// [`ServidorTcpAsync::detener`].
+    ///
+    /// Las conexiones ya aceptadas siguen atendiéndose en sus tareas hasta que el
+    /// cliente las cierre. El listener se cierra recién cuando se descarta el servidor.
     pub async fn servir(&self) -> io::Result<()> {
+        let mut detencion = self.detencion.subscribe();
         loop {
-            let (conexion, _) = self.listener.accept().await?;
-            let sesion = Arc::clone(&self.sesion);
-            tokio::spawn(async move {
-                let _ = atender_conexion(conexion, sesion).await;
-            });
+            tokio::select! {
+                biased;
+                _ = detencion.wait_for(|detenido| *detenido) => return Ok(()),
+                aceptada = self.listener.accept() => {
+                    let (conexion, _) = aceptada?;
+                    let sesion = Arc::clone(&self.sesion);
+                    tokio::spawn(async move {
+                        let _ = atender_conexion(conexion, sesion).await;
+                    });
+                }
+            }
         }
+    }
+
+    /// Pide a `servir` que deje de aceptar conexiones. Es idempotente y no bloquea.
+    pub fn detener(&self) {
+        self.detencion.send_replace(true);
     }
 }
 

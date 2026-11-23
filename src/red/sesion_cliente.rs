@@ -2,34 +2,45 @@
 
 use crate::cluster::estado_cluster::EstadoCluster;
 use crate::compra::{
-    GestorPagos, GestorPagosSinCobro, NotificadorMail, NotificadorMailSinEnvio, OrquestadorCompra,
-    ResultadoCompra, SolicitudCompra,
+    EstadisticasCompras, GestorPagos, GestorPagosSinCobro, NotificadorMail,
+    NotificadorMailSinEnvio, OrquestadorCompra, RegistroCompras, RegistroComprasMultiple,
+    RegistroComprasSinRegistro, ResultadoCompra, ResumenCompras, SolicitudCompra,
 };
 use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
-use crate::dominio::PedidoId;
+use crate::dominio::{PedidoId, ResumenEvento};
 use crate::protocolo::{
-    IngresoResponseJson, ReservarRequestJson, ReservarResponseJson, RespuestaServidor,
-    SolicitudCliente, SugerirResponseJson,
+    AnalyticsResponseJson, ComprasAnalyticsJson, EstadoNodoJson, EventoAnalyticsJson,
+    EventoResumenJson, IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson,
+    ReservarResponseJson, RespuestaServidor, SolicitudCliente, SugerirResponseJson,
 };
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use crate::red::resumen_peticion::{resumir_respuesta, resumir_solicitud};
+use crate::red::traza_peticiones::TrazaPeticiones;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
 ///
 /// Sugerir asientos y validar ingresos van directo al motor. Una compra pasa por el
-/// [`OrquestadorCompra`], que reserva, cobra, confirma o libera y avisa por mail. El pedido que exige
-/// el motor lo numera la sesión. El tiempo (`ahora`) se mide en milisegundos desde la época
-/// Unix, un origen común a todos los nodos y que sigue valiendo después de un reinicio, así
-/// los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
+/// [`OrquestadorCompra`], que reserva, cobra, confirma o libera y avisa por mail. El pedido
+/// que exige el motor lo numera la sesión. El tiempo (`ahora`) se mide en milisegundos desde
+/// la época Unix, un origen común a todos los nodos y que sigue valiendo después de un
+/// reinicio, así los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
+///
+/// Vinculada a un cluster (ver [`con_cluster`](Self::con_cluster)), la sesión solo
+/// procesa peticiones mientras el nodo local es líder; si no, responde
+/// [`RespuestaServidor::NoSoyLider`] con la dirección del líder conocido.
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
     pagos: Arc<dyn GestorPagos>,
     notificador: Arc<dyn NotificadorMail>,
+    registro: Arc<dyn RegistroCompras>,
+    estadisticas: Arc<EstadisticasCompras>,
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
     ultimo_pedido: Mutex<PedidoId>,
+    traza: Option<Arc<TrazaPeticiones>>,
 }
 
 impl SesionCliente {
@@ -37,34 +48,63 @@ impl SesionCliente {
     ///
     /// Sin un gestor de pagos real (ver [`con_pagos`](Self::con_pagos)) las compras no
     /// se cobran: se confirman en el acto. Sin un notificador (ver
-    /// [`con_notificador`](Self::con_notificador)) no se manda ningún mail.
+    /// [`con_notificador`](Self::con_notificador)) no se manda ningún mail, y sin un registro
+    /// (ver [`con_registro`](Self::con_registro)) no se anota ninguna compra.
     pub fn nuevo(motor: Arc<dyn MotorReserva>) -> Self {
         let pagos: Arc<dyn GestorPagos> = Arc::new(GestorPagosSinCobro);
         let notificador: Arc<dyn NotificadorMail> = Arc::new(NotificadorMailSinEnvio);
+        let registro: Arc<dyn RegistroCompras> = Arc::new(RegistroComprasSinRegistro);
+        let estadisticas = Arc::new(EstadisticasCompras::default());
         Self {
-            orquestador: Self::armar_orquestador(&motor, &pagos, &notificador),
+            orquestador: Self::armar_orquestador(
+                &motor,
+                &pagos,
+                &notificador,
+                &registro,
+                &estadisticas,
+            ),
             motor,
             pagos,
             notificador,
+            registro,
+            estadisticas,
             estado_cluster: None,
             ultimo_pedido: Mutex::new(0),
+            traza: None,
         }
     }
 
     /// Hace que las compras de la sesión se cobren con el gestor de pagos indicado.
     pub fn con_pagos(mut self, pagos: Arc<dyn GestorPagos>) -> Self {
         self.pagos = pagos;
-        self.orquestador = Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador);
+        self.orquestador = self.rearmar_orquestador();
         self
     }
 
     /// Hace que las compras confirmadas avisen al comprador con el notificador indicado.
     ///
-    /// Puede combinarse con [`con_pagos`](Self::con_pagos) en cualquier orden: la sesión
-    /// recuerda ambos y rearma el orquestador con los dos.
+    /// Puede combinarse con [`con_pagos`](Self::con_pagos) y
+    /// [`con_registro`](Self::con_registro) en cualquier orden: la sesión recuerda todos y
+    /// rearma el orquestador con ellos.
     pub fn con_notificador(mut self, notificador: Arc<dyn NotificadorMail>) -> Self {
         self.notificador = notificador;
-        self.orquestador = Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador);
+        self.orquestador = self.rearmar_orquestador();
+        self
+    }
+
+    /// Hace que cada cobro resuelto y cada venta confirmada se anoten en el registro indicado,
+    /// por ejemplo los logs de los reportes impositivos.
+    pub fn con_registro(mut self, registro: Arc<dyn RegistroCompras>) -> Self {
+        self.registro = registro;
+        self.orquestador = self.rearmar_orquestador();
+        self
+    }
+
+    /// Hace que cada petición que atiende la sesión se muestre en la traza indicada.
+    ///
+    /// Sin traza (lo normal) la sesión no hace ningún trabajo extra por esto.
+    pub fn con_traza(mut self, traza: Arc<TrazaPeticiones>) -> Self {
+        self.traza = Some(traza);
         self
     }
 
@@ -82,24 +122,60 @@ impl SesionCliente {
     }
 
     /// Arma el orquestador de compra con el motor, el gestor de pagos y el notificador dados.
+    ///
+    /// Cada compra se anota en dos registros: las estadísticas de la sesión, que alimentan los
+    /// analytics, y el `registro` que se haya configurado.
     fn armar_orquestador(
         motor: &Arc<dyn MotorReserva>,
         pagos: &Arc<dyn GestorPagos>,
         notificador: &Arc<dyn NotificadorMail>,
+        registro: &Arc<dyn RegistroCompras>,
+        estadisticas: &Arc<EstadisticasCompras>,
     ) -> OrquestadorCompra {
+        let estadisticas: Arc<dyn RegistroCompras> = Arc::clone(estadisticas) as _;
+        let registros = RegistroComprasMultiple::nuevo(vec![estadisticas, Arc::clone(registro)]);
         OrquestadorCompra::nuevo(Arc::clone(motor), Arc::clone(pagos))
             .con_notificador(Arc::clone(notificador))
+            .con_registro(Arc::new(registros))
     }
 
-    /// Crea una sesión que acepta solicitudes solo cuando el estado de cluster local es líder.
-    pub fn con_cluster(
-        motor: Arc<dyn MotorReserva>,
-        estado_cluster: Arc<RwLock<EstadoCluster>>,
-    ) -> Self {
-        Self {
-            estado_cluster: Some(estado_cluster),
-            ..Self::nuevo(motor)
+    /// Arma de nuevo el orquestador con las piezas que tiene la sesión.
+    fn rearmar_orquestador(&self) -> OrquestadorCompra {
+        Self::armar_orquestador(
+            &self.motor,
+            &self.pagos,
+            &self.notificador,
+            &self.registro,
+            &self.estadisticas,
+        )
+    }
+
+    /// Vincula la sesión a la copia del estado del cluster que publica
+    /// [`NodoControl`](crate::cluster::NodoControl), para que solo el líder procese
+    /// peticiones.
+    pub fn con_cluster(mut self, estado: Arc<RwLock<EstadoCluster>>) -> Self {
+        self.estado_cluster = Some(estado);
+        self
+    }
+
+    /// Devuelve la redirección al líder si la sesión está en un cluster y el nodo
+    /// local no es líder.
+    ///
+    /// El lock de lectura se suelta antes de devolver: si el rol cambia mientras se
+    /// ejecuta la petición, esta termina sobre el motor local.
+    fn redireccion(&self) -> Option<RespuestaServidor> {
+        let estado = self
+            .estado_cluster
+            .as_ref()?
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if estado.es_lider() {
+            return None;
         }
+        Some(RespuestaServidor::no_soy_lider(
+            estado.lider,
+            estado.direccion_clientes_lider(),
+        ))
     }
 
     /// Asigna el siguiente identificador de pedido, único dentro de la sesión.
@@ -135,16 +211,65 @@ impl SesionCliente {
         }
     }
 
+    /// Estado de este nodo: quién es y a quién reconoce como líder.
+    ///
+    /// Fuera de un cluster, el nodo es una instancia única y su propio líder.
+    fn estado_nodo(&self) -> RespuestaServidor {
+        let estado = match &self.estado_cluster {
+            Some(estado) => {
+                let estado = estado.read().unwrap_or_else(PoisonError::into_inner);
+                EstadoNodoJson::nuevo(
+                    Some(estado.id_propio),
+                    estado.es_lider(),
+                    estado.lider,
+                    estado.direccion_clientes_lider(),
+                )
+            }
+            None => EstadoNodoJson::nuevo(None, true, None, None),
+        };
+        RespuestaServidor::EstadoNodo(estado)
+    }
+
+    /// Arma la respuesta de analytics: las métricas de cada evento y los contadores del nodo.
+    ///
+    /// La recaudación de un evento es el precio por asiento por las entradas vendidas, igual
+    /// que el monto que se cobra en cada compra.
+    fn analytics(&self) -> RespuestaServidor {
+        match self.motor.listar_eventos(ahora_unix_ms()) {
+            Ok(resumenes) => RespuestaServidor::Analytics(AnalyticsResponseJson::nuevo(
+                resumenes.iter().map(evento_analytics_json).collect(),
+                compras_analytics_json(&self.estadisticas.resumen()),
+            )),
+            Err(error) => RespuestaServidor::error(error.to_string()),
+        }
+    }
+
     /// Procesa una línea NDJSON y devuelve una respuesta NDJSON sin salto de línea.
     ///
     /// Los errores de deserialización, de negocio y de serialización se transforman
     /// en una respuesta `Error`, por lo que el servidor puede conservar abierta la
     /// conexión para recibir la siguiente petición.
     pub fn procesar_linea(&self, linea: &str) -> String {
-        let respuesta = match serde_json::from_str::<SolicitudCliente>(linea) {
-            Ok(solicitud) => self.procesar_solicitud(solicitud),
-            Err(error) => RespuestaServidor::error(format!("Solicitud inválida: {error}")),
+        let inicio = Instant::now();
+        let (resumen, respuesta) = match serde_json::from_str::<SolicitudCliente>(linea) {
+            Ok(solicitud) => {
+                // El resumen se arma solo si hay traza, y antes de consumir la solicitud.
+                let resumen = self
+                    .traza
+                    .as_ref()
+                    .and_then(|_| resumir_solicitud(&solicitud));
+                (resumen, self.procesar_solicitud(solicitud))
+            }
+            Err(error) => (
+                self.traza
+                    .as_ref()
+                    .map(|_| String::from("(solicitud inválida)")),
+                RespuestaServidor::error(format!("Solicitud inválida: {error}")),
+            ),
         };
+        if let (Some(traza), Some(resumen)) = (&self.traza, resumen) {
+            traza.registrar(&resumen, &resumir_respuesta(&respuesta), inicio.elapsed());
+        }
 
         match serde_json::to_string(&respuesta) {
             Ok(linea_respuesta) => linea_respuesta,
@@ -156,31 +281,29 @@ impl SesionCliente {
         }
     }
 
-    /// Ejecuta una solicitud ya deserializada contra el motor de reservas.
+    /// Ejecuta una solicitud ya deserializada contra el motor de reservas, o responde
+    /// la redirección al líder si el nodo pertenece a un cluster y no es líder.
     pub fn procesar_solicitud(&self, solicitud: SolicitudCliente) -> RespuestaServidor {
-        // Modularizar el codigo para manejar el estado del cluster en otra funcion aparte.
-        if let Some(estado_compartido) = &self.estado_cluster {
-            let redireccion = {
-                let estado = match estado_compartido.read() {
-                    Ok(estado) => estado,
-                    Err(_) => {
-                        return RespuestaServidor::error(
-                            "El estado compartido del cluster se encuentra envenenado",
-                        );
-                    }
-                };
-                if estado.es_lider() {
-                    None
-                } else {
-                    Some((estado.lider.id, estado.lider.direccion_clientes()))
-                }
-            };
-            if let Some((lider_id, direccion)) = redireccion {
-                return RespuestaServidor::no_soy_lider(lider_id, direccion);
-            }
+        // El estado lo contesta cualquier nodo, sea o no el líder: no se redirige.
+        if matches!(solicitud, SolicitudCliente::ConsultarEstado) {
+            return self.estado_nodo();
+        }
+        if let Some(redireccion) = self.redireccion() {
+            return redireccion;
         }
 
         match solicitud {
+            SolicitudCliente::ConsultarEstado => self.estado_nodo(),
+            SolicitudCliente::ConsultarAnalytics => self.analytics(),
+            SolicitudCliente::ListarEventos => self
+                .motor
+                .listar_eventos(ahora_unix_ms())
+                .map(|resumenes| {
+                    RespuestaServidor::EventosListados(ListarEventosResponseJson::nuevo(
+                        resumenes.iter().map(evento_resumen_json).collect(),
+                    ))
+                })
+                .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
             SolicitudCliente::SugerirAsientos(solicitud) => self
                 .motor
                 .sugerir_asientos(
@@ -228,6 +351,49 @@ fn ahora_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|desde_epoca| u64::try_from(desde_epoca.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
+}
+
+/// Traduce el resumen de un evento del dominio al mensaje de la cartelera.
+///
+/// Las cantidades pasan de `usize` a `u64`, que siempre alcanza.
+fn evento_resumen_json(resumen: &ResumenEvento) -> EventoResumenJson {
+    let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
+    EventoResumenJson::nuevo(
+        resumen.evento_id,
+        resumen.nombre.clone(),
+        a_u64(resumen.total),
+        a_u64(resumen.libres),
+        a_u64(resumen.reservados),
+        a_u64(resumen.vendidos),
+    )
+}
+
+/// Traduce el estado de un evento del dominio a sus métricas de analytics.
+fn evento_analytics_json(resumen: &ResumenEvento) -> EventoAnalyticsJson {
+    let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
+    EventoAnalyticsJson {
+        evento_id: resumen.evento_id,
+        nombre: resumen.nombre.clone(),
+        asientos_totales: a_u64(resumen.total),
+        asientos_libres: a_u64(resumen.libres),
+        asientos_reservados: a_u64(resumen.reservados),
+        entradas_vendidas: a_u64(resumen.vendidos),
+        ingresados: a_u64(resumen.ingresados),
+        pendientes_de_ingreso: a_u64(resumen.vendidos.saturating_sub(resumen.ingresados)),
+        recaudacion: monto_total(resumen.vendidos),
+    }
+}
+
+/// Traduce los contadores de compras del nodo al mensaje de analytics.
+fn compras_analytics_json(resumen: &ResumenCompras) -> ComprasAnalyticsJson {
+    ComprasAnalyticsJson {
+        cobros_aprobados: resumen.cobros_aprobados,
+        cobros_rechazados: resumen.cobros_rechazados,
+        cobros_inciertos: resumen.cobros_inciertos,
+        ventas_confirmadas: resumen.ventas_confirmadas,
+        entradas_vendidas: resumen.entradas_vendidas,
+        recaudacion: resumen.recaudacion,
+    }
 }
 
 /// Monto provisorio de una compra: el precio por asiento por la cantidad de asientos.

@@ -15,7 +15,8 @@ use std::thread;
 use std::time::Duration;
 use tp_besteffort::constantes::TTL_RESERVA_MS_DEFAULT;
 use tp_besteffort::dominio::{
-    ErrorReserva, Evento, MotorReserva, PedidoId, ResultadoReserva, Sugerencia, Ticket,
+    ErrorReserva, Evento, MotorReserva, PedidoId, ResultadoReserva, ResumenEvento, Sugerencia,
+    Ticket,
 };
 
 /// Duración por omisión de la pausa que abre la ventana de la carrera en cada defecto.
@@ -99,6 +100,23 @@ impl MotorReservaRoto {
 }
 
 impl MotorReserva for MotorReservaRoto {
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
+        let eventos = self.eventos.read()?;
+        let tickets = self.tickets.read()?;
+        let mut resumenes: Vec<ResumenEvento> = eventos
+            .values()
+            .map(|evento| {
+                let ingresados = tickets
+                    .values()
+                    .filter(|t| t.evento_id == evento.id() && t.usado)
+                    .count();
+                evento.resumen(ahora, ingresados)
+            })
+            .collect();
+        resumenes.sort_unstable_by_key(|resumen| resumen.evento_id);
+        Ok(resumenes)
+    }
+
     fn sugerir_asientos(
         &self,
         evento_id: u32,

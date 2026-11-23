@@ -59,7 +59,7 @@ fn test_solicitud_sin_tipo_o_desconocida_es_rechazada() {
     let sin_tipo = r#"{"evento_id": 1, "cantidad": 3}"#;
     assert!(serde_json::from_str::<SolicitudCliente>(sin_tipo).is_err());
 
-    let tipo_desconocido = r#"{"tipo": "ListarEventos"}"#;
+    let tipo_desconocido = r#"{"tipo": "ComprarEntradas"}"#;
     assert!(serde_json::from_str::<SolicitudCliente>(tipo_desconocido).is_err());
 
     let campos_faltantes = r#"{"tipo": "ReservarAsientos", "evento_id": 1}"#;
@@ -81,16 +81,22 @@ fn test_respuestas_formato_plano_con_tipo() {
         json!({"tipo": "ResultadoIngreso", "permitido": true, "motivo": "Acceso autorizado"})
     );
 
-    let no_lider = RespuestaServidor::no_soy_lider(3, "127.0.0.1:8083");
-    assert_eq!(
-        como_valor(&no_lider),
-        json!({"tipo": "NoSoyLider", "lider_id": 3, "direccion": "127.0.0.1:8083"})
-    );
-
     let error = RespuestaServidor::error("JSON inválido");
     assert_eq!(
         como_valor(&error),
         json!({"tipo": "Error", "mensaje": "JSON inválido"})
+    );
+
+    let redireccion = RespuestaServidor::no_soy_lider(Some(3), Some("127.0.0.1:8084".into()));
+    assert_eq!(
+        como_valor(&redireccion),
+        json!({"tipo": "NoSoyLider", "lider_id": 3, "direccion": "127.0.0.1:8084"})
+    );
+
+    let sin_lider = RespuestaServidor::no_soy_lider(None, None);
+    assert_eq!(
+        como_valor(&sin_lider),
+        json!({"tipo": "NoSoyLider", "lider_id": null, "direccion": null})
     );
 }
 
@@ -104,7 +110,8 @@ fn test_roundtrip_respuestas() {
         )),
         RespuestaServidor::ResultadoReserva(ReservarResponseJson::fallida("Asiento ocupado")),
         RespuestaServidor::ResultadoIngreso(IngresoResponseJson::denegado("Ticket ya utilizado")),
-        RespuestaServidor::no_soy_lider(2, "127.0.0.1:8082"),
+        RespuestaServidor::no_soy_lider(Some(2), Some("127.0.0.1:8082".into())),
+        RespuestaServidor::no_soy_lider(None, None),
         RespuestaServidor::error("Evento #9 no encontrado"),
     ];
     for respuesta in respuestas {

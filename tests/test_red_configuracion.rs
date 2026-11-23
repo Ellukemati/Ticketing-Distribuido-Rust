@@ -3,7 +3,7 @@
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tp_besteffort::red::{ConfigRed, ModoServidor};
+use tp_besteffort::red::ConfigRed;
 
 static SIGUIENTE_ARCHIVO_TEMPORAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -29,10 +29,7 @@ fn test_config_red_lee_seccion_nodo_backend() {
         r#"
 [nodo_backend]
 puerto_clientes = 8100
-puerto_cluster = 8101
-capacidad_thread_pool = 24
 ttl_reserva_segundos = 45
-modo = async
 "#,
     );
 
@@ -40,10 +37,7 @@ modo = async
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
 
     assert_eq!(config.puerto_clientes, 8100);
-    assert_eq!(config.puerto_cluster, 8101);
-    assert_eq!(config.capacidad_thread_pool, 24);
     assert_eq!(config.ttl_reserva_segundos, 45);
-    assert_eq!(config.modo, ModoServidor::Async);
 }
 
 #[test]
@@ -52,10 +46,7 @@ fn test_cli_tiene_prioridad_sobre_archivo_ini() {
         r#"
 [nodo_backend]
 puerto_clientes = 8100
-puerto_cluster = 8101
-capacidad_thread_pool = 24
 ttl_reserva_segundos = 45
-modo = pool
 "#,
     );
     let argumentos = vec![
@@ -64,24 +55,15 @@ modo = pool
         ruta.clone(),
         String::from("--puerto"),
         String::from("8200"),
-        String::from("--puerto-cluster"),
-        String::from("8201"),
-        String::from("--capacidad-thread-pool"),
-        String::from("8"),
         String::from("--ttl-reserva-segundos"),
         String::from("90"),
-        String::from("--modo"),
-        String::from("async"),
     ];
 
     let config = ConfigRed::desde_argumentos(&argumentos).expect("Leer configuración");
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
 
     assert_eq!(config.puerto_clientes, 8200);
-    assert_eq!(config.puerto_cluster, 8201);
-    assert_eq!(config.capacidad_thread_pool, 8);
     assert_eq!(config.ttl_reserva_segundos, 90);
-    assert_eq!(config.modo, ModoServidor::Async);
 }
 
 #[test]
@@ -98,10 +80,7 @@ puerto_clientes = 8123
     let defaults = ConfigRed::default();
 
     assert_eq!(config.puerto_clientes, 8123);
-    assert_eq!(config.puerto_cluster, defaults.puerto_cluster);
-    assert_eq!(config.capacidad_thread_pool, defaults.capacidad_thread_pool);
     assert_eq!(config.ttl_reserva_segundos, defaults.ttl_reserva_segundos);
-    assert_eq!(config.modo, ModoServidor::Pool);
 }
 
 #[test]
@@ -109,10 +88,10 @@ fn test_config_red_rechaza_valores_invalidos() {
     let ruta = crear_configuracion(
         r#"
 [nodo_backend]
-capacidad_thread_pool = 0
+ttl_reserva_segundos = muchos
 "#,
     );
-    let error_ini = ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect_err("Pool inválido");
+    let error_ini = ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect_err("TTL inválido");
     fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
 
     let argumentos = vec![
@@ -120,12 +99,12 @@ capacidad_thread_pool = 0
         String::from("--config"),
         String::from("config.ini"),
         String::from("--modo"),
-        String::from("event-loop"),
+        String::from("async"),
     ];
-    let error_cli = ConfigRed::desde_argumentos(&argumentos).expect_err("Modo inválido");
+    let error_cli = ConfigRed::desde_argumentos(&argumentos).expect_err("Argumento eliminado");
 
-    assert!(error_ini.contains("mayor que cero"));
-    assert!(error_cli.contains("Modo de servidor inválido"));
+    assert!(error_ini.contains("ttl_reserva_segundos inválido"));
+    assert!(error_cli.contains("Argumento desconocido: --modo"));
 }
 
 #[test]
@@ -133,7 +112,7 @@ fn test_config_red_selecciona_puertos_del_nodo_indicado_por_id() {
     let ruta = crear_configuracion(
         r#"
 [nodo_backend]
-capacidad_thread_pool = 16
+ttl_reserva_segundos = 60
 
 [cluster]
 nodos = 1, 2
@@ -162,6 +141,60 @@ puerto_cluster = 8083
 
     assert_eq!(config.id_nodo, 2);
     assert_eq!(config.puerto_clientes, 8082);
-    assert_eq!(config.puerto_cluster, 8083);
     assert_eq!(config.nodos_cluster.len(), 2);
+    assert_eq!(config.nodos_cluster[1].puerto_cluster, 8083);
+}
+
+#[test]
+fn test_config_red_usa_wal_en_data_por_defecto() {
+    let config = ConfigRed::default();
+
+    assert!(config.usar_wal);
+    assert_eq!(config.dir_datos, "data");
+}
+
+#[test]
+fn test_config_red_wal_se_configura_por_ini_y_cli() {
+    let ruta = crear_configuracion(
+        r#"
+[nodo_backend]
+dir_datos = /var/tmp/datos_ini
+"#,
+    );
+    let args = |extra: &[&str]| -> Vec<String> {
+        ["nodo_backend", "--config", ruta.as_str()]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    let del_ini = ConfigRed::desde_argumentos(&args(&[])).expect("Leer configuración");
+    let por_cli = ConfigRed::desde_argumentos(&args(&["--dir-datos", "/var/tmp/datos_cli"]))
+        .expect("Leer configuración");
+    let sin_wal = ConfigRed::desde_argumentos(&args(&["--sin-wal"])).expect("Leer configuración");
+    fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
+
+    assert_eq!(del_ini.dir_datos, "/var/tmp/datos_ini");
+    assert!(del_ini.usar_wal);
+    assert_eq!(por_cli.dir_datos, "/var/tmp/datos_cli");
+    assert!(!sin_wal.usar_wal);
+}
+
+#[test]
+fn test_config_red_registra_el_batch_salvo_que_se_pida_lo_contrario() {
+    let args = |extra: &[&str]| -> Vec<String> {
+        ["nodo_backend", "--config", "config.ini"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    let normal = ConfigRed::desde_argumentos(&args(&[])).expect("Leer configuración");
+    let sin_batch =
+        ConfigRed::desde_argumentos(&args(&["--sin-batch"])).expect("Leer configuración");
+
+    assert!(normal.registrar_batch);
+    assert!(!sin_batch.registrar_batch);
 }

@@ -161,6 +161,10 @@ materia:
 
 #### Alternativa A: Líder-Seguidor con Elección de Líder (Bully o Ring)
 
+> [!NOTE]
+> La concurrencia interna del plano de control (elección en anillo, heartbeat y
+> cambio de rol) está decidida en `docs/10_diseno_plano_control_cluster.md`.
+
 - **Funcionamiento normal**:
   - Existe un nodo **Líder** (ej. el de mayor ID vivo) y $K-1$ nodos
     **Réplicas**.
@@ -262,6 +266,30 @@ ni de los molinetes.
   - Un cliente de Analytics se conecta por TCP y se "suscribe". Cada vez que un
     nodo procesa $X$ ventas o cada $500\text{ ms}$, un hilo publicador envía un
     snapshot JSON por el socket a los monitores conectados.
+
+**Resolución (implementación actual)**: se adoptó la Opción A, consulta *pull* por
+el mismo socket de clientes (`ConsultarAnalytics`), con estas precisiones:
+
+- **Ingresos:** cada evento lleva un contador `ingresados` dentro de su estado,
+  que se incrementa en la misma operación (bajo el mismo lock) que marca el
+  ticket como usado. Consultarlo es O(1) y, como el WAL se reproduce con
+  `validar_ingreso`, se recupera solo tras una caída.
+- **Disponibilidad:** libres, reservados y vendidos se calculan recorriendo los
+  asientos, porque el vencimiento de las reservas depende del instante de la
+  consulta y no se puede mantener en un contador. Su costo sobre las ventas se
+  midió en [`docs/experimentos/03_analytics/reporte.md`](../experimentos/03_analytics/reporte.md):
+  a ritmo de monitor el costo es despreciable, con tráfico alto sobre un evento grande
+  baja las ventas entre un 18 % y un 25 %, y sin freno las deja casi en cero. Se
+  mantiene el recorrido para analytics.
+- **Recaudación por evento:** precio por asiento por entradas vendidas. El monto
+  real de cada compra ya se guarda en el WAL (en la reserva), pero la recaudación
+  todavía no se reconstruye a partir de él.
+- **Cobros y ventas del nodo:** contadores atómicos (`EstadisticasCompras`) que
+  alimenta el orquestador a través de `RegistroCompras`. Viven en memoria y
+  arrancan en cero con cada nodo.
+- **Opción B descartada:** el servidor es pedido/respuesta por línea, y una
+  suscripción obligaría a que cada conexión tenga un hilo emisor y estado
+  propio. Consultas pull repetidas dan el mismo efecto en tiempo real.
 
 ---
 

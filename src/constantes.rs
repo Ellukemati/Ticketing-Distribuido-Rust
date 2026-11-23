@@ -25,12 +25,6 @@ pub const TAMANIO_HEADER_LONGITUD_BYTES: usize = 4;
 /// Puerto TCP por defecto en el que el nodo backend atiende a clientes externos.
 pub const PUERTO_NODO_BACKEND_DEFAULT: u16 = 8080;
 
-/// Puerto TCP por defecto reservado para la comunicación interna entre nodos.
-pub const PUERTO_CLUSTER_DEFAULT: u16 = 8081;
-
-/// Cantidad predeterminada de workers para el servidor bloqueante con ThreadPool.
-pub const CAPACIDAD_THREAD_POOL_DEFAULT: usize = 16;
-
 /// Duración predeterminada, en segundos, de una reserva temporal antes de vencer.
 pub const TTL_RESERVA_SEGUNDOS_DEFAULT: u64 = 120;
 
@@ -54,6 +48,29 @@ pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
 
 /// Tamaño máximo, en bytes, de una línea NDJSON recibida por el nodo backend.
 pub const MAX_BYTES_LINEA_SOLICITUD: usize = 64 * 1024;
+
+// ============================================================================
+// Cluster: plano de control
+// ============================================================================
+
+/// Tiempo máximo, en milisegundos, para conectar con el puerto de control de otro nodo.
+///
+/// Si se supera, el nodo se considera caído y el mensaje del anillo pasa al siguiente.
+pub const TIMEOUT_CONEXION_CONTROL_MS: u64 = 500;
+
+/// Tiempo máximo, en milisegundos, que se espera el `Ack` de un mensaje del anillo.
+pub const TIMEOUT_RESPUESTA_CONTROL_MS: u64 = 1_000;
+
+/// Tiempo máximo, en milisegundos, que puede durar una elección sin que llegue el
+/// anuncio `Coordinador`. Al vencer, el nodo inicia una elección en una ronda nueva.
+pub const TIMEOUT_ELECCION_MS: u64 = 5_000;
+
+/// Período, en milisegundos, entre dos heartbeats al sucesor del anillo.
+pub const INTERVALO_HEARTBEAT_MS: u64 = 1_000;
+
+/// Tiempo máximo, en milisegundos, sin `Ack` de heartbeat del sucesor antes de
+/// considerarlo caído. Es varias veces el intervalo para tolerar un heartbeat perdido.
+pub const TIMEOUT_HEARTBEAT_MS: u64 = 3_000;
 
 // ============================================================================
 // Rutas de Archivos y Logs por Defecto
@@ -238,3 +255,55 @@ pub const BENCH_SEMILLA_DEFAULT: u64 = 1;
 
 /// Máximo de fallas que se detallan en el mensaje de invariantes rotos.
 pub const BENCH_MAX_FALLAS_DETALLADAS: usize = 10;
+
+// ============================================================================
+// Benchmark de Analytics
+// ============================================================================
+
+/// Asientos por fila de los eventos del benchmark de analytics.
+pub const ANALYTICS_ASIENTOS_POR_FILA: u32 = 20;
+
+/// Identificador del único evento del benchmark de analytics.
+pub const ANALYTICS_EVENTO_ID: u32 = 1;
+
+/// Cantidad máxima de latencias que guarda cada hilo (las demás solo se cuentan).
+///
+/// Un lector sin pausa puede hacer millones de consultas por segundo: guardar todas las
+/// latencias gastaría memoria y falsearía la medición de memoria.
+pub const ANALYTICS_MAX_MUESTRAS_POR_HILO: usize = 1_000_000;
+
+/// Hilos que venden en cada corrida del benchmark de analytics, si no se indica otra cosa.
+pub const ANALYTICS_HILOS_DEFAULT: usize = 4;
+
+/// Duración de la ventana medida de cada corrida, en milisegundos, si no se indica otra.
+pub const ANALYTICS_DURACION_MS_DEFAULT: u64 = 1_000;
+
+/// Repeticiones de cada combinación, si no se indica otra cantidad.
+pub const ANALYTICS_REPETICIONES_DEFAULT: usize = 5;
+
+// ============================================================================
+// Traza de peticiones
+// ============================================================================
+
+/// Líneas que puede tener esperando la traza de peticiones antes de empezar a descartar.
+///
+/// La cola es acotada a propósito: si el terminal no da abasto, se descartan líneas (y se
+/// cuentan) en vez de hacer esperar a quien atiende las peticiones.
+pub const TRAZA_CAPACIDAD_COLA: usize = 10_000;
+
+/// Cuánto espera el hilo escritor de la traza, sin que llegue ninguna petición nueva, antes de dar
+/// por terminada una tanda y mostrarla, en milisegundos.
+///
+/// Una petición aislada sale después de esta espera; una ráfaga, en la que las peticiones llegan
+/// pegadas, se sigue juntando mientras no haya una pausa.
+pub const TRAZA_INACTIVIDAD_PLEGADO_MS: u64 = 10;
+
+/// Tiempo máximo que una tanda puede seguir juntando peticiones, aunque no paren de llegar, en
+/// milisegundos. Acota cuánto se demora en mostrarse la primera línea de una ráfaga larga.
+pub const TRAZA_TOPE_TANDA_MS: u64 = 100;
+
+/// Una tanda de hasta esta cantidad de peticiones se muestra entera; con más, se pliega.
+pub const TRAZA_UMBRAL_PLEGADO: usize = 8;
+
+/// Máximo de peticiones que junta el hilo escritor en una tanda antes de mostrarla.
+pub const TRAZA_MAX_TANDA: usize = 10_000;

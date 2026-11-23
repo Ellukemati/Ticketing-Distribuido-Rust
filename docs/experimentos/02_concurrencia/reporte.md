@@ -1,185 +1,273 @@
-# Resumen del benchmark de concurrencia
+# Reporte del experimento de concurrencia: `MotorMutex` contra `MotorMpsc`
 
-Corridas totales: 270. Repeticiones por combinación: 5.
+Este reporte evalúa dos formas de proteger el estado de un evento en el motor de
+reservas y decide cuál usa el servidor. El diseño de las variantes y las
+hipótesis previas están en
+[`docs/diseno/05_diseno_variantes_concurrencia.md`](../../diseno/05_diseno_variantes_concurrencia.md).
+Los datos crudos de esta carpeta son la evidencia de las ejecuciones.
 
-Cada celda resume las repeticiones de una combinación. La desviación es la desviación estándar muestral. La CPU, los cambios de contexto y la memoria pico corresponden solo a la ventana medida (la preparación y la verificación quedan afuera); "Memoria proceso" es el pico del proceso completo según `/usr/bin/time -v`, como contraste. "Núcleos medios" es la CPU consumida dividida por la duración de la ventana. `n/d` indica que el dato no se pudo medir.
+## 1. Objetivo
 
-## E1: evento caliente, 100 llamadas
+El enunciado pide decidir los algoritmos que mantienen la consistencia del
+inventario "con una evaluación formal con métricas": uso de memoria, uso de CPU,
+tiempos de respuesta y complejidad del código. La pregunta concreta es qué
+variante del motor conviene en el servidor cuando muchos hilos reservan, venden
+y validan entradas a la vez, sin sobreventas.
 
-### Rendimiento
+## 2. Variantes comparadas
 
-| Variante | Hilos | Corridas | Throughput media (ops/s) | Throughput mediana | Throughput mín | Throughput máx | Desv. | p50 media (µs) | p99 media (µs) | p99 mediana (µs) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 5 | 2427650 | 2366920 | 2113855 | 2714932 | 240331 | 0.130 | 1.234 | 1.402 |
-| mpsc | 1 | 5 | 74388 | 90926 | 33261 | 102599 | 33210 | 10.157 | 65.912 | 17.433 |
-| referencia | 1 | 5 | 2603900 | 2484163 | 2437392 | 2854236 | 205941 | 0.112 | 1.114 | 1.112 |
-| mutex | 4 | 5 | 2016957 | 1966204 | 1822903 | 2299860 | 208155 | 0.351 | 15.247 | 13.555 |
-| mpsc | 4 | 5 | 324497 | 329682 | 275984 | 357970 | 29795 | 10.293 | 24.812 | 23.434 |
-| mutex | 16 | 5 | 1152539 | 1144495 | 941122 | 1360107 | 150421 | 0.521 | 26.378 | 27.301 |
-| mpsc | 16 | 5 | 396399 | 398485 | 359472 | 427501 | 24261 | 27.716 | 44.433 | 37.079 |
-| mutex | 64 | 5 | 588928 | 577161 | 527362 | 646012 | 52136 | 0.268 | 22.672 | 21.049 |
-| mpsc | 64 | 5 | 379906 | 374964 | 341497 | 425029 | 31716 | 52.583 | 85.556 | 79.519 |
+Las tres comparten la misma lógica de dominio (`EstadoEvento`), de modo que solo
+cambia la sincronización.
 
-### Recursos durante la ventana
+| Variante | Cómo protege el estado |
+| :--- | :--- |
+| `mutex` | Un `Mutex` por evento. Cada operación toma ese único lock, ejecuta y lo suelta. |
+| `mpsc` | Un hilo dueño por evento, que es el único que toca el estado. Los demás le mandan un comando por un canal `mpsc` y esperan la respuesta. |
+| `referencia` | `EstadoEvento` sin ninguna sincronización, usado desde un solo hilo. Es el piso: lo más rápido que puede ir la lógica. Solo se mide con 1 hilo. |
 
-| Variante | Hilos | CPU media (ms) | CPU mediana (ms) | Núcleos medios | Memoria pico media (MB) | Memoria pico mediana (MB) | Ctx voluntarios media | Ctx involuntarios media | Memoria proceso media (MB) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 0.0 | 0.0 | 0.84 | 2.6 | 2.6 | 1 | 0 | 2.5 |
-| mpsc | 1 | 1.2 | 1.1 | 0.83 | 2.7 | 2.6 | 203 | 0 | 2.5 |
-| referencia | 1 | 0.0 | 0.0 | 0.85 | 2.6 | 2.6 | 1 | 0 | 2.6 |
-| mutex | 4 | 0.2 | 0.1 | 2.83 | 2.6 | 2.6 | 12 | 0 | 2.5 |
-| mpsc | 4 | 0.9 | 0.9 | 2.76 | 2.7 | 2.7 | 130 | 0 | 2.5 |
-| mutex | 16 | 0.6 | 0.5 | 5.24 | 2.8 | 2.8 | 65 | 0 | 2.6 |
-| mpsc | 16 | 1.4 | 1.4 | 4.40 | 2.9 | 2.9 | 179 | 2 | 2.5 |
-| mutex | 64 | 1.7 | 1.7 | 4.08 | 3.5 | 3.5 | 250 | 0 | 2.9 |
-| mpsc | 64 | 3.6 | 3.7 | 5.75 | 3.8 | 3.8 | 483 | 7 | 3.1 |
+## 3. Cómo se mide
 
-## E1: evento caliente, 1000 llamadas
+### 3.1 La carga
 
-### Rendimiento
+Cada corrida lanza `HILOS` hilos de carga. Cada hilo representa a un cliente que
+pide sin pausa, y repite este ciclo hasta completar su parte de las llamadas:
 
-| Variante | Hilos | Corridas | Throughput media (ops/s) | Throughput mediana | Throughput mín | Throughput máx | Desv. | p50 media (µs) | p99 media (µs) | p99 mediana (µs) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 5 | 4552066 | 4528523 | 4422767 | 4705982 | 124917 | 0.096 | 0.804 | 0.771 |
-| mpsc | 1 | 5 | 100515 | 103817 | 88756 | 107279 | 7260 | 9.588 | 14.960 | 15.078 |
-| referencia | 1 | 5 | 4641302 | 4709746 | 4327471 | 4742390 | 176508 | 0.090 | 0.779 | 0.762 |
-| mutex | 4 | 5 | 2692969 | 2566289 | 2371333 | 3051811 | 300346 | 0.284 | 19.739 | 20.619 |
-| mpsc | 4 | 5 | 423886 | 425627 | 375768 | 485208 | 44163 | 7.935 | 20.723 | 20.889 |
-| mutex | 16 | 5 | 1781412 | 1980731 | 910488 | 2159054 | 497776 | 0.581 | 70.722 | 76.884 |
-| mpsc | 16 | 5 | 452981 | 456704 | 422098 | 470457 | 20056 | 30.126 | 61.605 | 62.457 |
-| mutex | 64 | 5 | 1525720 | 1618340 | 1123590 | 1728801 | 247899 | 0.745 | 116.705 | 114.665 |
-| mpsc | 64 | 5 | 410415 | 421125 | 352990 | 452542 | 36857 | 128.499 | 182.033 | 166.181 |
+1. Sugerir entre 1 y 4 asientos (el resultado no se usa, solo se mide).
+2. Reservar un bloque de entre 1 y 4 asientos al azar, con un pedido único.
+3. Si la reserva se aceptó, confirmarla (10 %) o liberarla (90 %).
+4. Validar un ticket de una preventa elegido al azar, como en un molinete.
 
-### Recursos durante la ventana
+La carga es de lazo cerrado: cada hilo espera la respuesta antes de pedir lo
+siguiente. Las reservas que chocan con un asiento ocupado se rechazan y se
+cuentan como conflictos; no confirman ni liberan nada.
 
-| Variante | Hilos | CPU media (ms) | CPU mediana (ms) | Núcleos medios | Memoria pico media (MB) | Memoria pico mediana (MB) | Ctx voluntarios media | Ctx involuntarios media | Memoria proceso media (MB) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 0.2 | 0.2 | 0.98 | 2.6 | 2.6 | 1 | 0 | 2.6 |
-| mpsc | 1 | 10.6 | 10.3 | 1.06 | 2.7 | 2.7 | 2004 | 2 | 2.4 |
-| referencia | 1 | 0.2 | 0.2 | 0.96 | 2.7 | 2.7 | 1 | 0 | 2.6 |
-| mutex | 4 | 1.1 | 1.1 | 2.87 | 2.7 | 2.7 | 55 | 1 | 2.5 |
-| mpsc | 4 | 7.0 | 7.0 | 2.95 | 2.8 | 2.8 | 1086 | 0 | 2.5 |
-| mutex | 16 | 3.6 | 3.6 | 6.29 | 2.9 | 2.9 | 264 | 15 | 2.5 |
-| mpsc | 16 | 8.6 | 8.7 | 3.80 | 3.1 | 3.1 | 1159 | 3 | 2.5 |
-| mutex | 64 | 5.5 | 5.0 | 7.54 | 3.5 | 3.5 | 493 | 22 | 2.9 |
-| mpsc | 64 | 11.3 | 11.3 | 4.09 | 4.1 | 4.1 | 1482 | 4 | 3.4 |
+El 10 % y el 90 % solo existen para que los eventos no se agoten. Si todas las
+reservas se confirmaran, el evento se vendería por completo en pocas decenas de
+compras y el resto de la corrida sería de errores `SinDisponibilidad`. No modelan
+ninguna tasa real de pagos: **el benchmark habla directamente con el motor, sin
+sesión, orquestador, API de pagos, mail ni WAL**. En las corridas de 100.000
+llamadas el porcentaje realmente confirmado fue de entre 9,95 % y 10,03 %.
 
-## E1: evento caliente, 100000 llamadas
+Se prueban dos escenarios:
 
-### Rendimiento
+- **E1, evento caliente:** todos los hilos trabajan sobre un único evento.
+- **E2, eventos repartidos:** la carga se reparte al azar entre 50 eventos.
 
-| Variante | Hilos | Corridas | Throughput media (ops/s) | Throughput mediana | Throughput mín | Throughput máx | Desv. | p50 media (µs) | p99 media (µs) | p99 mediana (µs) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 5 | 4522926 | 4636725 | 4081872 | 4731129 | 268606 | 0.124 | 0.862 | 0.822 |
-| mpsc | 1 | 5 | 99506 | 100619 | 96660 | 102627 | 2607 | 9.389 | 14.840 | 14.578 |
-| referencia | 1 | 5 | 4540387 | 4539558 | 4337651 | 4668415 | 130586 | 0.118 | 0.900 | 0.902 |
-| mutex | 4 | 5 | 3323196 | 3307656 | 3166418 | 3463648 | 111831 | 0.311 | 12.269 | 12.213 |
-| mpsc | 4 | 5 | 415249 | 409340 | 375320 | 460107 | 32897 | 9.215 | 18.631 | 18.595 |
-| mutex | 16 | 5 | 2146807 | 2129633 | 2091250 | 2215465 | 57359 | 1.928 | 57.077 | 57.357 |
-| mpsc | 16 | 5 | 548717 | 561817 | 478572 | 584974 | 42532 | 27.910 | 46.226 | 43.451 |
-| mutex | 64 | 5 | 2151630 | 2158515 | 2087244 | 2185130 | 37649 | 2.831 | 257.597 | 253.235 |
-| mpsc | 64 | 5 | 567852 | 574718 | 541301 | 581166 | 15791 | 109.599 | 143.290 | 142.547 |
+La corrida completa combina 1, 4, 16 y 64 hilos con 100, 1.000 y 100.000
+llamadas, y repite cada combinación 5 veces: 270 corridas. Cada corrida se
+ejecuta en un proceso aparte.
 
-### Recursos durante la ventana
+Al terminar cada corrida se verifica que ningún asiento se haya vendido dos
+veces, que los tickets entregados coincidan con las confirmaciones exitosas y
+que ningún ticket haya entrado dos veces. Si algo falla, la corrida termina con
+error y el script se detiene. Las 270 corridas fueron válidas.
 
-| Variante | Hilos | CPU media (ms) | CPU mediana (ms) | Núcleos medios | Memoria pico media (MB) | Memoria pico mediana (MB) | Ctx voluntarios media | Ctx involuntarios media | Memoria proceso media (MB) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 22.2 | 21.6 | 1.00 | 12.5 | 12.6 | 1 | 1 | 20.7 |
-| mpsc | 1 | 1077.8 | 1071.2 | 1.07 | 12.7 | 12.6 | 199963 | 79 | 21.0 |
-| referencia | 1 | 22.0 | 22.0 | 1.00 | 12.6 | 12.6 | 1 | 1 | 20.8 |
-| mutex | 4 | 95.0 | 96.9 | 3.15 | 12.5 | 12.5 | 4224 | 7 | 20.6 |
-| mpsc | 4 | 716.0 | 725.7 | 2.96 | 12.9 | 12.9 | 110655 | 24 | 21.1 |
-| mutex | 16 | 430.9 | 435.7 | 9.24 | 12.7 | 12.7 | 30378 | 2473 | 20.7 |
-| mpsc | 16 | 707.7 | 689.6 | 3.86 | 13.5 | 13.5 | 101140 | 31 | 21.5 |
-| mutex | 64 | 522.1 | 520.3 | 11.22 | 13.8 | 13.8 | 34738 | 2545 | 21.6 |
-| mpsc | 64 | 691.3 | 684.8 | 3.92 | 15.3 | 15.3 | 101874 | 49 | 23.0 |
+### 3.2 Qué se mide y en qué unidades
 
-## E2: eventos repartidos, 100 llamadas
+La ventana medida va desde que todos los hilos están listos hasta que el último
+termina. La preparación y la verificación quedan afuera.
 
-### Rendimiento
+| Métrica | Qué es | Unidad |
+| :--- | :--- | :--- |
+| Throughput | Llamadas al motor por segundo: llamadas dividido la duración de la ventana. Más alto es mejor. | ops/s |
+| p50 | Latencia mediana de una llamada: la mitad de las llamadas tardó menos. Es la llamada típica. | µs |
+| p99 | El 99 % de las llamadas tardó eso o menos. Es la cola: lo que vive la llamada más desafortunada. | µs |
+| CPU por llamada | Tiempo de CPU de todos los hilos en la ventana, dividido las llamadas. Más bajo es mejor. | µs |
+| Núcleos medios | CPU de la ventana dividida la duración: cuántas CPUs lógicas estuvieron ocupadas en promedio. | CPUs |
+| Cambios de contexto voluntarios | Veces que un hilo cedió la CPU porque se bloqueó (lock o canal). | cantidad |
+| Cambios de contexto involuntarios | Veces que el sistema operativo le sacó la CPU a un hilo que quería correr. | cantidad |
+| Memoria pico | Máximo de memoria residente del proceso durante la ventana, con los datos ya cargados. | MiB |
 
-| Variante | Hilos | Corridas | Throughput media (ops/s) | Throughput mediana | Throughput mín | Throughput máx | Desv. | p50 media (µs) | p99 media (µs) | p99 mediana (µs) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 5 | 2407950 | 2434512 | 1791986 | 2777778 | 376990 | 0.136 | 2.863 | 1.683 |
-| mpsc | 1 | 5 | 83390 | 86885 | 63555 | 90857 | 11325 | 10.656 | 46.950 | 25.257 |
-| referencia | 1 | 5 | 2321074 | 2379310 | 1467847 | 2718324 | 502520 | 0.130 | 3.018 | 2.244 |
-| mutex | 4 | 5 | 3322706 | 3487386 | 2331876 | 4137269 | 724968 | 0.202 | 3.892 | 2.434 |
-| mpsc | 4 | 5 | 250751 | 249145 | 233023 | 280802 | 18847 | 13.522 | 30.343 | 32.220 |
-| mutex | 16 | 5 | 1429815 | 1449850 | 1004691 | 1944314 | 390159 | 0.249 | 2.806 | 1.744 |
-| mpsc | 16 | 5 | 353715 | 347398 | 312763 | 404587 | 33211 | 21.332 | 64.719 | 62.497 |
-| mutex | 64 | 5 | 685293 | 648052 | 605848 | 877807 | 109988 | 0.234 | 4.949 | 4.598 |
-| mpsc | 64 | 5 | 274985 | 272294 | 191458 | 323088 | 52495 | 18.565 | 63.867 | 71.854 |
+Cada latencia se mide una por una con `Instant`, y el p99 es el valor que ocupa
+la posición `n × 0,99` de las latencias ordenadas. Un µs es una millonésima de
+segundo (1 µs = 1.000 ns). La memoria se lee de `/proc` en KiB y se divide por
+1.024, así que está en MiB (1 MiB = 1.048.576 bytes) aunque las tablas del
+resumen automático digan "MB".
 
-### Recursos durante la ventana
+Esas tablas incluyen además la columna "Memoria proceso": el pico de todo el
+proceso según `/usr/bin/time -v`, con la preparación y la verificación
+posterior incluidas. Se guarda solo como contraste de la memoria pico de la
+ventana. El CSV también conserva el p95 y el máximo de la latencia
+(`lat_p95_ns` y `lat_max_ns`) y la CPU del proceso entero (`cpu_proceso_s`).
 
-| Variante | Hilos | CPU media (ms) | CPU mediana (ms) | Núcleos medios | Memoria pico media (MB) | Memoria pico mediana (MB) | Ctx voluntarios media | Ctx involuntarios media | Memoria proceso media (MB) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 0.0 | 0.0 | 0.83 | 3.7 | 3.7 | 1 | 0 | 3.5 |
-| mpsc | 1 | 1.2 | 1.1 | 0.96 | 4.7 | 4.7 | 202 | 2 | 4.0 |
-| referencia | 1 | 0.0 | 0.0 | 0.79 | 3.7 | 3.7 | 1 | 0 | 3.6 |
-| mutex | 4 | 0.1 | 0.1 | 2.80 | 3.7 | 3.7 | 7 | 0 | 3.5 |
-| mpsc | 4 | 1.7 | 1.7 | 3.75 | 4.7 | 4.7 | 228 | 1 | 4.1 |
-| mutex | 16 | 0.4 | 0.4 | 4.80 | 3.9 | 3.9 | 51 | 0 | 3.5 |
-| mpsc | 16 | 2.6 | 2.6 | 7.29 | 4.9 | 4.9 | 279 | 37 | 4.2 |
-| mutex | 64 | 1.6 | 1.6 | 4.33 | 4.5 | 4.5 | 241 | 2 | 3.9 |
-| mpsc | 64 | 6.2 | 6.1 | 6.69 | 5.6 | 5.6 | 714 | 57 | 4.7 |
+## 4. Entorno de medición
 
-## E2: eventos repartidos, 1000 llamadas
+| | |
+| :--- | :--- |
+| Fecha y duración | 23/11/2026, 03:30, 83 s |
+| Commit | `4e9fa87`, árbol sin cambios |
+| CPU | AMD Ryzen 5 5600: 6 núcleos físicos y 12 hilos de hardware, 1 socket |
+| Sistema | Ubuntu 24.04.5 LTS nativo (no WSL), kernel Linux 7.0.0-43-generic |
+| Compilador | `rustc` 1.94.0, modo release |
+| Frecuencia de la CPU | gobernador `performance` en los 12 CPUs |
+| Estado previo | carga de 0,20; VS Code, Discord y dos procesos de Chrome inactivos |
 
-### Rendimiento
+Los 12 hilos de hardware son 6 núcleos con SMT, así que 12 CPUs lógicas no rinden
+el doble que 6. Los 64 hilos de carga superan ampliamente ese número: con 16 y
+con 64 hilos hay más hilos listos que CPUs. Eso es deliberado, porque permite ver
+el comportamiento bajo sobresuscripción.
 
-| Variante | Hilos | Corridas | Throughput media (ops/s) | Throughput mediana | Throughput mín | Throughput máx | Desv. | p50 media (µs) | p99 media (µs) | p99 mediana (µs) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 5 | 4172674 | 4268962 | 3440398 | 4653990 | 465424 | 0.122 | 1.385 | 1.192 |
-| mpsc | 1 | 5 | 92316 | 92410 | 91000 | 93669 | 999 | 10.195 | 16.553 | 15.990 |
-| referencia | 1 | 5 | 4348390 | 4359217 | 3626070 | 4828174 | 454281 | 0.114 | 1.393 | 1.152 |
-| mutex | 4 | 5 | 9606667 | 9474169 | 8346124 | 10927059 | 941319 | 0.155 | 2.344 | 2.444 |
-| mpsc | 4 | 5 | 306517 | 305962 | 301892 | 313648 | 4491 | 12.075 | 23.979 | 23.915 |
-| mutex | 16 | 5 | 6930165 | 7050123 | 5183108 | 8109370 | 1152388 | 0.192 | 2.246 | 2.234 |
-| mpsc | 16 | 5 | 547781 | 550559 | 519098 | 573569 | 23721 | 22.350 | 77.782 | 65.553 |
-| mutex | 64 | 5 | 2351521 | 2372170 | 2203281 | 2429050 | 87760 | 0.186 | 4.266 | 4.168 |
-| mpsc | 64 | 5 | 565398 | 571236 | 542197 | 581413 | 14978 | 32.529 | 146.502 | 139.552 |
+## 5. Resultados con 100.000 llamadas
 
-### Recursos durante la ventana
+Las corridas de 100 y 1.000 llamadas tienen una ventana de menos de un
+milisegundo y son demasiado ruidosas para comparar: sirven solo para ver la
+tendencia. Las conclusiones se apoyan en las de 100.000. Cada celda es el
+promedio de 5 corridas. Conviene mirar la mediana junto con el promedio, porque
+un valor atípico mueve el promedio pero no la mediana. Los datos completos
+(media, mediana, mínimo, máximo y desviación) están en
+[`benchmark_concurrencia_20261123_033031_resumen.md`](benchmark_concurrencia_20261123_033031_resumen.md).
 
-| Variante | Hilos | CPU media (ms) | CPU mediana (ms) | Núcleos medios | Memoria pico media (MB) | Memoria pico mediana (MB) | Ctx voluntarios media | Ctx involuntarios media | Memoria proceso media (MB) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 0.2 | 0.2 | 0.97 | 3.7 | 3.7 | 1 | 0 | 3.6 |
-| mpsc | 1 | 10.8 | 10.8 | 1.00 | 4.7 | 4.7 | 2004 | 5 | 4.2 |
-| referencia | 1 | 0.2 | 0.2 | 0.97 | 3.7 | 3.7 | 1 | 0 | 3.5 |
-| mutex | 4 | 0.4 | 0.3 | 3.36 | 3.8 | 3.8 | 8 | 0 | 3.6 |
-| mpsc | 4 | 13.0 | 12.9 | 3.96 | 4.8 | 4.8 | 1983 | 13 | 4.1 |
-| mutex | 16 | 0.8 | 0.8 | 5.35 | 3.9 | 3.9 | 54 | 1 | 3.6 |
-| mpsc | 16 | 17.1 | 17.1 | 9.18 | 5.0 | 5.0 | 1876 | 255 | 4.2 |
-| mutex | 64 | 1.9 | 1.9 | 4.31 | 4.5 | 4.5 | 244 | 3 | 4.0 |
-| mpsc | 64 | 18.7 | 18.7 | 10.19 | 5.7 | 5.7 | 2040 | 197 | 4.8 |
+### 5.1 Evento caliente (E1)
 
-## E2: eventos repartidos, 100000 llamadas
+| Hilos | Variante | Throughput (ops/s) | p50 (µs) | p99 (µs) | CPU por llamada (µs) | Núcleos medios | Ctx. vol. por llamada | Ctx. invol. | Memoria pico (MiB) |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | referencia | 4.748.089 | 0,112 | 0,81 | 0,21 | 0,99 | 0,000 | 2 | 12,7 |
+| 1 | mutex | 4.648.764 | 0,120 | 0,82 | 0,21 | 1,00 | 0,000 | 2 | 12,6 |
+| 1 | mpsc | 104.463 | 8,963 | 14,1 | 10,37 | 1,08 | 2,000 | 68 | 12,7 |
+| 4 | mutex | 3.330.217 | 0,309 | 12,4 | 0,94 | 3,14 | 0,042 | 10 | 12,5 |
+| 4 | mpsc | 406.215 | 9,576 | 18,8 | 7,33 | 2,96 | 1,123 | 23 | 12,9 |
+| 16 | mutex | 2.222.243 | 1,621 | 58,0 | 3,99 | 8,87 | 0,283 | 2.643 | 12,8 |
+| 16 | mpsc | 547.483 | 27,916 | 47,0 | 6,91 | 3,79 | 1,011 | 66 | 13,5 |
+| 64 | mutex | 2.149.608 | 2,715 | 264,3 | 5,13 | 11,01 | 0,361 | 2.911 | 13,8 |
+| 64 | mpsc | 535.993 | 114,272 | 180,8 | 7,10 | 3,81 | 1,017 | 105 | 15,3 |
 
-### Rendimiento
+### 5.2 Eventos repartidos (E2)
 
-| Variante | Hilos | Corridas | Throughput media (ops/s) | Throughput mediana | Throughput mín | Throughput máx | Desv. | p50 media (µs) | p99 media (µs) | p99 mediana (µs) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 5 | 4332274 | 4311202 | 4188224 | 4495071 | 148936 | 0.126 | 0.864 | 0.842 |
-| mpsc | 1 | 5 | 90847 | 91670 | 85637 | 94098 | 3141 | 10.496 | 15.994 | 15.549 |
-| referencia | 1 | 5 | 4417244 | 4373865 | 4199049 | 4695517 | 190544 | 0.126 | 0.886 | 0.901 |
-| mutex | 4 | 5 | 12531571 | 12539425 | 12272594 | 12765131 | 195619 | 0.152 | 1.116 | 1.112 |
-| mpsc | 4 | 5 | 322949 | 323946 | 319287 | 325289 | 2317 | 11.948 | 19.607 | 19.546 |
-| mutex | 16 | 5 | 19382605 | 19220714 | 18633126 | 20133407 | 573279 | 0.210 | 4.761 | 4.388 |
-| mpsc | 16 | 5 | 583445 | 585666 | 565301 | 600696 | 16782 | 23.316 | 77.972 | 74.841 |
-| mutex | 64 | 5 | 21621052 | 21949601 | 20869488 | 22316317 | 666250 | 0.216 | 8.504 | 8.506 |
-| mpsc | 64 | 5 | 732657 | 723465 | 711075 | 756389 | 21080 | 69.981 | 301.451 | 308.408 |
+| Hilos | Variante | Throughput (ops/s) | p50 (µs) | p99 (µs) | CPU por llamada (µs) | Núcleos medios | Ctx. vol. por llamada | Ctx. invol. | Memoria pico (MiB) |
+| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | referencia | 4.487.480 | 0,120 | 0,85 | 0,22 | 1,00 | 0,000 | 2 | 13,2 |
+| 1 | mutex | 4.433.536 | 0,121 | 0,83 | 0,22 | 0,99 | 0,000 | 7 | 13,2 |
+| 1 | mpsc | 89.420 | 10,678 | 16,8 | 11,21 | 1,00 | 2,000 | 104 | 13,4 |
+| 4 | mutex | 12.279.842 | 0,146 | 1,04 | 0,27 | 3,36 | 0,002 | 10 | 13,3 |
+| 4 | mpsc | 313.587 | 12,111 | 21,3 | 12,92 | 4,05 | 1,966 | 460 | 13,9 |
+| 16 | mutex | 19.627.955 | 0,202 | 4,16 | 0,43 | 8,44 | 0,007 | 35 | 13,7 |
+| 16 | mpsc | 591.575 | 23,097 | 78,9 | 16,20 | 9,58 | 1,766 | 27.847 | 14,8 |
+| 64 | mutex | 20.595.127 | 0,212 | 7,08 | 0,48 | 9,87 | 0,010 | 74 | 14,7 |
+| 64 | mpsc | 724.273 | 69,496 | 312,7 | 15,14 | 10,97 | 1,541 | 12.694 | 16,7 |
 
-### Recursos durante la ventana
+### 5.3 Lectura de los resultados
 
-| Variante | Hilos | CPU media (ms) | CPU mediana (ms) | Núcleos medios | Memoria pico media (MB) | Memoria pico mediana (MB) | Ctx voluntarios media | Ctx involuntarios media | Memoria proceso media (MB) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| mutex | 1 | 23.1 | 23.2 | 1.00 | 13.1 | 13.1 | 1 | 2 | 18.1 |
-| mpsc | 1 | 1100.4 | 1092.2 | 1.00 | 13.3 | 13.3 | 199976 | 97 | 19.4 |
-| referencia | 1 | 22.6 | 22.8 | 1.00 | 13.1 | 13.1 | 1 | 2 | 18.1 |
-| mutex | 4 | 28.6 | 28.4 | 3.58 | 13.3 | 13.2 | 192 | 4 | 18.0 |
-| mpsc | 4 | 1260.9 | 1258.7 | 4.07 | 13.7 | 13.8 | 196596 | 570 | 19.6 |
-| mutex | 16 | 44.8 | 44.6 | 8.67 | 13.6 | 13.6 | 713 | 35 | 18.1 |
-| mpsc | 16 | 1641.2 | 1639.6 | 9.57 | 14.8 | 14.8 | 176881 | 27324 | 20.6 |
-| mutex | 64 | 48.8 | 48.9 | 10.53 | 14.6 | 14.6 | 1054 | 82 | 18.8 |
-| mpsc | 64 | 1549.1 | 1550.0 | 11.34 | 16.7 | 16.7 | 153652 | 12753 | 22.2 |
+- **Un lock sin competencia casi no cuesta.** Con 1 hilo, `mutex` rinde un 2,1 %
+  (E1) y un 1,2 % (E2) menos que la referencia, y su p50 es prácticamente igual.
+- **`mpsc` paga un viaje de ida y vuelta por llamada.** Con 1 hilo tiene 2,000
+  cambios de contexto voluntarios por llamada: uno para esperar al dueño y otro
+  para recibir la respuesta. Eso explica sus unos 10 µs de CPU por llamada, unas
+  48 veces más que `mutex`, y su p50 de 9 a 11 µs frente a 0,12.
+- **En E1 todo se serializa en un solo punto.** El throughput de `mutex` baja a
+  medida que se suman hilos (4,65 M, 3,33 M, 2,22 M, 2,15 M) porque se disputan
+  el mismo lock. El de `mpsc` se estanca en unas 540.000 ops/s con 16 y 64
+  hilos: es lo que tarda el hilo dueño en atender un mensaje a la vez.
+- **En E2 `mutex` escala con las CPUs y se detiene en el techo.** Pasa de 4,43 M
+  con 1 hilo a 12,28 M con 4 (2,8 veces) y a 19,63 M con 16 (4,4 veces). De 16 a
+  64 hilos sube solo un 5 %, porque ya no quedan CPUs. `mpsc` escala menos en
+  términos absolutos (de 0,09 M a 0,72 M).
+- **Los cambios de contexto involuntarios aparecen con la sobresuscripción.** Con
+  `mutex` en E1 son 2.643 con 16 hilos y 2.911 con 64, frente a 10 con 4 hilos. En
+  `mpsc` con E2 son 27.847 con 16 hilos: hay 50 hilos dueños (uno por evento) más
+  los 16 de carga, es decir 66 hilos para 12 CPUs.
+- **La memoria casi no distingue las variantes.** `mpsc` usa entre 0,1 y 2,0 MiB
+  más que `mutex`, y la diferencia crece con la cantidad de hilos dueños.
+
+## 6. Contraste con las hipótesis
+
+Las hipótesis se escribieron antes de medir
+([`docs/diseno/05_diseno_variantes_concurrencia.md`](../../diseno/05_diseno_variantes_concurrencia.md),
+sección 6).
+
+| Hipótesis | Resultado | Evidencia |
+| :--- | :--- | :--- |
+| **H1.** Con un evento caliente y secciones críticas cortas, `MotorMutex` rinde igual o mejor que `MotorMpsc`. | Confirmada | En E1 `mutex` rinde 44,5 veces más con 1 hilo, 8,2 con 4, 4,1 con 16 y 4,0 con 64. Su p50 es mejor en todos los casos. |
+| **H2.** `MotorMpsc` tiene la mejor cola (p99) bajo contención extrema, aunque su p50 sea peor. | Confirmada, solo con sobresuscripción | En E1 con 16 hilos el p99 de `mpsc` es un 19 % menor (47,0 contra 58,0 µs) y con 64 hilos un 32 % menor (180,8 contra 264,3 µs). Con 1 y 4 hilos, y en todo E2, gana `mutex`. |
+| **H3.** `MotorMpsc` usa más memoria bajo sobrecarga por su cola sin límite. | No validada | La carga es de lazo cerrado: la cola nunca supera la cantidad de hilos. Solo se observó que `mpsc` usa de 0,1 a 2,0 MiB más, atribuible a los hilos dueños y los canales, no a una cola que crece. |
+| **H4.** Con muchos eventos repartidos, ambas escalan con los núcleos; el mock actual no. | Confirmada en lo medido | `mutex` llega a 4,6 veces el throughput de 1 hilo y se frena al agotar las CPUs, y `mpsc` a 8,1 veces. El mock con lock global no está en este benchmark, así que esa parte no se midió. |
+
+H2 tiene un matiz: la ventaja de `mpsc` en la cola solo aparece con un único
+evento disputado por más hilos que CPUs, y se paga con unas 4 veces menos
+throughput y un p50 de 17 a 42 veces peor.
+
+## 7. Complejidad del código
+
+Líneas medidas sobre el código actual, sin comentarios ni líneas en blanco.
+Ambas variantes comparten `estado_evento.rs` (69 líneas de código), donde está
+toda la lógica de dominio una sola vez.
+
+| | `MotorMutex` | `MotorMpsc` |
+| :--- | :--- | :--- |
+| Archivos propios | 1 (`motor_mutex.rs`) | 2 (`motor_mpsc.rs` y `comando_evento.rs`) |
+| Líneas de código | 73 | 219 (187 y 32) |
+| Líneas totales, con comentarios | 103 | 311 (254 y 57) |
+| Estructuras de sincronización | un `Mutex` por evento | un hilo por evento, un `enum` de comandos y un canal de respuesta por llamada |
+| Cierre | automático | `Drop` que suelta los emisores y espera con `join` (el orden importa) |
+| Error propio | lock envenenado | `CanalCerrado` |
+| Por qué no hay deadlock | un solo lock, nunca anidado | el dueño nunca espera a un llamador |
+
+`MotorMpsc` necesita unas 3 veces más código y más conceptos que defender
+(canales, ciclo de vida de los hilos, orden de cierre). No hace falta una métrica
+más fina para ver la diferencia de esfuerzo.
+
+## 8. Reproducibilidad
+
+Una corrida anterior (3/11/2026, en la misma PC; el sistema operativo y el
+gobernador de frecuencia no se registraron) dio resultados equivalentes: con
+100.000 llamadas el throughput difirió como máximo un 6 % en las 18
+combinaciones, y las proporciones entre variantes se mantuvieron (por ejemplo,
+en E1 con 16 hilos `mutex` rindió 3,9 veces lo de `mpsc` y en la corrida de
+hoy 4,1 veces). Los datos de ambas están en esta carpeta.
+
+## 9. Limitaciones
+
+- **Mide el motor aislado.** No incluye sockets, sesión, cobro, mail ni WAL. Un
+  cobro tarda entre 30 y 50 ms en el mock, y una operación del motor, unos
+  microsegundos. De punta a punta, la elección de la variante casi no cambia lo
+  que percibe un cliente: el límite lo marca el pago.
+- **Carga de lazo cerrado.** No se mide el comportamiento bajo sobrecarga real,
+  con una cola que crece (H3).
+- **Una sola máquina.** Los números absolutos dependen del hardware, y esta tiene
+  SMT. Las conclusiones relativas (proporciones y forma de las curvas) son las
+  que se sostienen.
+- **Una sola mezcla de operaciones.** Los porcentajes de confirmación y de
+  liberación son constantes del benchmark, no una medición del sistema real.
+- **Ventanas cortas.** Con 100 y 1.000 llamadas el ruido domina.
+- **Costo de medir.** Cronometrar cada llamada con `Instant` suma unas decenas de
+  nanosegundos, iguales en todas las variantes. Pesa más en los valores de
+  décimas de microsegundo de `mutex`.
+
+## 10. Decisión
+
+El servidor usa **`MotorMutex`**, que es lo que ya arma `nodo_backend`.
+
+- Gana en throughput (de 4 a casi 50 veces según el caso), en latencia típica, en CPU
+  por llamada (hasta 50 veces menos) y en simplicidad del código (3 veces menos).
+- Pierde solo en la cola de latencia, y solo cuando un único evento es disputado
+  por más hilos que CPUs. Esta decisión se tomó cuando el servidor tenía un modo con
+  un pool de 16 workers, que acotaba esa disputa; hoy ese modo no existe y el
+  servidor atiende cada petición en un hilo bloqueante de Tokio (hasta 512 por
+  defecto), así que la disputa por un evento no tiene ese tope. Los cobros lentos
+  siguen acotándola, porque la petición espera el cobro lejos del lock del motor.
+- `MotorMpsc` se conserva en el repositorio como prototipo evaluado, la versión
+  con `std` del modelo de actores.
+
+La decisión vale para el motor aislado. Al integrar el WAL, el costo dominante
+pasa a ser el disco: en este equipo un `append` con `sync_data` tarda unos
+0,5 ms (medición puntual de 3.000 operaciones seguidas, fuera de este
+benchmark), mucho más que cualquier operación del motor. Ese costo es común a
+las dos variantes, así que la diferencia entre ellas deja de importar para el
+rendimiento total. Lo único que podría volver a favorecer a `MotorMpsc` es
+agrupar varias escrituras en un solo `sync_data`, algo que el hilo dueño
+facilita y que hoy no está implementado.
+
+## 11. Cómo reproducirlo
+
+```bash
+# Corrida completa (unos 80 s, 270 corridas); guarda el CSV y el resumen en esta carpeta.
+./scripts/correr_benchmark_concurrencia.sh todo
+```
+
+Requiere Linux y `/usr/bin/time`. Para correr una sola combinación, la prueba
+corta y los códigos de salida, ver la sección del benchmark de concurrencia del
+[README](../../../README.md). Los datos de esta carpeta son:
+
+- `benchmark_concurrencia_20261123_033031.csv` y su `_resumen.md`: corrida
+  principal, con el entorno documentado arriba.
+- `benchmark_concurrencia_20261103_185734.csv` y su `_resumen.md`: corrida
+  anterior, usada solo como verificación de reproducibilidad.

@@ -1,6 +1,6 @@
 //! Motor de reservas con memoria compartida: un `Mutex` por evento.
 //!
-//! Diseño en `docs/10_diseno_variantes_concurrencia.md`, sección 4.1.
+//! Diseño en `docs/diseno/05_diseno_variantes_concurrencia.md`, sección 4.1.
 
 use crate::concurrencia::estado_evento::EstadoEvento;
 use crate::constantes::TTL_RESERVA_MS_DEFAULT;
@@ -8,6 +8,7 @@ use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::evento::Evento;
 use crate::dominio::motor_reserva::MotorReserva;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
@@ -55,6 +56,20 @@ impl MotorMutex {
 }
 
 impl MotorReserva for MotorMutex {
+    /// Recorre el catálogo tomando el lock de un evento por vez y soltándolo antes de pasar
+    /// al siguiente, así que mantiene la regla de un solo lock por operación.
+    ///
+    /// Mientras se resume un evento sus ventas esperan: el recorrido es proporcional a su
+    /// cantidad de asientos.
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
+        let mut resumenes = Vec::with_capacity(self.eventos.len());
+        for estado in self.eventos.values() {
+            resumenes.push(estado.lock()?.resumen(ahora));
+        }
+        resumenes.sort_unstable_by_key(|resumen| resumen.evento_id);
+        Ok(resumenes)
+    }
+
     fn sugerir_asientos(
         &self,
         evento_id: u32,

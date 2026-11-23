@@ -153,8 +153,9 @@ Para la entrega y los check-ins, mediremos 10.000 operaciones con ambos modos:
 
 1. **`ListarEventos`**:
    - Request: `{"tipo": "ListarEventos"}`
-   - Response: Lista de eventos con nombre, cantidad de asientos libres y
-     ocupados en tiempo real.
+   - Response: Lista de eventos con nombre, cantidad de asientos libres,
+     reservados y vendidos en tiempo real, ordenados por id:
+     `{"tipo": "EventosListados", "eventos": [{"evento_id": 1, "nombre": "Final", "asientos_totales": 20, "asientos_libres": 17, "asientos_reservados": 0, "asientos_vendidos": 3}]}`
 2. **`SugerirAsientos` (El "Sugerir N" confirmado en Discord)**:
    - Request: `{"tipo": "SugerirAsientos", "evento_id": 1, "cantidad": 3}`
    - Response:
@@ -172,10 +173,19 @@ Para la entrega y los check-ins, mediremos 10.000 operaciones con ambos modos:
    - Response:
      `{"tipo": "ResultadoIngreso", "permitido": true}` (o `false` si ya fue
      usado o no existe).
-5. **`ConsultarAnalytics`**:
-   - Request: `{"tipo": "ConsultarAnalytics", "evento_id": 1}`
-   - Response: Estadísticas de asientos libres, entradas vendidas, ingresos
-     validados y recaudación.
+5. **`ConsultarEstado`**:
+   - Request: `{"tipo": "ConsultarEstado"}` (sin campos).
+   - Response: quién es el nodo y a quién reconoce como líder. Lo contesta
+     cualquier nodo, sin redirigir:
+     `{"tipo": "EstadoNodo", "nodo_id": 3, "es_lider": true, "lider_id": 3, "direccion_lider": "127.0.0.1:8084"}`.
+     No aparece en la traza de peticiones.
+6. **`ConsultarAnalytics`**:
+   - Request: `{"tipo": "ConsultarAnalytics"}` (sin campos: responde todos los
+     eventos).
+   - Response: métricas de cada evento (asientos libres y reservados, entradas
+     vendidas, ingresados, pendientes de ingreso y recaudación) y, aparte,
+     los contadores de cobros y ventas del nodo desde que arrancó:
+     `{"tipo": "Analytics", "eventos": [{"evento_id": 1, "nombre": "Final", "asientos_totales": 200, "asientos_libres": 195, "asientos_reservados": 0, "entradas_vendidas": 5, "ingresados": 2, "pendientes_de_ingreso": 3, "recaudacion": 5000}], "compras": {"cobros_aprobados": 2, "cobros_rechazados": 0, "cobros_inciertos": 0, "ventas_confirmadas": 2, "entradas_vendidas": 5, "recaudacion": 5000}}`
 
 ---
 

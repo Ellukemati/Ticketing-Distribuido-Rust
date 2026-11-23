@@ -68,12 +68,27 @@ métodos reciben `&self` y devuelven `Result<_, ErrorReserva>`.
 
 | Método | Qué hace |
 | :--- | :--- |
+| `listar_eventos(ahora)` | Lista los eventos del catálogo con su disponibilidad. Devuelve un `ResumenEvento` por evento, ordenados por id. |
 | `sugerir_asientos(evento, cantidad, ahora)` | Propone asientos sin reservar. Devuelve `Sugerencia`. |
 | `reservar_asientos(evento, asientos, pedido, ahora)` | Reserva todo o nada. Idempotente por `pedido`. |
+| `reservar_asientos_de_cliente(evento, asientos, pedido, cliente, monto, ahora)` | Igual que `reservar_asientos`, e informa quién compra y cuánto paga. Los motores sin WAL lo ignoran (método con implementación por defecto); el motor con WAL lo escribe en la reserva. |
 | `confirmar_reserva(evento, pedido)` | Vende los asientos y emite un ticket por asiento. Idempotente. |
 | `liberar_reserva(evento, pedido)` | Devuelve los asientos a `Libre`. Falla si el pedido ya se confirmó. |
 | `validar_ingreso(evento, ticket, molinete)` | Consume el ticket. Devuelve `false` si no existe, es de otro evento o ya se usó. |
 
+- **Cliente y monto en el WAL:** la reserva temporal del WAL lleva `cliente_id` y `monto`;
+  la venta se correlaciona con ella por `transaccion_id`. Tras una caída, las reservas en
+  vuelo conservan a quién y cuánto cobrar, y el resolutor de huérfanas cobra ese monto
+  (los registros anteriores a este campo lo traen en cero y se cobran por precio por asiento).
+- **Ingresos:** el `ResumenEvento` incluye `ingresados`, las entradas ya usadas en un
+  molinete. Es un contador dentro del estado del evento, así que sube en la misma
+  operación que marca el ticket como usado y nunca se desajusta de los tickets.
+- **Cartelera:** `listar_eventos` resume cada evento por separado (libres,
+  reservados y vendidos suman el total) pero no es una foto simultánea de todo
+  el catálogo. Los motores recorren los eventos de a uno, sin tomar nunca dos
+  locks a la vez, así que listar no agrega ninguna espera circular. Una reserva
+  vencida cuenta como libre, igual que al sugerir. Mientras se resume un evento
+  sus ventas esperan: el costo es proporcional a su cantidad de asientos.
 - **Pedido:** `PedidoId` es un `u64` que asigna quien invoca al motor (el
   servidor). Es la clave de la idempotencia.
 - **Tiempo:** `ahora` es un instante en milisegundos que provee el servidor; el

@@ -2,6 +2,7 @@
 
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
@@ -19,6 +20,13 @@ use crate::dominio::PedidoId;
 /// El tiempo (`ahora`, en milisegundos) lo pasa quien invoca, de modo que los
 /// vencimientos pueden probarse sin esperar.
 pub trait MotorReserva: Send + Sync {
+    /// Lista los eventos del catálogo con su disponibilidad en el instante `ahora`.
+    ///
+    /// Devuelve un [`ResumenEvento`] por evento, ordenados por id. Cada resumen es una foto
+    /// consistente de su evento, pero no hay simultaneidad entre eventos distintos: los
+    /// motores lo resuelven de a un evento por vez, sin tomar nunca dos locks a la vez.
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva>;
+
     /// Propone `cantidad` asientos libres, idealmente contiguos, sin reservarlos.
     fn sugerir_asientos(
         &self,
@@ -30,6 +38,9 @@ pub trait MotorReserva: Send + Sync {
     /// Reserva de forma atómica (todo o nada) los asientos para el `pedido`.
     ///
     /// Es idempotente por `pedido`: repetir la misma solicitud devuelve el mismo resultado.
+    ///
+    /// No informa quién compra ni cuánto paga; para eso está
+    /// [`reservar_asientos_de_cliente`](MotorReserva::reservar_asientos_de_cliente).
     fn reservar_asientos(
         &self,
         evento_id: u32,
@@ -37,6 +48,24 @@ pub trait MotorReserva: Send + Sync {
         pedido: PedidoId,
         ahora: u64,
     ) -> Result<ResultadoReserva, ErrorReserva>;
+
+    /// Igual que [`reservar_asientos`](MotorReserva::reservar_asientos), e informa el `cliente_id`
+    /// que compra y el `monto` que se le cobra.
+    ///
+    /// Los motores que solo administran asientos no necesitan esos datos, así que por defecto
+    /// los ignoran. Quien los guarda (el motor con WAL) los sobreescribe, para que una
+    /// recuperación tras una caída sepa a quién y cuánto cobrar.
+    fn reservar_asientos_de_cliente(
+        &self,
+        evento_id: u32,
+        asientos: &[u32],
+        pedido: PedidoId,
+        _cliente_id: u32,
+        _monto: u64,
+        ahora: u64,
+    ) -> Result<ResultadoReserva, ErrorReserva> {
+        self.reservar_asientos(evento_id, asientos, pedido, ahora)
+    }
 
     /// Confirma la compra del `pedido` y emite un ticket por asiento.
     ///

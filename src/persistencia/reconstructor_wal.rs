@@ -72,9 +72,9 @@ impl ReconstructorWal {
 
             match &registro.tipo {
                 TipoOperacionWal::ReservaTemporal {
-                    cliente_id,
                     asientos,
                     expira_ts,
+                    ..
                 } => {
                     let pedido_id = resolver_pedido_id(
                         &registro.transaccion_id,
@@ -97,15 +97,7 @@ impl ReconstructorWal {
                         &registro.transaccion_id,
                         asientos,
                     );
-                    registrar_huerfana(
-                        &mut en_vuelo,
-                        &mut seq_por_tx,
-                        registro,
-                        pedido_id,
-                        *cliente_id,
-                        asientos,
-                        *expira_ts,
-                    );
+                    registrar_huerfana(&mut en_vuelo, &mut seq_por_tx, registro, pedido_id);
                 }
                 TipoOperacionWal::VentaConfirmada { .. } => {
                     let pedido_id = resolver_pedido_id(
@@ -167,11 +159,7 @@ impl ReconstructorWal {
 
         for registro in registros {
             match &registro.tipo {
-                TipoOperacionWal::ReservaTemporal {
-                    cliente_id,
-                    asientos,
-                    expira_ts,
-                } => {
+                TipoOperacionWal::ReservaTemporal { asientos, .. } => {
                     let pedido_id = resolver_pedido_id(
                         &registro.transaccion_id,
                         &mut mapa_pedidos,
@@ -183,15 +171,7 @@ impl ReconstructorWal {
                         &registro.transaccion_id,
                         asientos,
                     );
-                    registrar_huerfana(
-                        &mut en_vuelo,
-                        &mut seq_por_tx,
-                        registro,
-                        pedido_id,
-                        *cliente_id,
-                        asientos,
-                        *expira_ts,
-                    );
+                    registrar_huerfana(&mut en_vuelo, &mut seq_por_tx, registro, pedido_id);
                 }
                 TipoOperacionWal::VentaConfirmada { .. }
                 | TipoOperacionWal::ReservaCancelada { .. } => {
@@ -207,16 +187,25 @@ impl ReconstructorWal {
     }
 }
 
-/// Registra o reemplaza una operación huérfana en las estructuras de seguimiento.
+/// Registra o reemplaza la operación huérfana que describe un registro `ReservaTemporal`.
+///
+/// Los datos de la reserva (cliente, monto, asientos y vencimiento) se leen del propio
+/// `registro`; si no es una reserva temporal, no hay nada que registrar.
 fn registrar_huerfana(
     en_vuelo: &mut BTreeMap<u64, OperacionHuerfana>,
     seq_por_tx: &mut HashMap<String, u64>,
     registro: &RegistroWalEvento,
     pedido_id: PedidoId,
-    cliente_id: u32,
-    asientos: &[u32],
-    expira_ts: u64,
 ) {
+    let TipoOperacionWal::ReservaTemporal {
+        cliente_id,
+        monto,
+        asientos,
+        expira_ts,
+    } = &registro.tipo
+    else {
+        return;
+    };
     if let Some(seq_previa) = seq_por_tx.insert(registro.transaccion_id.clone(), registro.seq) {
         en_vuelo.remove(&seq_previa);
     }
@@ -228,9 +217,10 @@ fn registrar_huerfana(
             timestamp: registro.timestamp,
             transaccion_id: registro.transaccion_id.clone(),
             pedido_id,
-            cliente_id,
-            asientos: asientos.to_vec(),
-            expira_ts,
+            cliente_id: *cliente_id,
+            monto: *monto,
+            asientos: asientos.clone(),
+            expira_ts: *expira_ts,
         },
     );
 }

@@ -1,10 +1,6 @@
-//! Pruebas de la preparación estática del cluster líder-seguidor.
+//! Pruebas del estado del cluster en anillo líder-seguidor.
 
-use std::sync::{Arc, RwLock};
 use tp_besteffort::cluster::{EstadoCluster, NodoPar, RolNodo};
-use tp_besteffort::dominio::MotorReservaMock;
-use tp_besteffort::protocolo::RespuestaServidor;
-use tp_besteffort::red::SesionCliente;
 
 fn nodos_prueba() -> Vec<NodoPar> {
     vec![
@@ -14,63 +10,119 @@ fn nodos_prueba() -> Vec<NodoPar> {
     ]
 }
 
+fn ids(nodos: &[&NodoPar]) -> Vec<u32> {
+    nodos.iter().map(|nodo| nodo.id).collect()
+}
+
 #[test]
-fn test_lider_estatico_es_el_nodo_con_mayor_id() {
+fn test_estado_cluster_arranca_sin_lider_y_como_seguidor() {
     let nodos = nodos_prueba();
-    let replica = EstadoCluster::nuevo_estatico(1, &nodos).expect("Crear réplica");
-    let lider = EstadoCluster::nuevo_estatico(3, &nodos).expect("Crear líder");
 
-    assert_eq!(replica.rol, RolNodo::Replica);
-    assert_eq!(replica.lider.id, 3);
-    assert_eq!(replica.lider.direccion_clientes(), "127.0.0.1:8084");
-    assert_eq!(lider.rol, RolNodo::Lider);
-    assert!(lider.es_lider());
-}
-
-#[test]
-fn test_sesion_replica_indica_la_direccion_del_lider() {
-    let estado = EstadoCluster::nuevo_estatico(1, &nodos_prueba()).expect("Crear estado");
-    let sesion = SesionCliente::con_cluster(
-        Arc::new(MotorReservaMock::nuevo()),
-        Arc::new(RwLock::new(estado)),
-    );
-
-    let respuesta = sesion.procesar_solicitud(
-        serde_json::from_str(r#"{"tipo":"SugerirAsientos","evento_id":1,"cantidad":1}"#)
-            .expect("Deserializar solicitud"),
-    );
-
-    assert_eq!(
-        respuesta,
-        RespuestaServidor::no_soy_lider(3, "127.0.0.1:8084")
-    );
-}
-
-#[test]
-fn test_sesion_lider_procesa_solicitudes() {
-    let estado = EstadoCluster::nuevo_estatico(3, &nodos_prueba()).expect("Crear estado");
-    let sesion = SesionCliente::con_cluster(
-        Arc::new(MotorReservaMock::nuevo()),
-        Arc::new(RwLock::new(estado)),
-    );
-
-    let respuesta = sesion.procesar_solicitud(
-        serde_json::from_str(r#"{"tipo":"SugerirAsientos","evento_id":1,"cantidad":1}"#)
-            .expect("Deserializar solicitud"),
-    );
-
-    assert!(matches!(respuesta, RespuestaServidor::AsientosSugeridos(_)));
+    for id in [1, 3] {
+        let estado = EstadoCluster::nuevo(id, &nodos).expect("Crear estado");
+        assert_eq!(estado.id_propio, id);
+        assert_eq!(estado.rol, RolNodo::Seguidor);
+        assert_eq!(estado.lider, None);
+        assert_eq!(estado.ronda, 0);
+        assert_eq!(estado.miembros.len(), 3);
+        assert!(!estado.es_lider());
+    }
 }
 
 #[test]
 fn test_estado_cluster_rechaza_nodo_local_ausente_o_ids_duplicados() {
-    let ausente = EstadoCluster::nuevo_estatico(4, &nodos_prueba()).expect_err("Nodo ausente");
+    let ausente = EstadoCluster::nuevo(4, &nodos_prueba()).expect_err("Nodo ausente");
     assert!(ausente.contains("no figura"));
 
     let duplicados = vec![
         NodoPar::nuevo(1, "127.0.0.1", 8080, 8081),
         NodoPar::nuevo(1, "127.0.0.1", 8082, 8083),
     ];
-    let error = EstadoCluster::nuevo_estatico(1, &duplicados).expect_err("IDs duplicados");
+    let error = EstadoCluster::nuevo(1, &duplicados).expect_err("IDs duplicados");
     assert!(error.contains("más de una vez"));
+
+    let vacio = EstadoCluster::nuevo(1, &[]).expect_err("Sin nodos");
+    assert!(vacio.contains("sin nodos"));
+}
+
+#[test]
+fn test_sucesor_sigue_orden_ascendente_y_da_la_vuelta() {
+    let mut desordenados = nodos_prueba();
+    desordenados.reverse();
+
+    let sucesores: Vec<u32> = [1, 2, 3]
+        .into_iter()
+        .map(|id| {
+            EstadoCluster::nuevo(id, &desordenados)
+                .expect("Crear estado")
+                .sucesor()
+                .id
+        })
+        .collect();
+    assert_eq!(sucesores, vec![2, 3, 1]);
+}
+
+#[test]
+fn test_sucesor_de_nodo_unico_es_el_propio() {
+    let unico = vec![NodoPar::nuevo(7, "127.0.0.1", 8080, 8081)];
+    let estado = EstadoCluster::nuevo(7, &unico).expect("Crear estado");
+    assert_eq!(estado.sucesor().id, 7);
+    assert!(estado.orden_reintento().is_empty());
+}
+
+#[test]
+fn test_orden_reintento_recorre_el_anillo_sin_incluir_al_propio() {
+    let nodos = vec![
+        NodoPar::nuevo(10, "127.0.0.1", 8080, 8081),
+        NodoPar::nuevo(20, "127.0.0.1", 8082, 8083),
+        NodoPar::nuevo(30, "127.0.0.1", 8084, 8085),
+        NodoPar::nuevo(40, "127.0.0.1", 8086, 8087),
+    ];
+
+    let estado = EstadoCluster::nuevo(30, &nodos).expect("Crear estado");
+    assert_eq!(ids(&estado.orden_reintento()), vec![40, 10, 20]);
+
+    let estado = EstadoCluster::nuevo(10, &nodos).expect("Crear estado");
+    assert_eq!(ids(&estado.orden_reintento()), vec![20, 30, 40]);
+}
+
+#[test]
+fn test_aplicar_coordinador_actualiza_rol_y_direcciones() {
+    let nodos = nodos_prueba();
+    let mut lider = EstadoCluster::nuevo(3, &nodos).expect("Crear estado");
+    let mut seguidor = EstadoCluster::nuevo(1, &nodos).expect("Crear estado");
+
+    assert!(lider.aplicar_coordinador(1, 3));
+    assert!(seguidor.aplicar_coordinador(1, 3));
+
+    assert!(lider.es_lider());
+    assert_eq!(seguidor.rol, RolNodo::Seguidor);
+    assert_eq!(seguidor.lider, Some(3));
+    assert_eq!(seguidor.ronda, 1);
+    assert_eq!(
+        seguidor.direccion_clientes_lider().as_deref(),
+        Some("127.0.0.1:8084")
+    );
+    assert_eq!(
+        lider.direccion_clientes_lider().as_deref(),
+        Some("127.0.0.1:8084")
+    );
+}
+
+#[test]
+fn test_aplicar_coordinador_ignora_ronda_vieja_y_lider_desconocido() {
+    let mut estado = EstadoCluster::nuevo(1, &nodos_prueba()).expect("Crear estado");
+    assert_eq!(estado.direccion_clientes_lider(), None);
+
+    assert!(estado.aplicar_coordinador(5, 3));
+    assert!(!estado.aplicar_coordinador(4, 1));
+    assert!(!estado.aplicar_coordinador(6, 9));
+
+    assert_eq!(estado.lider, Some(3));
+    assert_eq!(estado.ronda, 5);
+    assert!(!estado.es_lider());
+
+    assert!(estado.aplicar_coordinador(6, 1));
+    assert!(estado.es_lider());
+    assert_eq!(estado.ronda, 6);
 }

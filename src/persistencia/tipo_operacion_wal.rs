@@ -11,6 +11,9 @@ pub enum TipoOperacionWal {
     ReservaTemporal {
         /// Identificador del cliente que solicita la reserva.
         cliente_id: u32,
+        /// Importe que se le cobra al cliente por la compra (cero en registros viejos).
+        #[serde(default)]
+        monto: u64,
         /// Lista de asientos reservados temporalmente.
         asientos: Vec<u32>,
         /// Instante Unix en milisegundos en el que expira la reserva.

@@ -1,0 +1,164 @@
+//! Cliente de carga: muchos clientes que actúan a la vez contra un nodo backend.
+
+use crate::protocolo::{
+    IngresoRequestJson, ReservarRequestJson, RespuestaServidor, SolicitudCliente,
+};
+use crate::red::escenario_carga::EscenarioCarga;
+use crate::red::pedido_al_lider::pedir_al_lider;
+use crate::red::resultado_carga::ResultadoCarga;
+use std::sync::Barrier;
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Dispara `clientes` clientes a la vez, cada uno en su hilo y con su propia conexión, y cuenta
+/// qué les respondió el sistema.
+///
+/// Todos esperan en una barrera y salen juntos, para que compitan de verdad. Cada cliente
+/// sigue la redirección al líder si el nodo al que apunta no lo es.
+#[derive(Debug, Clone)]
+pub struct ClienteCarga {
+    /// Dirección `host:puerto` del nodo al que se conectan los clientes.
+    pub direccion: String,
+    /// Cantidad de clientes simultáneos.
+    pub clientes: usize,
+    /// Evento sobre el que actúan.
+    pub evento_id: u32,
+    /// Asientos que pelean todos los clientes en [`EscenarioCarga::MismaEntrada`].
+    pub asientos: Vec<u32>,
+    /// Ticket que presentan todos los molinetes en [`EscenarioCarga::TicketRepetido`].
+    pub ticket_id: String,
+    /// Primer asiento en [`EscenarioCarga::ComprasDistintas`]: el cliente `i` compra el
+    /// asiento `asiento_inicial + i`.
+    pub asiento_inicial: u32,
+    /// Tiempo máximo que espera cada cliente cada paso de su pedido.
+    pub timeout: Duration,
+}
+
+impl ClienteCarga {
+    /// Crea un cliente de carga con `clientes` clientes contra el nodo en `direccion`.
+    ///
+    /// Por defecto actúan sobre el evento 1: los asientos 1, 2 y 3 en
+    /// [`EscenarioCarga::MismaEntrada`], el ticket `EV1-S1-P1` en
+    /// [`EscenarioCarga::TicketRepetido`] y desde el asiento 1 en
+    /// [`EscenarioCarga::ComprasDistintas`].
+    pub fn nuevo(direccion: impl Into<String>, clientes: usize) -> Self {
+        Self {
+            direccion: direccion.into(),
+            clientes,
+            evento_id: 1,
+            asientos: vec![1, 2, 3],
+            ticket_id: String::from("EV1-S1-P1"),
+            asiento_inicial: 1,
+            timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// Corre el escenario con todos los clientes a la vez y resume el resultado.
+    ///
+    /// Falla solo si la configuración no es válida. Los problemas de un cliente (conexión
+    /// caída, timeout) no cortan la prueba: se cuentan como errores en el resultado.
+    pub fn ejecutar(&self, escenario: EscenarioCarga) -> Result<ResultadoCarga, String> {
+        if self.clientes == 0 {
+            return Err(String::from("clientes debe ser al menos 1"));
+        }
+        if escenario == EscenarioCarga::MismaEntrada && self.asientos.is_empty() {
+            return Err(String::from("hay que indicar al menos un asiento"));
+        }
+
+        let barrera = Barrier::new(self.clientes);
+        let salidas: Vec<(Result<bool, String>, Duration)> = thread::scope(|s| {
+            let hilos: Vec<_> = (0..self.clientes)
+                .map(|indice| {
+                    let barrera = &barrera;
+                    s.spawn(move || {
+                        barrera.wait();
+                        let inicio = Instant::now();
+                        let resultado = self.un_cliente(escenario, indice);
+                        (resultado, inicio.elapsed())
+                    })
+                })
+                .collect();
+            hilos
+                .into_iter()
+                .map(|hilo| {
+                    hilo.join().unwrap_or_else(|_| {
+                        (
+                            Err(String::from("un cliente entró en pánico")),
+                            Duration::ZERO,
+                        )
+                    })
+                })
+                .collect()
+        });
+
+        Ok(self.resumir(escenario, &salidas))
+    }
+
+    /// Lo que hace el cliente número `indice`: `Ok(true)` si lo logró, `Ok(false)` si el
+    /// sistema lo rechazó y `Err` si no obtuvo una respuesta válida.
+    fn un_cliente(&self, escenario: EscenarioCarga, indice: usize) -> Result<bool, String> {
+        let numero = u32::try_from(indice).map_err(|_| String::from("demasiados clientes"))? + 1;
+        let solicitud = match escenario {
+            EscenarioCarga::MismaEntrada => SolicitudCliente::ReservarAsientos(
+                ReservarRequestJson::nuevo(self.evento_id, self.asientos.clone(), numero),
+            ),
+            EscenarioCarga::ComprasDistintas => {
+                SolicitudCliente::ReservarAsientos(ReservarRequestJson::nuevo(
+                    self.evento_id,
+                    vec![self.asiento_inicial.saturating_add(numero - 1)],
+                    numero,
+                ))
+            }
+            EscenarioCarga::TicketRepetido => SolicitudCliente::ValidarIngreso(
+                IngresoRequestJson::nuevo(self.evento_id, self.ticket_id.clone(), numero),
+            ),
+        };
+
+        match pedir_al_lider(&self.direccion, self.timeout, &solicitud)?.0 {
+            RespuestaServidor::ResultadoReserva(respuesta) => Ok(respuesta.exito),
+            RespuestaServidor::ResultadoIngreso(respuesta) => Ok(respuesta.permitido),
+            RespuestaServidor::Error { mensaje } => Err(format!("el nodo respondió: {mensaje}")),
+            otra => Err(format!("respuesta inesperada: {otra:?}")),
+        }
+    }
+
+    /// Cuenta los resultados de todos los clientes y calcula sus latencias.
+    fn resumir(
+        &self,
+        escenario: EscenarioCarga,
+        salidas: &[(Result<bool, String>, Duration)],
+    ) -> ResultadoCarga {
+        let exitosos = salidas
+            .iter()
+            .filter(|(r, _)| matches!(r, Ok(true)))
+            .count();
+        let rechazados = salidas
+            .iter()
+            .filter(|(r, _)| matches!(r, Ok(false)))
+            .count();
+        let errores = salidas.iter().filter(|(r, _)| r.is_err()).count();
+        let primer_error = salidas.iter().find_map(|(r, _)| r.as_ref().err().cloned());
+
+        let mut latencias: Vec<Duration> = salidas.iter().map(|(_, l)| *l).collect();
+        latencias.sort_unstable();
+        let en = |p: f64| {
+            let indice = (latencias.len() as f64 * p) as usize;
+            latencias
+                .get(indice.min(latencias.len().saturating_sub(1)))
+                .copied()
+                .unwrap_or(Duration::ZERO)
+        };
+
+        ResultadoCarga {
+            escenario,
+            clientes: self.clientes,
+            exitosos,
+            rechazados,
+            errores,
+            duracion: latencias.last().copied().unwrap_or(Duration::ZERO),
+            latencia_p50: en(0.5),
+            latencia_p99: en(0.99),
+            primer_error,
+        }
+    }
+}

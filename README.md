@@ -40,8 +40,12 @@ cargo run --bin mock_mail
 
 ### 3. Benchmark de Concurrencia (`MotorMutex` vs `MotorMpsc`)
 
-Compara las dos variantes del motor de reservas contra una referencia de un solo hilo (el
-diseño está en [`docs/diseno/05_diseno_variantes_concurrencia.md`](docs/diseno/05_diseno_variantes_concurrencia.md)).
+Compara las dos variantes del motor de reservas contra una referencia de un solo hilo. El
+diseño está en [`docs/diseno/05_diseno_variantes_concurrencia.md`](docs/diseno/05_diseno_variantes_concurrencia.md),
+y la metodología, los resultados y la decisión en
+[`docs/experimentos/02_concurrencia/reporte.md`](docs/experimentos/02_concurrencia/reporte.md).
+Esta sección explica cómo correrlo.
+
 Requiere Linux, `cargo` y `/usr/bin/time` (en Ubuntu: `sudo apt install time`). El script
 compila en modo release, corre cada combinación en un proceso aparte y resume los resultados.
 
@@ -57,7 +61,7 @@ compila en modo release, corre cada combinación en un proceso aparte y resume l
 ./scripts/correr_benchmark_concurrencia.sh todo
 
 # Volver a resumir un CSV que ya existe.
-./scripts/correr_benchmark_concurrencia.sh resumir docs/experimentos/02_concurrencia/datos_crudos.csv
+./scripts/correr_benchmark_concurrencia.sh resumir docs/experimentos/02_concurrencia/ARCHIVO.csv
 ```
 
 | Parámetro | Valores |
@@ -78,11 +82,9 @@ SALIDA=/tmp/bench ./scripts/correr_benchmark_concurrencia.sh rapido
 Con 1.000.000 de llamadas `MotorMpsc` tarda unos 13 s por corrida, casi todo en la verificación
 final, que no se mide.
 
-**Qué hace una corrida.** Cada hilo repite un ciclo: sugerir, reservar asientos al azar,
-confirmar (el 10 %) o liberar (el resto) y validar un ticket de una preventa. Como casi todo se
-libera, los eventos no se agotan y la carga se mantiene estable. Al terminar se verifica que no
-haya asientos vendidos dos veces, que los tickets entregados coincidan con las confirmaciones
-exitosas y que ningún ticket entre dos veces. Si algo falla, la corrida termina con un código de
+**Qué hace una corrida.** Cada hilo repite un ciclo: sugerir, reservar, confirmar o liberar, y
+validar un ticket de una preventa. Al terminar se verifica que no haya asientos vendidos dos
+veces y que ningún ticket entre dos veces. Si algo falla, la corrida termina con un código de
 salida distinto de cero y el script se detiene.
 
 | Código | Significado |
@@ -93,26 +95,11 @@ salida distinto de cero y el script se detiene.
 | 4 | Se rompió una invariante de consistencia |
 | 5 | Corrida inválida (por ejemplo, el evento se agotó) |
 
-**Qué se mide.** Throughput y latencias (p50, p95, p99) por llamada, en nanosegundos. La CPU, los
-cambios de contexto y la memoria pico corresponden solo a la ventana medida: se leen de `/proc`
-dentro del proceso, para que la preparación y la verificación no los contaminen.
-`/usr/bin/time -v` mide el proceso completo y se guarda aparte (`rss_proceso_kb`,
-`cpu_proceso_s`) como contraste.
-
-**Cómo leer el resultado.** El CSV tiene una fila por corrida. El resumen en Markdown agrupa por
-escenario y cantidad de llamadas, y muestra para cada combinación el promedio, la mediana, el
-mínimo, el máximo y la desviación estándar de las repeticiones. Conviene mirar la mediana junto
-con el promedio: un valor atípico mueve el promedio pero no la mediana.
-
-Algunas advertencias para interpretar los números:
-
-- Con 100 y 1.000 llamadas la ventana dura menos de un milisegundo y los valores son muy
-  ruidosos. Sirven para ver la tendencia, no para comparar.
-- La carga es de lazo cerrado: cada hilo espera su respuesta antes de pedir otra cosa. Por eso
-  la cola de `MotorMpsc` nunca crece más que la cantidad de hilos, y este benchmark no mide el
-  comportamiento bajo sobrecarga.
-- Medir cada llamada con `Instant` suma unas decenas de nanosegundos, iguales en todas las
-  variantes.
+**Qué se mide y cómo leerlo.** Throughput, latencias (p50, p95, p99), CPU, cambios de contexto
+y memoria de la ventana medida. El CSV tiene una fila por corrida, y el resumen en Markdown
+agrupa por escenario y cantidad de llamadas. Qué significa cada columna y sus unidades, cómo
+interpretarlas y las advertencias (ventanas cortas, carga de lazo cerrado, entorno de medición)
+están en el [reporte](docs/experimentos/02_concurrencia/reporte.md).
 
 Una corrida suelta, sin el script, se hace así (imprime una línea de CSV):
 
@@ -121,7 +108,105 @@ cargo run --release --bin benchmark_concurrencia -- \
   --variante mpsc --escenario e2 --hilos 16 --llamadas 100000 --semilla 1
 ```
 
-### 4. Verificación de Calidad y Tests
+### 4. Benchmark de analytics (cuánto frenan las consultas a las ventas)
+
+Mide las ventas de un evento (reservar y liberar) mientras 0, 1, 4 u 8 hilos consultan su
+cartelera, con eventos de 200 y de 50.000 asientos y los dos motores. Es independiente del
+benchmark de concurrencia: no cambia su CSV ni sus resultados. La corrida completa tarda unos
+tres minutos; conviene hacerla con el equipo en reposo, como la del experimento de concurrencia.
+
+```bash
+# Corrida de prueba (unos 10 s): solo sirve para ver que anda, no son datos del experimento.
+cargo run --release --bin benchmark_analytics -- --rapido
+
+# Corrida completa: guarda cada corrida en un CSV y el resumen en Markdown.
+mkdir -p docs/experimentos/03_analytics
+cargo run --release --bin benchmark_analytics -- \
+  --salida docs/experimentos/03_analytics/datos_crudos.csv \
+  > docs/experimentos/03_analytics/resumen.md
+```
+
+Opciones: `--duracion-ms` (por defecto 1000), `--repeticiones` (5) y `--hilos` vendedores (4).
+
+Para ver por qué `MotorMutex` casi no vende cuando lo consultan sin pausa (el `Mutex` de `std` no
+es equitativo), hay una demostración de un segundo por caso:
+
+```bash
+cargo run --release --example equidad_mutex
+```
+
+### 5. Nodo backend, cluster y analytics en vivo
+
+```bash
+# Un cluster de 3 nodos, uno por terminal (config.ini). El líder se elige solo, por
+# Chang-Roberts: es el de mayor id vivo, el 3. Cada nodo guarda su WAL en data/nodo_N/ y se
+# recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch
+# y --trazar, que muestra por consola las peticiones que atiende (con su respuesta y su duración,
+# resumiendo las ráfagas) o --trazar-todo, que muestra una línea por petición.
+cargo run --release --bin nodo_backend -- --id 1
+cargo run --release --bin nodo_backend -- --id 2
+cargo run --release --bin nodo_backend -- --id 3
+
+# Terminal de analytics, en otra terminal: consulta cada segundo y muestra ventas e ingresos de
+# cada evento. Con --config conoce todos los nodos del cluster: si no es el líder, sigue la
+# redirección, y si el nodo que tenía cae, prueba con los demás y pasa al nuevo líder.
+cargo run --release --bin cliente_analytics -- --config config.ini
+cargo run --release --bin cliente_analytics -- --config config.ini --intervalo-ms 500
+cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084,127.0.0.1:8082 --una-vez
+```
+
+Puertos de clientes: 8080 (nodo 1), 8082 (nodo 2) y 8084 (nodo 3). Un nodo que no es líder
+contesta `NoSoyLider` con la dirección del líder, o sin dirección si todavía no hay uno elegido.
+
+La consulta es `{"tipo":"ConsultarAnalytics"}` por el mismo puerto de clientes (formato en
+[`docs/diseno/02_especificacion_componentes_y_mocks.md`](docs/diseno/02_especificacion_componentes_y_mocks.md)).
+Los reportes impositivos que salen de las compras se generan con `reporte_batch`.
+
+### 6. Demo en vivo
+
+`scripts/demo.sh` está pensado para dos terminales: en una corre el guion y en la otra, los
+analytics en vivo (al preparar, imprime el comando exacto). Levanta los servicios simulados y un cluster de 3 nodos, y recorre las
+situaciones relevantes con una verificación en cada una: el camino feliz, todos queriendo comprar
+la misma entrada, una entrada usada varias veces, carga con 150 clientes simultáneos, fallas de
+pagos y de mail, la caída del líder, la recuperación del nodo caído desde su WAL y los reportes
+impositivos. Necesita `nc`, `bc` y `ss`, y libres los puertos del cluster y de los servicios.
+
+La cantidad de nodos y sus puertos salen del archivo de configuración (`config.ini` por defecto):
+la lista `nodos` de `[cluster]` y, por cada nodo, su sección `[nodo_N]` con `host`,
+`puerto_clientes` y `puerto_cluster`. Para otra topología alcanza con otro archivo; hay ejemplos
+de 2 y de 5 nodos en [`configs/`](configs/). El script solo levanta nodos en esta máquina.
+
+```bash
+./scripts/demo.sh                 # espera ENTER entre pasos, para comentar en vivo
+./scripts/demo.sh --auto          # sin pausas, para ensayar (unos 40 s)
+./scripts/demo.sh --sin-compilar  # reutiliza target/release
+./scripts/demo.sh --analytics-en-linea  # sin segunda terminal: muestra los analytics dentro del guion
+./scripts/demo.sh --config configs/cluster_5_nodos.ini   # otra topología
+./scripts/demo.sh --config configs/cluster_5_nodos.ini --topologia   # solo muestra el cluster
+```
+
+Mientras corre, cada petición que atiende cualquier nodo aparece en la consola, en gris y con el
+prefijo `▸`: qué se pidió, qué se respondió y cuánto tardó. Cuando llegan muchas juntas, como en
+una ráfaga de 100 clientes, se resumen: sale la primera de cada tipo de resultado y cuántas más
+hubo. Con `--peticiones-todas` se muestra una línea por petición y con `--sin-peticiones` se
+apaga. Las
+consultas de monitoreo (estado del nodo y analytics) no se muestran, para que la terminal de
+analytics, que consulta cada segundo, no tape las operaciones de los clientes.
+
+Los escenarios de muchos clientes simultáneos los dispara `cliente_carga`, que también se usa solo:
+
+```bash
+cargo run --release --bin cliente_carga -- --escenario misma-entrada --clientes 100 --direccion 127.0.0.1:8084
+cargo run --release --bin cliente_carga -- --escenario ticket-repetido --clientes 100 --ticket EV1-S1-P1 --direccion 127.0.0.1:8084
+cargo run --release --bin cliente_carga -- --escenario compras-distintas --clientes 150 --asiento-inicial 30 --direccion 127.0.0.1:8084
+```
+
+Termina con código 0 si el resultado es consistente (a lo sumo un cliente logra lo que no se puede
+repetir, y ninguno queda sin respuesta) y 1 si no. En el paso del líder caído, la demo informa como
+limitación conocida que el nuevo líder no tiene las ventas del anterior, porque el WAL todavía no
+se replica entre nodos.
+
+### 7. Verificación de Calidad y Tests
 
 ```bash
 cargo test

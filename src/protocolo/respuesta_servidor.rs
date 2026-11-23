@@ -1,6 +1,9 @@
 //! Sobre NDJSON que identifica el tipo de respuesta emitida por el nodo backend.
 
+use crate::protocolo::analytics_response_json::AnalyticsResponseJson;
+use crate::protocolo::estado_nodo_json::EstadoNodoJson;
 use crate::protocolo::ingreso_response_json::IngresoResponseJson;
+use crate::protocolo::listar_eventos_response_json::ListarEventosResponseJson;
 use crate::protocolo::reservar_response_json::ReservarResponseJson;
 use crate::protocolo::sugerir_response_json::SugerirResponseJson;
 use serde::{Deserialize, Serialize};
@@ -12,18 +15,27 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tipo")]
 pub enum RespuestaServidor {
+    /// Resultado de una petición `ConsultarEstado`.
+    EstadoNodo(EstadoNodoJson),
+    /// Resultado de una petición `ConsultarAnalytics`.
+    Analytics(AnalyticsResponseJson),
+    /// Resultado de una petición `ListarEventos`.
+    EventosListados(ListarEventosResponseJson),
     /// Resultado de una petición `SugerirAsientos`.
     AsientosSugeridos(SugerirResponseJson),
     /// Resultado de una petición `ReservarAsientos`.
     ResultadoReserva(ReservarResponseJson),
     /// Resultado de una petición `ValidarIngreso`.
     ResultadoIngreso(IngresoResponseJson),
-    /// El nodo es una réplica y no atiende peticiones; el cliente debe reintentar contra el líder.
+    /// El nodo no es el líder y no procesa peticiones; el cliente debe reintentar
+    /// contra la dirección del líder.
+    /// Ambos campos son `None` mientras hay una elección en curso: el cliente debe
+    /// esperar y probar otro nodo.
     NoSoyLider {
-        /// Identificador del nodo líder actual.
-        lider_id: u32,
+        /// Identificador del líder conocido.
+        lider_id: Option<u32>,
         /// Dirección `host:puerto` donde el líder atiende clientes.
-        direccion: String,
+        direccion: Option<String>,
     },
     /// La petición no pudo procesarse (JSON inválido, evento inexistente, etc.).
     Error {
@@ -40,11 +52,11 @@ impl RespuestaServidor {
         }
     }
 
-    /// Construye una respuesta de rechazo indicando dónde se encuentra el líder.
-    pub fn no_soy_lider(lider_id: u32, direccion: impl Into<String>) -> Self {
+    /// Construye la redirección hacia el líder indicado, o sin destino si no se conoce.
+    pub fn no_soy_lider(lider_id: Option<u32>, direccion: Option<String>) -> Self {
         Self::NoSoyLider {
             lider_id,
-            direccion: direccion.into(),
+            direccion,
         }
     }
 }

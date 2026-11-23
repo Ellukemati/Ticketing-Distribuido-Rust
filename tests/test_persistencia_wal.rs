@@ -50,6 +50,7 @@ fn wal_reconstruye_mas_de_100_operaciones_con_exactitud() {
                     &tx,
                     TipoOperacionWal::ReservaTemporal {
                         cliente_id: i,
+                        monto: 0,
                         asientos: vec![i],
                         expira_ts: ts + 120_000,
                     },
@@ -81,6 +82,7 @@ fn wal_reconstruye_mas_de_100_operaciones_con_exactitud() {
                     &tx,
                     TipoOperacionWal::ReservaTemporal {
                         cliente_id: i,
+                        monto: 0,
                         asientos: vec![i],
                         expira_ts: ts + 120_000,
                     },
@@ -112,6 +114,7 @@ fn wal_reconstruye_mas_de_100_operaciones_con_exactitud() {
                     &tx,
                     TipoOperacionWal::ReservaTemporal {
                         cliente_id: i,
+                        monto: 0,
                         asientos: vec![i],
                         expira_ts: ts + 120_000,
                     },
@@ -213,6 +216,7 @@ fn crash_recovery_ignora_cola_truncada_y_falla_en_corrupcion_intermedia() {
             "TX-7-P1",
             TipoOperacionWal::ReservaTemporal {
                 cliente_id: 1,
+                monto: 0,
                 asientos: vec![1, 2],
                 expira_ts: 120_100,
             },
@@ -255,6 +259,7 @@ fn crash_recovery_ignora_cola_truncada_y_falla_en_corrupcion_intermedia() {
             "TX-7-P2",
             TipoOperacionWal::ReservaTemporal {
                 cliente_id: 2,
+                monto: 0,
                 asientos: vec![3],
                 expira_ts: 120_400,
             },
@@ -293,6 +298,7 @@ fn replicacion_follower_es_idempotente_y_valida_evento() {
             "TX-1-P10",
             TipoOperacionWal::ReservaTemporal {
                 cliente_id: 99,
+                monto: 0,
                 asientos: vec![3, 4],
                 expira_ts: 120_500,
             },
@@ -718,6 +724,7 @@ fn wal_reabrir_trunca_cola_corrupta_y_permite_seguir_escribiendo() {
             "TX-9-P1",
             TipoOperacionWal::ReservaTemporal {
                 cliente_id: 1,
+                monto: 0,
                 asientos: vec![1],
                 expira_ts: 120_100,
             },
@@ -770,6 +777,7 @@ fn reconstructor_descarta_huerfana_desalojada_por_vencimiento() {
             "TX-1-P1",
             TipoOperacionWal::ReservaTemporal {
                 cliente_id: 1,
+                monto: 0,
                 asientos: vec![1, 2],
                 expira_ts: 5_000,
             },
@@ -781,6 +789,7 @@ fn reconstructor_descarta_huerfana_desalojada_por_vencimiento() {
             "TX-1-P2",
             TipoOperacionWal::ReservaTemporal {
                 cliente_id: 2,
+                monto: 0,
                 asientos: vec![2],
                 expira_ts: 126_000,
             },
