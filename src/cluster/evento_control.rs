@@ -14,8 +14,11 @@ pub enum EventoControl {
         /// Identificador del nodo que no respondió.
         id: u32,
     },
-    /// Un reenvío de operación hacia el líder falló.
-    LiderInalcanzable,
+    /// Un nodo antes declarado caído volvió a responder al heartbeat.
+    SucesorRecuperado {
+        /// Identificador del nodo que volvió a responder.
+        id: u32,
+    },
     /// Pide al actor que termine.
     Detener,
 }

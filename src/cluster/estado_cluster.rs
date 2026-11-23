@@ -104,22 +104,11 @@ impl EstadoCluster {
         true
     }
 
-    /// Devuelve la dirección del puerto de control del líder, si hay uno conocido.
-    pub fn direccion_control_lider(&self) -> Option<String> {
+    /// Devuelve la dirección donde el líder atiende clientes, si hay uno conocido.
+    pub fn direccion_clientes_lider(&self) -> Option<String> {
         self.lider
             .and_then(|id| self.miembros.get(&id))
-            .map(NodoPar::direccion_cluster)
-    }
-
-    /// Devuelve las direcciones de clientes de todos los miembros salvo el líder.
-    ///
-    /// Mientras no haya líder conocido se incluyen todos los miembros.
-    pub fn direcciones_clientes_seguidores(&self) -> Vec<String> {
-        self.miembros
-            .values()
-            .filter(|nodo| Some(nodo.id) != self.lider)
             .map(NodoPar::direccion_clientes)
-            .collect()
     }
 
     /// Devuelve la información de red del nodo local.

@@ -65,6 +65,39 @@ async fn test_servidor_async_atiende_varias_solicitudes_en_la_misma_conexion() {
 }
 
 #[tokio::test]
+async fn test_servidor_async_deja_de_servir_al_detenerlo() {
+    let motor = Arc::new(MotorReservaMock::nuevo());
+    let sesion = Arc::new(SesionCliente::nuevo(motor));
+    let servidor = Arc::new(
+        ServidorTcpAsync::nuevo("0.0.0.0:0", sesion)
+            .await
+            .expect("Crear servidor"),
+    );
+    let tarea = {
+        let servidor = Arc::clone(&servidor);
+        tokio::spawn(async move { servidor.servir().await })
+    };
+
+    servidor.detener();
+    tarea
+        .await
+        .expect("La tarea de servir no entró en pánico")
+        .expect("servir termina sin error");
+}
+
+#[tokio::test]
+async fn test_servidor_async_detenido_antes_de_servir_termina_en_el_acto() {
+    let motor = Arc::new(MotorReservaMock::nuevo());
+    let sesion = Arc::new(SesionCliente::nuevo(motor));
+    let servidor = ServidorTcpAsync::nuevo("127.0.0.1:0", sesion)
+        .await
+        .expect("Crear servidor");
+
+    servidor.detener();
+    servidor.servir().await.expect("servir termina sin error");
+}
+
+#[tokio::test]
 async fn test_servidor_async_descarta_lineas_que_exceden_el_limite() {
     let direccion = iniciar_servidor().await;
     let cliente = TcpStream::connect(direccion)

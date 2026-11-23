@@ -1,11 +1,9 @@
 //! Tipos de coordinación para el cluster líder-seguidor.
 
-pub mod cliente_lider;
 pub mod conexion_control;
 pub mod enlace_sucesor;
 pub mod estado_cluster;
 pub mod evento_control;
-pub mod fallo_reenvio;
 pub mod mensaje_control;
 pub mod monitor_heartbeat;
 pub mod nodo_control;
@@ -14,11 +12,9 @@ pub mod respuesta_control;
 pub mod rol_nodo;
 pub mod servidor_control;
 
-pub use cliente_lider::ClienteLider;
 pub use enlace_sucesor::EnlaceSucesor;
 pub use estado_cluster::EstadoCluster;
 pub use evento_control::EventoControl;
-pub use fallo_reenvio::FalloReenvio;
 pub use mensaje_control::MensajeControl;
 pub use monitor_heartbeat::MonitorHeartbeat;
 pub use nodo_control::NodoControl;

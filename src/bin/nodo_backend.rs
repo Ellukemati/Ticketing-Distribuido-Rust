@@ -2,8 +2,9 @@
 
 use std::env;
 use std::sync::Arc;
+use std::thread;
 use std::time::Duration;
-use tp_besteffort::cluster::EstadoCluster;
+use tp_besteffort::cluster::{EstadoCluster, MonitorHeartbeat, NodoControl, ServidorControl};
 use tp_besteffort::compra::GestorPagosTcp;
 use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::constantes::{
@@ -11,43 +12,34 @@ use tp_besteffort::constantes::{
     EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA,
 };
 use tp_besteffort::dominio::{Evento, MotorReserva};
-use tp_besteffort::red::{
-    ConfigRed, ModoServidor, ServidorTcpAsync, ServidorTcpPool, SesionCliente,
-};
+use tp_besteffort::red::{ConfigRed, ServidorTcpAsync, SesionCliente};
 
-/// Inicia el nodo backend en modo Pool bloqueante o Tokio asíncrono.
+/// Inicia el nodo backend: con cluster, el plano de control y el puerto de clientes;
+/// sin cluster, solo el puerto de clientes como instancia única.
 fn main() -> Result<(), String> {
     let argumentos: Vec<String> = env::args().collect();
     let config = ConfigRed::desde_argumentos(&argumentos)?;
-    let (sesion, descripcion_cluster) = crear_sesion(&config)?;
-    let direccion = direccion_escucha(&config);
+    let motor = crear_motor()?;
 
-    match config.modo {
-        ModoServidor::Pool => iniciar_pool(&config, sesion, &direccion, &descripcion_cluster),
-        ModoServidor::Async => iniciar_async(&config, sesion, &direccion, &descripcion_cluster),
-    }
-}
-
-/// Construye la sesión del nodo y la configura para cobrar contra el procesador de pagos.
-///
-/// Con `--sin-pagos` las compras no se cobran y se confirman en el acto.
-fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), String> {
-    let (sesion, descripcion) = crear_sesion_base(config)?;
-    if !config.cobrar {
-        return Ok((Arc::new(sesion), format!("{descripcion}; sin cobros")));
+    if config.nodos_cluster.is_empty() {
+        let sesion = Arc::new(configurar_pagos(SesionCliente::nuevo(motor), &config));
+        let direccion = format!("{}:{}", HOST_LOCAL_ESCUCHA, config.puerto_clientes);
+        let descripcion = if config.cobrar {
+            format!(
+                "instancia única; cobros en {} (timeout {} ms)",
+                config.direccion_pagos, config.timeout_cobro_ms
+            )
+        } else {
+            String::from("instancia única; sin cobros")
+        };
+        return servir_clientes(sesion, direccion, descripcion);
     }
 
-    let timeout = Duration::from_millis(config.timeout_cobro_ms);
-    let pagos = GestorPagosTcp::nuevo(config.direccion_pagos.clone(), timeout);
-    let descripcion = format!(
-        "{descripcion}; cobros en {} (timeout {} ms)",
-        config.direccion_pagos, config.timeout_cobro_ms
-    );
-    Ok((Arc::new(sesion.con_pagos(Arc::new(pagos))), descripcion))
+    iniciar_cluster(config, motor)
 }
 
-/// Construye la sesión del nodo y valida la membresía del cluster si está configurada.
-fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
+/// Crea el motor de reservas con el evento por defecto.
+fn crear_motor() -> Result<Arc<dyn MotorReserva>, String> {
     let evento = Evento::nuevo(
         EVENTO_DEFAULT_ID,
         EVENTO_DEFAULT_NOMBRE,
@@ -55,68 +47,83 @@ fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), Stri
         EVENTO_DEFAULT_ASIENTOS_POR_FILA,
     )
     .map_err(|error| error.to_string())?;
-    let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+    Ok(Arc::new(MotorMutex::nuevo(vec![evento])))
+}
 
-    if config.nodos_cluster.is_empty() {
-        return Ok((SesionCliente::nuevo(motor), String::from("instancia única")));
+/// Configura el cobro de la sesión según `--sin-pagos` y la dirección del mock de pagos.
+fn configurar_pagos(sesion: SesionCliente, config: &ConfigRed) -> SesionCliente {
+    if !config.cobrar {
+        return sesion;
+    }
+    let timeout = Duration::from_millis(config.timeout_cobro_ms);
+    let pagos = GestorPagosTcp::nuevo(config.direccion_pagos.clone(), timeout);
+    sesion.con_pagos(Arc::new(pagos))
+}
+
+/// Levanta el plano de control del cluster y después el puerto de clientes.
+///
+/// Orden: estado → actor → servidor de control → monitor de heartbeat → arranque del
+/// actor → sesión vinculada a la copia publicada → listener de clientes. Hasta que
+/// termine la primera elección, las peticiones reciben `NoSoyLider` sin dirección.
+///
+/// Los emisores `eventos` y `parada_monitor` se conservan en este frame mientras
+/// corre el servidor de clientes: si se descartaran, el actor y el monitor terminarían.
+fn iniciar_cluster(config: ConfigRed, motor: Arc<dyn MotorReserva>) -> Result<(), String> {
+    let estado = EstadoCluster::nuevo(config.id_nodo, &config.nodos_cluster)?;
+    let nodo_local = estado
+        .miembros
+        .get(&estado.id_propio)
+        .cloned()
+        .ok_or_else(|| format!("El nodo #{} no figura en la membresía", estado.id_propio))?;
+    let direccion_control = nodo_local.direccion_cluster();
+    let direccion_clientes = nodo_local.direccion_clientes();
+    let mut descripcion = format!(
+        "nodo #{} {:?}; control en {}; clientes en {}",
+        estado.id_propio, estado.rol, direccion_control, direccion_clientes
+    );
+    if config.cobrar {
+        descripcion.push_str(&format!(
+            "; cobros en {} (timeout {} ms)",
+            config.direccion_pagos, config.timeout_cobro_ms
+        ));
+    } else {
+        descripcion.push_str("; sin cobros");
     }
 
-    let estado = EstadoCluster::nuevo(config.id_nodo, &config.nodos_cluster)?;
-    let descripcion = format!(
-        "nodo #{} {:?}; líder pendiente de elección",
-        estado.id_propio, estado.rol
-    );
+    let estado_monitor = estado.clone();
+    let (nodo, eventos) = NodoControl::sobre_tcp(estado);
+    let publicado = nodo.estado_publicado();
 
-    Ok((SesionCliente::nuevo(motor), descripcion))
-}
+    let servidor_control = ServidorControl::nuevo(&direccion_control, eventos.clone())?;
+    println!("[CONTROL] escuchando en {direccion_control}");
+    thread::spawn(move || servidor_control.servir());
 
-/// Determina la dirección de escucha del nodo local a partir de la configuración.
-fn direccion_escucha(config: &ConfigRed) -> String {
-    config
-        .nodos_cluster
-        .iter()
-        .find(|nodo| nodo.id == config.id_nodo)
-        .map(|nodo| nodo.direccion_clientes())
-        .unwrap_or_else(|| format!("{}:{}", HOST_LOCAL_ESCUCHA, config.puerto_clientes))
-}
+    let (monitor, parada_monitor) = MonitorHeartbeat::nuevo(&estado_monitor, eventos.clone());
+    monitor.iniciar();
+    nodo.iniciar();
 
-/// Inicia el servidor bloqueante basado en un ThreadPool fijo de workers.
-fn iniciar_pool(
-    config: &ConfigRed,
-    sesion: Arc<SesionCliente>,
-    direccion: &str,
-    descripcion_cluster: &str,
-) -> Result<(), String> {
-    let servidor = ServidorTcpPool::nuevo(direccion, config.capacidad_thread_pool, sesion)?;
-    println!(
-        "[NODO BACKEND] {} | modo pool | {} workers | escuchando en {}",
-        descripcion_cluster, config.capacidad_thread_pool, direccion
-    );
-    servidor
-        .servir()
-        .map_err(|error| format!("El servidor Pool finalizó con error: {error}"))
+    let sesion =
+        Arc::new(configurar_pagos(SesionCliente::nuevo(motor), &config).con_cluster(publicado));
+    let resultado = servir_clientes(sesion, direccion_clientes, descripcion);
+    drop(parada_monitor);
+    drop(eventos);
+    resultado
 }
 
 /// Inicia el runtime Tokio y el servidor asíncrono de tareas por conexión.
-fn iniciar_async(
-    _config: &ConfigRed,
+fn servir_clientes(
     sesion: Arc<SesionCliente>,
-    direccion: &str,
-    descripcion_cluster: &str,
+    direccion: String,
+    descripcion: String,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_io()
         .build()
         .map_err(|error| format!("No se pudo crear el runtime Tokio: {error}"))?;
-    let direccion = String::from(direccion);
-    let descripcion_cluster = String::from(descripcion_cluster);
 
     runtime.block_on(async move {
         let servidor = ServidorTcpAsync::nuevo(&direccion, sesion).await?;
-        println!(
-            "[NODO BACKEND] {} | modo async | escuchando en {}",
-            descripcion_cluster, direccion
-        );
+        println!("[NODO BACKEND] {descripcion} | escuchando en {direccion}");
         servidor
             .servir()
             .await

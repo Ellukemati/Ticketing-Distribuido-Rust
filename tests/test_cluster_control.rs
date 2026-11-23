@@ -1,4 +1,4 @@
-//! Pruebas del plano de control por TCP: elección Chang-Roberts y reenvío de operaciones.
+//! Pruebas del plano de control por TCP: elección Chang-Roberts y heartbeats.
 
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -11,10 +11,6 @@ use tp_besteffort::cluster::{
     EstadoCluster, EventoControl, MensajeControl, MonitorHeartbeat, NodoControl, NodoPar,
     RespuestaControl, ServidorControl,
 };
-use tp_besteffort::concurrencia::MotorMutex;
-use tp_besteffort::dominio::{Evento, MotorReserva};
-use tp_besteffort::protocolo::{RespuestaServidor, SolicitudCliente, SugerirRequestJson};
-use tp_besteffort::red::SesionCliente;
 
 const ESPERA_MAXIMA: Duration = Duration::from_secs(10);
 
@@ -29,12 +25,6 @@ fn membresia(ids: &[u32]) -> Vec<NodoPar> {
         .collect()
 }
 
-fn sesion() -> Arc<SesionCliente> {
-    let evento = Evento::nuevo(1, "Prueba", 2, 5).expect("Crear evento");
-    let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
-    Arc::new(SesionCliente::nuevo(motor))
-}
-
 /// Levanta el servidor de control y el actor del nodo `id`.
 fn levantar_nodo(
     id: u32,
@@ -45,8 +35,8 @@ fn levantar_nodo(
     let (nodo, eventos) = NodoControl::sobre_tcp(estado);
     let publicado = nodo.estado_publicado();
 
-    let servidor = ServidorControl::nuevo(direccion, eventos.clone(), publicado.clone(), sesion())
-        .expect("Abrir puerto de control");
+    let servidor =
+        ServidorControl::nuevo(direccion, eventos.clone()).expect("Abrir puerto de control");
     thread::spawn(move || servidor.servir());
     nodo.iniciar();
     (eventos, publicado)
@@ -80,7 +70,7 @@ fn pedir(direccion: &str, mensaje: &MensajeControl) -> RespuestaControl {
 }
 
 #[test]
-fn test_tres_nodos_eligen_al_mayor_y_solo_el_lider_resuelve_operaciones() {
+fn test_tres_nodos_eligen_al_mayor_y_responden_ack_al_control() {
     let pares = membresia(&[1, 2, 3]);
     let nodos: Vec<_> = [1, 2, 3]
         .iter()
@@ -89,21 +79,12 @@ fn test_tres_nodos_eligen_al_mayor_y_solo_el_lider_resuelve_operaciones() {
     let estados: Vec<_> = nodos.iter().map(|(_, estado)| Arc::clone(estado)).collect();
     esperar_lider(&estados, 3);
 
-    let operacion = MensajeControl::Operacion(SolicitudCliente::SugerirAsientos(
-        SugerirRequestJson::nuevo(1, 2),
-    ));
     assert_eq!(
-        pedir(&pares[0].direccion_cluster(), &operacion),
-        RespuestaControl::NoSoyLider { lider_id: Some(3) }
+        pedir(&pares[0].direccion_cluster(), &MensajeControl::Heartbeat),
+        RespuestaControl::Ack
     );
-    match pedir(&pares[2].direccion_cluster(), &operacion) {
-        RespuestaControl::Resultado(RespuestaServidor::AsientosSugeridos(respuesta)) => {
-            assert_eq!(respuesta.asientos_sugeridos.len(), 2);
-        }
-        otra => panic!("Se esperaba una sugerencia y llegó {otra:?}"),
-    }
     assert_eq!(
-        pedir(&pares[1].direccion_cluster(), &MensajeControl::Heartbeat),
+        pedir(&pares[2].direccion_cluster(), &MensajeControl::Heartbeat),
         RespuestaControl::Ack
     );
 

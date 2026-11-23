@@ -100,20 +100,19 @@ fn test_aplicar_coordinador_actualiza_rol_y_direcciones() {
     assert_eq!(seguidor.lider, Some(3));
     assert_eq!(seguidor.ronda, 1);
     assert_eq!(
-        seguidor.direccion_control_lider().as_deref(),
-        Some("127.0.0.1:8085")
+        seguidor.direccion_clientes_lider().as_deref(),
+        Some("127.0.0.1:8084")
     );
     assert_eq!(
-        seguidor.direcciones_clientes_seguidores(),
-        vec!["127.0.0.1:8080", "127.0.0.1:8082"]
+        lider.direccion_clientes_lider().as_deref(),
+        Some("127.0.0.1:8084")
     );
 }
 
 #[test]
 fn test_aplicar_coordinador_ignora_ronda_vieja_y_lider_desconocido() {
     let mut estado = EstadoCluster::nuevo(1, &nodos_prueba()).expect("Crear estado");
-    assert_eq!(estado.direccion_control_lider(), None);
-    assert_eq!(estado.direcciones_clientes_seguidores().len(), 3);
+    assert_eq!(estado.direccion_clientes_lider(), None);
 
     assert!(estado.aplicar_coordinador(5, 3));
     assert!(!estado.aplicar_coordinador(4, 1));

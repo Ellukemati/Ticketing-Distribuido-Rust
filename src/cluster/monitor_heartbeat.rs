@@ -9,6 +9,7 @@ use crate::constantes::{
     INTERVALO_HEARTBEAT_MS, TIMEOUT_CONEXION_CONTROL_MS, TIMEOUT_HEARTBEAT_MS,
     TIMEOUT_RESPUESTA_CONTROL_MS,
 };
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -26,9 +27,12 @@ use std::time::{Duration, Instant};
 /// Un heartbeat fallido no alcanza para declarar la caída: el `timeout` es varias
 /// veces el `intervalo`, así una conexión lenta aislada no provoca una elección.
 ///
-/// En cada período también se prueban los nodos anteriores al vigilado: si un sucesor
-/// caído vuelve a responder, se lo vuelve a vigilar sin avisar al actor (al reiniciar,
-/// ese nodo inicia su propia elección).
+/// Los nodos declarados caídos se guardan en un conjunto. Cuando uno de ellos vuelve a
+/// responder, el monitor lo vuelve a vigilar y avisa al actor con
+/// [`EventoControl::SucesorRecuperado`], para que inicie una elección y un líder
+/// desactualizado no quede atendiendo solo. Mientras haya caídos se prueban todos los
+/// destinos, no solo hasta el vigilado: así la recuperación no depende de que el
+/// índice del vigilado haya dado la vuelta a cero.
 ///
 /// No modifica el estado del cluster: solo produce eventos hacia el actor.
 pub struct MonitorHeartbeat {
@@ -36,6 +40,8 @@ pub struct MonitorHeartbeat {
     eventos: Sender<EventoControl>,
     parada: Receiver<()>,
     vigilado: usize,
+    /// Nodos a los que este monitor ya declaró caídos y todavía no vio responder.
+    caidos: BTreeSet<u32>,
     ultimo_ack: Instant,
     intervalo: Duration,
     timeout: Duration,
@@ -56,6 +62,7 @@ impl MonitorHeartbeat {
             eventos,
             parada,
             vigilado: 0,
+            caidos: BTreeSet::new(),
             ultimo_ack: Instant::now(),
             intervalo: Duration::from_millis(INTERVALO_HEARTBEAT_MS),
             timeout: Duration::from_millis(TIMEOUT_HEARTBEAT_MS),
@@ -112,22 +119,40 @@ impl MonitorHeartbeat {
         }
     }
 
-    /// Ejecuta un período: prueba al vigilado y a los nodos anteriores a él, y si
-    /// ninguno responde y venció el plazo, informa la caída del vigilado.
+    /// Ejecuta un período: prueba destinos en orden, y si ninguno responde y venció el
+    /// plazo, informa la caída del vigilado.
     ///
-    /// `responde` envía el heartbeat a un nodo e indica si contestó `Ack`. Devuelve
-    /// `false` si el actor ya terminó.
+    /// Sin caídos pendientes se prueban los índices `0..=vigilado`, para preferir al
+    /// sucesor más cercano. Con caídos se prueban todos, para detectar recuperaciones
+    /// aunque el índice del vigilado haya vuelto a cero. `responde` envía el heartbeat
+    /// a un nodo e indica si contestó `Ack`. Devuelve `false` si el actor ya terminó.
     fn latir(&mut self, mut responde: impl FnMut(&NodoPar) -> bool) -> bool {
         if self.destinos.is_empty() {
             return true;
         }
 
-        for indice in 0..=self.vigilado {
-            if responde(&self.destinos[indice]) {
-                self.vigilado = indice;
-                self.ultimo_ack = Instant::now();
-                return true;
+        let ultimo = if self.caidos.is_empty() {
+            self.vigilado
+        } else {
+            self.destinos.len() - 1
+        };
+
+        for indice in 0..=ultimo {
+            if !responde(&self.destinos[indice]) {
+                continue;
             }
+
+            let id = self.destinos[indice].id;
+            self.vigilado = indice;
+            self.ultimo_ack = Instant::now();
+            if self.caidos.remove(&id) {
+                eprintln!("[HEARTBEAT] El nodo #{id} volvió a responder");
+                return self
+                    .eventos
+                    .send(EventoControl::SucesorRecuperado { id })
+                    .is_ok();
+            }
+            return true;
         }
 
         let ahora = Instant::now();
@@ -140,6 +165,7 @@ impl MonitorHeartbeat {
             "[HEARTBEAT] El nodo #{caido} no respondió en {} ms: se lo considera caído",
             self.timeout.as_millis()
         );
+        self.caidos.insert(caido);
         self.vigilado = (self.vigilado + 1) % self.destinos.len();
         self.ultimo_ack = ahora;
         self.eventos
@@ -199,26 +225,55 @@ mod tests {
             EventoControl::SucesorCaido { id: 2 }
         );
         assert_eq!(monitor.destinos[monitor.vigilado].id, 3);
+        assert!(monitor.caidos.contains(&2));
 
         assert!(monitor.latir(|_| false), "el siguiente tiene plazo propio");
         assert!(eventos.try_recv().is_err());
     }
 
     #[test]
-    fn sucesor_que_vuelve_se_vigila_otra_vez_sin_avisar() {
+    fn sucesor_que_vuelve_avisa_con_sucesor_recuperado() {
         let (mut monitor, eventos) = monitor(&[1, 2, 3], 1);
         vencer_plazo();
         monitor.latir(|_| false);
-        let _ = eventos.try_recv();
+        assert_eq!(
+            eventos.try_recv().unwrap(),
+            EventoControl::SucesorCaido { id: 2 }
+        );
 
         let mut probados = Vec::new();
         assert!(monitor.latir(|destino| {
             probados.push(destino.id);
             destino.id == 2
         }));
-        assert_eq!(probados, vec![2]);
+        assert_eq!(probados, vec![2], "con caídos se prueba desde el primero");
         assert_eq!(monitor.destinos[monitor.vigilado].id, 2);
-        assert!(eventos.try_recv().is_err());
+        assert!(!monitor.caidos.contains(&2));
+        assert_eq!(
+            eventos.try_recv().unwrap(),
+            EventoControl::SucesorRecuperado { id: 2 }
+        );
+    }
+
+    #[test]
+    fn recuperacion_se_detecta_aunque_el_vigilado_haya_vuelto_a_cero() {
+        let (mut monitor, eventos) = monitor(&[1, 2, 3], 1);
+        vencer_plazo();
+        assert!(monitor.latir(|_| false));
+        assert_eq!(eventos.try_recv().unwrap().id_caido(), Some(2));
+        vencer_plazo();
+        assert!(monitor.latir(|_| false));
+        assert_eq!(eventos.try_recv().unwrap().id_caido(), Some(3));
+        assert_eq!(monitor.vigilado, 0);
+        assert_eq!(monitor.caidos, BTreeSet::from([2, 3]));
+
+        assert!(monitor.latir(|destino| destino.id == 3));
+        assert_eq!(
+            eventos.try_recv().unwrap(),
+            EventoControl::SucesorRecuperado { id: 3 }
+        );
+        assert_eq!(monitor.destinos[monitor.vigilado].id, 3);
+        assert_eq!(monitor.caidos, BTreeSet::from([2]));
     }
 
     #[test]
@@ -248,5 +303,14 @@ mod tests {
             .iniciar();
         parada.send(()).unwrap();
         hilo.join().unwrap();
+    }
+
+    impl EventoControl {
+        fn id_caido(&self) -> Option<u32> {
+            match self {
+                EventoControl::SucesorCaido { id } => Some(*id),
+                _ => None,
+            }
+        }
     }
 }

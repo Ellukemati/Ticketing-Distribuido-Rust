@@ -1,13 +1,11 @@
 //! Sobre NDJSON intercambiado entre nodos por el puerto de control del cluster.
 
-use crate::protocolo::SolicitudCliente;
 use serde::{Deserialize, Serialize};
 
 /// Mensaje que un nodo envía a otro por el puerto de control, discriminado por `control`.
 ///
-/// Se usa `control` como etiqueta porque [`SolicitudCliente`] ya ocupa `tipo`; así una
-/// operación reenviada viaja plana en una única línea, por ejemplo:
-/// `{"control":"Operacion","tipo":"SugerirAsientos","evento_id":1,"cantidad":3}`.
+/// Solo circulan mensajes del plano de control: elección, anuncio del líder y heartbeat.
+/// Las peticiones de los clientes viajan por el puerto de clientes, no por este canal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "control")]
 pub enum MensajeControl {
@@ -27,8 +25,6 @@ pub enum MensajeControl {
     },
     /// Señal periódica de vida enviada al sucesor en el anillo.
     Heartbeat,
-    /// Operación de un cliente que un seguidor reenvía al líder.
-    Operacion(SolicitudCliente),
 }
 
 impl MensajeControl {
@@ -48,7 +44,6 @@ impl MensajeControl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocolo::SugerirRequestJson;
 
     fn ida_y_vuelta(mensaje: &MensajeControl) -> MensajeControl {
         let linea = mensaje.a_linea_ndjson().unwrap();
@@ -79,17 +74,6 @@ mod tests {
             ida_y_vuelta(&MensajeControl::Heartbeat),
             MensajeControl::Heartbeat
         );
-    }
-
-    #[test]
-    fn operacion_viaja_plana_con_ambas_etiquetas() {
-        let mensaje = MensajeControl::Operacion(SolicitudCliente::SugerirAsientos(
-            SugerirRequestJson::nuevo(1, 3),
-        ));
-        let linea = mensaje.a_linea_ndjson().unwrap();
-        assert!(linea.contains("\"control\":\"Operacion\""));
-        assert!(linea.contains("\"tipo\":\"SugerirAsientos\""));
-        assert_eq!(ida_y_vuelta(&mensaje), mensaje);
     }
 
     #[test]

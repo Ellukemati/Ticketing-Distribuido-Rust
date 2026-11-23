@@ -78,7 +78,7 @@ impl NodoControl {
     /// Crea el actor junto con un [`EnlaceSucesor`] por TCP hacia los demás miembros.
     ///
     /// Devuelve también el emisor de eventos, que se reparte entre el servidor de
-    /// control y los demás productores (monitor de heartbeat, cliente hacia el líder).
+    /// control y el monitor de heartbeat.
     pub fn sobre_tcp(estado: EstadoCluster) -> (Self, Sender<EventoControl>) {
         let (emisor, receptor) = mpsc::channel();
         let enlace = EnlaceSucesor::iniciar(&estado, emisor.clone());
@@ -91,9 +91,8 @@ impl NodoControl {
         self
     }
 
-    /// Registra la acción a ejecutar cuando cambia el rol local (por ejemplo, abrir o
-    /// cerrar el puerto de clientes). Se ejecuta en el hilo del actor, así que debe ser
-    /// una operación local y corta.
+    /// Registra la acción a ejecutar cuando cambia el rol local (por ejemplo, un log).
+    /// Se ejecuta en el hilo del actor, así que debe ser una operación local y corta.
     pub fn con_observador_rol(mut self, observador: impl FnMut(RolNodo) + Send + 'static) -> Self {
         self.al_cambiar_rol = Some(Box::new(observador));
         self
@@ -159,12 +158,12 @@ impl NodoControl {
                 }
                 self.elegir_si_falta_lider();
             }
-            EventoControl::LiderInalcanzable => {
-                self.olvidar_lider();
-                self.elegir_si_falta_lider();
+            EventoControl::SucesorRecuperado { .. } => {
+                if !self.eleccion_en_curso() {
+                    self.iniciar_eleccion();
+                }
             }
-            EventoControl::Mensaje(MensajeControl::Heartbeat | MensajeControl::Operacion(_))
-            | EventoControl::Detener => {}
+            EventoControl::Mensaje(MensajeControl::Heartbeat) | EventoControl::Detener => {}
         }
     }
 
@@ -435,7 +434,7 @@ mod tests {
         propagar(&mut anillo, &[]);
         assert_lider(&anillo, 3, &[]);
 
-        anillo[0].0.atender(EventoControl::LiderInalcanzable);
+        anillo[0].0.atender(EventoControl::SucesorCaido { id: 3 });
         propagar(&mut anillo, &[3]);
         assert_lider(&anillo, 2, &[3]);
     }
@@ -449,6 +448,42 @@ mod tests {
         anillo[0].0.atender(EventoControl::SucesorCaido { id: 2 });
         assert_eq!(propagar(&mut anillo, &[2]), 0);
         assert_lider(&anillo, 3, &[2]);
+    }
+
+    #[test]
+    fn sucesor_recuperado_dispara_eleccion_y_unifica_lideres() {
+        let mut anillo = crear_anillo(&[1, 2, 3]);
+        anillo[0].0.iniciar_eleccion();
+        propagar(&mut anillo, &[]);
+        assert_lider(&anillo, 3, &[]);
+
+        anillo[0].0.atender(EventoControl::SucesorCaido { id: 3 });
+        propagar(&mut anillo, &[3]);
+        assert_lider(&anillo, 2, &[3]);
+        assert_eq!(anillo[2].0.estado.lider, Some(3));
+        assert_eq!(anillo[2].0.estado.rol, RolNodo::Lider);
+
+        anillo[0]
+            .0
+            .atender(EventoControl::SucesorRecuperado { id: 3 });
+        propagar(&mut anillo, &[]);
+        assert_lider(&anillo, 3, &[]);
+    }
+
+    #[test]
+    fn sucesor_recuperado_no_inicia_otra_eleccion_si_ya_hay_una() {
+        let mut anillo = crear_anillo(&[1, 2, 3]);
+        anillo[0].0.iniciar_eleccion();
+        assert!(anillo[0].0.eleccion_en_curso());
+        let ronda = anillo[0].0.estado.ronda;
+        let pendientes = anillo[0].1.try_iter().count();
+
+        anillo[0]
+            .0
+            .atender(EventoControl::SucesorRecuperado { id: 3 });
+        assert_eq!(anillo[0].0.estado.ronda, ronda);
+        assert_eq!(anillo[0].1.try_iter().count(), 0);
+        assert_eq!(pendientes, 1, "solo el token de la elección en curso");
     }
 
     #[test]
