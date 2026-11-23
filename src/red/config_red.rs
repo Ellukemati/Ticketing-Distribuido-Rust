@@ -45,6 +45,8 @@ pub struct ConfigRed {
     pub usar_wal: bool,
     /// Directorio base de los datos; el WAL de cada nodo queda en `{dir_datos}/nodo_{id}/`.
     pub dir_datos: String,
+    /// Si es `false`, las compras no se anotan en los logs de los reportes impositivos.
+    pub registrar_batch: bool,
 }
 
 impl Default for ConfigRed {
@@ -65,6 +67,7 @@ impl Default for ConfigRed {
             timeout_mail_ms: TIMEOUT_MAIL_MS_DEFAULT,
             usar_wal: true,
             dir_datos: String::from(DIR_DATOS_DEFAULT),
+            registrar_batch: true,
         }
     }
 }
@@ -176,7 +179,7 @@ impl ConfigRed {
     /// Los argumentos `--id`, `--puerto`, `--puerto-cluster`,
     /// `--capacidad-thread-pool`, `--ttl-reserva-segundos`, `--modo`, `--pagos`,
     /// `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms`, `--sin-mail`,
-    /// `--dir-datos` y `--sin-wal` tienen prioridad sobre el archivo INI.
+    /// `--dir-datos`, `--sin-wal` y `--sin-batch` tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let ruta = Self::ruta_configuracion(args)?;
         let id_nodo = Self::id_nodo_argumentos(args)?;
@@ -393,6 +396,10 @@ impl ConfigRed {
                 }
                 "--sin-wal" => {
                     self.usar_wal = false;
+                    indice += 1;
+                }
+                "--sin-batch" => {
+                    self.registrar_batch = false;
                     indice += 1;
                 }
                 argumento if argumento.starts_with("--") => {

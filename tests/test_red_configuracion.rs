@@ -201,3 +201,21 @@ dir_datos = /var/tmp/datos_ini
     assert_eq!(por_cli.dir_datos, "/var/tmp/datos_cli");
     assert!(!sin_wal.usar_wal);
 }
+
+#[test]
+fn test_config_red_registra_el_batch_salvo_que_se_pida_lo_contrario() {
+    let args = |extra: &[&str]| -> Vec<String> {
+        ["nodo_backend", "--config", "config.ini"]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    let normal = ConfigRed::desde_argumentos(&args(&[])).expect("Leer configuración");
+    let sin_batch =
+        ConfigRed::desde_argumentos(&args(&["--sin-batch"])).expect("Leer configuración");
+
+    assert!(normal.registrar_batch);
+    assert!(!sin_batch.registrar_batch);
+}

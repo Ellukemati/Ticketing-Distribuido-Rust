@@ -3,7 +3,7 @@
 use crate::cluster::estado_cluster::EstadoCluster;
 use crate::compra::{
     GestorPagos, GestorPagosSinCobro, NotificadorMail, NotificadorMailSinEnvio, OrquestadorCompra,
-    ResultadoCompra, SolicitudCompra,
+    RegistroCompras, RegistroComprasSinRegistro, ResultadoCompra, SolicitudCompra,
 };
 use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
@@ -27,6 +27,7 @@ pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
     pagos: Arc<dyn GestorPagos>,
     notificador: Arc<dyn NotificadorMail>,
+    registro: Arc<dyn RegistroCompras>,
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
     ultimo_pedido: Mutex<PedidoId>,
@@ -37,15 +38,18 @@ impl SesionCliente {
     ///
     /// Sin un gestor de pagos real (ver [`con_pagos`](Self::con_pagos)) las compras no
     /// se cobran: se confirman en el acto. Sin un notificador (ver
-    /// [`con_notificador`](Self::con_notificador)) no se manda ningún mail.
+    /// [`con_notificador`](Self::con_notificador)) no se manda ningún mail, y sin un registro
+    /// (ver [`con_registro`](Self::con_registro)) no se anota ninguna compra.
     pub fn nuevo(motor: Arc<dyn MotorReserva>) -> Self {
         let pagos: Arc<dyn GestorPagos> = Arc::new(GestorPagosSinCobro);
         let notificador: Arc<dyn NotificadorMail> = Arc::new(NotificadorMailSinEnvio);
+        let registro: Arc<dyn RegistroCompras> = Arc::new(RegistroComprasSinRegistro);
         Self {
-            orquestador: Self::armar_orquestador(&motor, &pagos, &notificador),
+            orquestador: Self::armar_orquestador(&motor, &pagos, &notificador, &registro),
             motor,
             pagos,
             notificador,
+            registro,
             estado_cluster: None,
             ultimo_pedido: Mutex::new(0),
         }
@@ -54,17 +58,26 @@ impl SesionCliente {
     /// Hace que las compras de la sesión se cobren con el gestor de pagos indicado.
     pub fn con_pagos(mut self, pagos: Arc<dyn GestorPagos>) -> Self {
         self.pagos = pagos;
-        self.orquestador = Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador);
+        self.orquestador = self.rearmar_orquestador();
         self
     }
 
     /// Hace que las compras confirmadas avisen al comprador con el notificador indicado.
     ///
-    /// Puede combinarse con [`con_pagos`](Self::con_pagos) en cualquier orden: la sesión
-    /// recuerda ambos y rearma el orquestador con los dos.
+    /// Puede combinarse con [`con_pagos`](Self::con_pagos) y
+    /// [`con_registro`](Self::con_registro) en cualquier orden: la sesión recuerda todos y
+    /// rearma el orquestador con ellos.
     pub fn con_notificador(mut self, notificador: Arc<dyn NotificadorMail>) -> Self {
         self.notificador = notificador;
-        self.orquestador = Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador);
+        self.orquestador = self.rearmar_orquestador();
+        self
+    }
+
+    /// Hace que cada cobro resuelto y cada venta confirmada se anoten en el registro indicado,
+    /// por ejemplo los logs de los reportes impositivos.
+    pub fn con_registro(mut self, registro: Arc<dyn RegistroCompras>) -> Self {
+        self.registro = registro;
+        self.orquestador = self.rearmar_orquestador();
         self
     }
 
@@ -81,14 +94,22 @@ impl SesionCliente {
         }
     }
 
-    /// Arma el orquestador de compra con el motor, el gestor de pagos y el notificador dados.
+    /// Arma el orquestador de compra con el motor, el gestor de pagos, el notificador y el
+    /// registro dados.
     fn armar_orquestador(
         motor: &Arc<dyn MotorReserva>,
         pagos: &Arc<dyn GestorPagos>,
         notificador: &Arc<dyn NotificadorMail>,
+        registro: &Arc<dyn RegistroCompras>,
     ) -> OrquestadorCompra {
         OrquestadorCompra::nuevo(Arc::clone(motor), Arc::clone(pagos))
             .con_notificador(Arc::clone(notificador))
+            .con_registro(Arc::clone(registro))
+    }
+
+    /// Arma de nuevo el orquestador con las piezas que tiene la sesión.
+    fn rearmar_orquestador(&self) -> OrquestadorCompra {
+        Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador, &self.registro)
     }
 
     /// Crea una sesión que acepta solicitudes solo cuando el estado de cluster local es líder.

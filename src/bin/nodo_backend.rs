@@ -13,7 +13,7 @@ use tp_besteffort::constantes::{
     EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO,
 };
 use tp_besteffort::dominio::{Evento, MotorReserva, PedidoId};
-use tp_besteffort::persistencia::GestorWal;
+use tp_besteffort::persistencia::{GestorWal, LoggerBatch, RegistroComprasBatch};
 use tp_besteffort::red::{
     ConfigRed, ModoServidor, MotorRecuperado, ServidorTcpAsync, ServidorTcpPool, SesionCliente,
 };
@@ -39,7 +39,11 @@ fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), Stri
     let (sesion, cluster) = crear_sesion_base(config)?;
     let (sesion, cobros) = con_cobros(sesion, config);
     let (sesion, mails) = con_mails(sesion, config)?;
-    Ok((Arc::new(sesion), format!("{cluster}; {cobros}; {mails}")))
+    let (sesion, batch) = con_batch(sesion, config)?;
+    Ok((
+        Arc::new(sesion),
+        format!("{cluster}; {cobros}; {mails}; {batch}"),
+    ))
 }
 
 /// Configura el cobro de las compras y devuelve su descripción para el arranque.
@@ -117,6 +121,27 @@ fn crear_motor(config: &ConfigRed) -> Result<(Arc<dyn MotorReserva>, PedidoId, S
         recuperado.huerfanas.len()
     );
     Ok((recuperado.motor, recuperado.ultimo_pedido, descripcion))
+}
+
+/// Configura el registro de las compras para los reportes impositivos.
+///
+/// Las ventas y los pagos se anotan en `{dir_datos}/ventas_YYYY_MM_DD.jsonl` y
+/// `{dir_datos}/pagos_YYYY_MM.jsonl`, el directorio que lee `reporte_batch`. Con `--sin-batch`
+/// no se anota nada.
+fn con_batch(sesion: SesionCliente, config: &ConfigRed) -> Result<(SesionCliente, String), String> {
+    if !config.registrar_batch {
+        return Ok((sesion, String::from("sin batch")));
+    }
+
+    let logger = LoggerBatch::nuevo(&config.dir_datos).map_err(|error| {
+        format!(
+            "No se pudo abrir el directorio de reportes '{}': {error}",
+            config.dir_datos
+        )
+    })?;
+    let registro = RegistroComprasBatch::nuevo(Arc::new(logger));
+    let descripcion = format!("batch en {}", config.dir_datos);
+    Ok((sesion.con_registro(Arc::new(registro)), descripcion))
 }
 
 /// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
