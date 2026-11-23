@@ -811,3 +811,49 @@ fn reconstructor_descarta_huerfana_desalojada_por_vencimiento() {
         (3, 1, 0)
     );
 }
+
+/// Regresión Gaps: `aplicar_replicado` debe rechazar registros con `seq > ultimo_seq + 1` para
+/// garantizar que ningún Follower quede con huecos en su WAL.
+#[test]
+fn replicacion_follower_rechaza_gaps_en_secuencia() {
+    let dir = crear_dir_temporal("wal_sin_gaps");
+    let mut wal = WalEvento::abrir(&dir, 1).expect("abrir wal");
+
+    let r1 = RegistroWalEvento::nuevo(
+        1,
+        1,
+        100,
+        "TX-1-P1",
+        TipoOperacionWal::ReservaTemporal {
+            cliente_id: 1,
+            asientos: vec![1],
+            expira_ts: 120_100,
+            monto: 1000,
+        },
+    );
+    let r3 = RegistroWalEvento::nuevo(
+        1,
+        3,
+        300,
+        "TX-1-P2",
+        TipoOperacionWal::ReservaTemporal {
+            cliente_id: 2,
+            asientos: vec![2],
+            expira_ts: 120_300,
+            monto: 1000,
+        },
+    );
+
+    assert!(wal.aplicar_replicado(&r1).expect("aplicar seq 1"));
+    let err = wal.aplicar_replicado(&r3).unwrap_err();
+    assert!(matches!(
+        err,
+        ErrorPersistencia::SecuenciaInvalida {
+            esperada: 2,
+            recibida: 3
+        }
+    ));
+    assert_eq!(wal.ultimo_seq(), 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
