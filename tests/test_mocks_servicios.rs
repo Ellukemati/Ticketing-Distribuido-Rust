@@ -153,6 +153,7 @@ fn test_mock_mail_comunicacion_tcp() {
     let config = ConfiguracionMockMail {
         puerto: PUERTO_TEST_MAIL,
         ruta_log: String::from("logs/test_mails.log"),
+        ..ConfiguracionMockMail::default()
     };
 
     let servidor = ServidorMockMail::nuevo(config);

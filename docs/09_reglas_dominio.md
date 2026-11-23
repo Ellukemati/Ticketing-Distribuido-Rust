@@ -78,7 +78,11 @@ métodos reciben `&self` y devuelven `Result<_, ErrorReserva>`.
   servidor). Es la clave de la idempotencia.
 - **Tiempo:** `ahora` es un instante en milisegundos que provee el servidor; el
   motor nunca lee el reloj. El TTL de las reservas es `TTL_RESERVA_MS_DEFAULT`
-  (120 000 ms).
+  (120 000 ms). El servidor lo mide en milisegundos desde la época Unix, un
+  origen común a todos los nodos que sigue valiendo tras un reinicio: el WAL
+  guarda `vence` con ese origen, y un reloj relativo al arranque haría que las
+  reservas recuperadas parecieran vigentes de más. Es el reloj de pared, así que
+  puede saltar si el sistema ajusta la hora.
 - **Confirmar no recibe `ahora`:** el vencimiento es perezoso, así que alcanza
   con que los asientos sigan a nombre del pedido.
 

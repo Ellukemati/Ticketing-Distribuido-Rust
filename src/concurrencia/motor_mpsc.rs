@@ -1,6 +1,6 @@
 //! Motor de reservas con un hilo dueño por evento y paso de mensajes por canales `mpsc`.
 //!
-//! Diseño en `docs/09_diseno_variantes_concurrencia.md`, sección 4.2.
+//! Diseño en `docs/10_diseno_variantes_concurrencia.md`, sección 4.2.
 
 use crate::concurrencia::comando_evento::ComandoEvento;
 use crate::concurrencia::estado_evento::EstadoEvento;
@@ -33,17 +33,28 @@ pub struct MotorMpsc {
 }
 
 impl MotorMpsc {
-    /// Crea un motor con `eventos` y lanza un hilo dueño por cada uno.
+    /// Crea un motor con `eventos`, todos sin asientos vendidos ni tickets emitidos, y lanza
+    /// un hilo dueño por cada uno.
     ///
     /// Si dos eventos tienen el mismo id, queda el último; el hilo del anterior termina solo
     /// porque se suelta su único emisor.
     pub fn nuevo(eventos: Vec<Evento>) -> Self {
+        Self::desde_estados(eventos.into_iter().map(EstadoEvento::nuevo).collect())
+    }
+
+    /// Crea un motor con `estados` ya construidos, por ejemplo recuperados de un WAL, y lanza
+    /// un hilo dueño por cada uno.
+    ///
+    /// Cada hilo recibe su estado por movimiento y pasa a ser su único dueño: conserva los
+    /// asientos reservados y vendidos, los tickets emitidos y cuáles ya se usaron. Si dos
+    /// estados tienen el mismo id, queda el último, con la misma salvedad que en
+    /// [`nuevo`](Self::nuevo).
+    pub fn desde_estados(estados: Vec<EstadoEvento>) -> Self {
         let mut duenos = HashMap::new();
-        let mut hilos = Vec::with_capacity(eventos.len());
-        for evento in eventos {
-            let evento_id = evento.id();
+        let mut hilos = Vec::with_capacity(estados.len());
+        for estado in estados {
+            let evento_id = estado.evento().id();
             let (emisor, buzon) = mpsc::channel();
-            let estado = EstadoEvento::nuevo(evento);
             hilos.push(thread::spawn(move || atender(estado, buzon)));
             duenos.insert(evento_id, emisor);
         }

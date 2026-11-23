@@ -1,39 +1,57 @@
-//! Orquestador de la compra: coordina el motor de reservas y el gestor de pagos.
+//! Orquestador de la compra: coordina el motor de reservas, el gestor de pagos y el aviso por mail.
 
 use crate::compra::gestor_pagos::GestorPagos;
+use crate::compra::notificador_mail::NotificadorMail;
+use crate::compra::notificador_mail_sin_envio::NotificadorMailSinEnvio;
 use crate::compra::resultado_cobro::ResultadoCobro;
 use crate::compra::resultado_compra::ResultadoCompra;
 use crate::compra::solicitud_compra::SolicitudCompra;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
+use crate::dominio::ticket::Ticket;
+use crate::protocolo::solicitud_mail_json::SolicitudMailJson;
 use crate::protocolo::solicitud_pago_json::SolicitudPagoJson;
 use std::sync::Arc;
 
 /// Lleva una compra de punta a punta: reserva los asientos, cobra y, según el cobro,
-/// los vende o los libera.
+/// los vende o los libera. Si se vendieron, avisa al comprador por mail.
 ///
 /// No tiene estado propio que cambie, así que no usa locks: muchos hilos pueden
 /// comprar a la vez compartiéndolo. Los únicos locks son los del motor, que se toman
 /// de a uno y se sueltan al volver de cada operación. Mientras se espera al
-/// procesador de pagos no se retiene ninguno, por lo que una compra lenta nunca
-/// bloquea a las demás ni puede formar un deadlock.
+/// procesador de pagos o al notificador de mail no se retiene ninguno, por lo que una
+/// compra lenta nunca bloquea a las demás ni puede formar un deadlock.
 pub struct OrquestadorCompra {
     motor: Arc<dyn MotorReserva>,
     pagos: Arc<dyn GestorPagos>,
+    notificador: Arc<dyn NotificadorMail>,
 }
 
 impl OrquestadorCompra {
     /// Crea un orquestador que usa el motor y el gestor de pagos indicados.
+    ///
+    /// Sin un notificador (ver [`con_notificador`](Self::con_notificador)) las compras no
+    /// mandan ningún mail.
     pub fn nuevo(motor: Arc<dyn MotorReserva>, pagos: Arc<dyn GestorPagos>) -> Self {
-        Self { motor, pagos }
+        Self {
+            motor,
+            pagos,
+            notificador: Arc::new(NotificadorMailSinEnvio),
+        }
+    }
+
+    /// Hace que las compras confirmadas avisen al comprador con el notificador indicado.
+    pub fn con_notificador(mut self, notificador: Arc<dyn NotificadorMail>) -> Self {
+        self.notificador = notificador;
+        self
     }
 
     /// Reserva los asientos, cobra y cierra la compra según el resultado del cobro.
     ///
     /// 1. Reserva los asientos. Si falla, devuelve el error y **no se cobra**.
     /// 2. Pide el cobro, sin ningún lock tomado.
-    /// 3. Si el cobro se aprobó, confirma la venta; si se rechazó, libera los asientos;
-    ///    si no se sabe, deja la reserva como está.
+    /// 3. Si el cobro se aprobó, confirma la venta y avisa por mail; si se rechazó, libera
+    ///    los asientos; si no se sabe, deja la reserva como está.
     ///
     /// Es seguro repetir la llamada con el mismo pedido: el motor y el procesador de
     /// pagos son idempotentes por pedido, y un pedido ya vendido se rechaza antes de cobrar.
@@ -69,24 +87,48 @@ impl OrquestadorCompra {
         })
     }
 
-    /// Vende los asientos de un pedido cuyo cobro fue aprobado.
+    /// Vende los asientos de un pedido cuyo cobro fue aprobado y avisa al comprador.
     ///
     /// Si la confirmación falla, el cliente ya pagó: se devuelve `ConfirmacionFallida`
-    /// para que el cobro se pueda revertir.
+    /// para que el cobro se pueda revertir, y no se manda ningún mail.
     fn confirmar(&self, solicitud: &SolicitudCompra) -> ResultadoCompra {
         match self
             .motor
             .confirmar_reserva(solicitud.evento_id, solicitud.pedido)
         {
-            Ok(tickets) => ResultadoCompra::Confirmada {
-                pedido: solicitud.pedido,
-                tickets,
-            },
+            Ok(tickets) => {
+                self.avisar(solicitud, &tickets);
+                ResultadoCompra::Confirmada {
+                    pedido: solicitud.pedido,
+                    tickets,
+                }
+            }
             Err(error) => ResultadoCompra::ConfirmacionFallida {
                 pedido: solicitud.pedido,
                 motivo: error.to_string(),
             },
         }
+    }
+
+    /// Pide el mail con las entradas de una compra ya confirmada, si hay a dónde mandarlo.
+    ///
+    /// El resultado se ignora a propósito: la venta ya está cobrada y confirmada, así que un
+    /// mail que no sale nunca la deshace. Un notificador con cola reintenta por su cuenta y
+    /// deja registrados los mails que no pudo entregar.
+    fn avisar(&self, solicitud: &SolicitudCompra, tickets: &[Ticket]) {
+        let Some(email) = &solicitud.email else {
+            return;
+        };
+        let mail = SolicitudMailJson::nuevo(
+            email.clone(),
+            solicitud.evento_id,
+            tickets.iter().map(|ticket| ticket.asiento_id).collect(),
+            tickets
+                .iter()
+                .map(|ticket| ticket.ticket_id.clone())
+                .collect(),
+        );
+        let _ = self.notificador.notificar(&mail);
     }
 
     /// Devuelve los asientos de un pedido cuyo cobro fue rechazado.

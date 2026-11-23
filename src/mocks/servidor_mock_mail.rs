@@ -8,17 +8,36 @@ use std::fs::{create_dir_all, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::Duration;
+
+/// Mensaje con el que se responde cuando el mock simula una falla del servicio.
+const MENSAJE_FALLA_SIMULADA: &str = "Falla simulada del servicio de mail";
+
+/// Estado que el log registra para un mail despachado.
+const ESTADO_ENVIADO: &str = "ENVIADO";
+
+/// Estado que el log registra para un mail que el mock rechazó.
+const ESTADO_ERROR: &str = "ERROR";
 
 /// Servidor independiente de mocking para la emisión y confirmación de mails con tickets.
+///
+/// Puede simular un servicio lento (`latencia_ms`) o con fallas (`forzar_error` y
+/// `fallar_primeros`), para probar cómo reacciona quien le manda los mails.
 pub struct ServidorMockMail {
     config: ConfiguracionMockMail,
+    /// Solicitudes de mail recibidas hasta ahora, compartido por todas las conexiones.
+    recibidas: Arc<Mutex<u64>>,
 }
 
 impl ServidorMockMail {
     /// Inicializa una nueva instancia del servidor mock de mails.
     pub fn nuevo(config: ConfiguracionMockMail) -> Self {
-        Self { config }
+        Self {
+            config,
+            recibidas: Arc::new(Mutex::new(0)),
+        }
     }
 
     /// Inicia el bucle de escucha del socket TCP.
@@ -35,13 +54,18 @@ impl ServidorMockMail {
             "[MOCK MAIL] Registrando despachos en {}",
             self.config.ruta_log
         );
+        println!(
+            "[MOCK MAIL] Latencia: {}ms | Forzar error: {} | Fallar primeros: {}",
+            self.config.latencia_ms, self.config.forzar_error, self.config.fallar_primeros
+        );
 
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
                     let config = self.config.clone();
+                    let recibidas = Arc::clone(&self.recibidas);
                     thread::spawn(move || {
-                        if let Err(e) = Self::atender_cliente(stream, config) {
+                        if let Err(e) = Self::atender_cliente(stream, config, recibidas) {
                             eprintln!("[MOCK MAIL] Error atendiendo conexión: {}", e);
                         }
                     });
@@ -55,9 +79,11 @@ impl ServidorMockMail {
         Ok(())
     }
 
+    /// Atiende una conexión: lee una solicitud por línea y responde cada una.
     fn atender_cliente(
         mut stream: TcpStream,
         config: ConfiguracionMockMail,
+        recibidas: Arc<Mutex<u64>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let stream_clone = stream.try_clone()?;
         let mut lector = BufReader::new(stream_clone);
@@ -77,26 +103,41 @@ impl ServidorMockMail {
                         "[MOCK MAIL] Formato JSON inválido recibido: '{}' (Error: {})",
                         linea_recibida, err
                     );
+                    let respuesta =
+                        RespuestaMailJson::fallido(format!("Solicitud inválida: {err}"));
+                    Self::responder(&mut stream, &respuesta)?;
                     linea.clear();
                     continue;
                 }
             };
 
+            // La decisión se toma al llegar, antes de dormir: "los primeros N" son los
+            // primeros en llegar, no los primeros en terminar de esperar.
+            let falla = Self::debe_fallar(&config, &recibidas);
+
+            if config.latencia_ms > 0 {
+                thread::sleep(Duration::from_millis(config.latencia_ms));
+            }
+
+            let estado = if falla { ESTADO_ERROR } else { ESTADO_ENVIADO };
             println!(
-                "[MOCK MAIL] Enviado a {} | Evento {} | Asientos {:?} | Tickets {:?}",
+                "[MOCK MAIL] {} | Destino {} | Evento {} | Asientos {:?} | Tickets {:?}",
+                estado,
                 solicitud.email_destino,
                 solicitud.evento_id,
                 solicitud.asientos,
                 solicitud.tickets_ids
             );
 
-            Self::registrar_log(&config.ruta_log, &solicitud);
+            // El log se escribe antes de responder: quien recibe la respuesta ya puede leerlo.
+            Self::registrar_log(&config.ruta_log, &solicitud, estado);
 
-            let respuesta = RespuestaMailJson::exitoso();
-            let mut respuesta_json = serde_json::to_string(&respuesta)?;
-            respuesta_json.push('\n');
-            stream.write_all(respuesta_json.as_bytes())?;
-            stream.flush()?;
+            let respuesta = if falla {
+                RespuestaMailJson::fallido(MENSAJE_FALLA_SIMULADA)
+            } else {
+                RespuestaMailJson::exitoso()
+            };
+            Self::responder(&mut stream, &respuesta)?;
 
             linea.clear();
         }
@@ -104,15 +145,48 @@ impl ServidorMockMail {
         Ok(())
     }
 
-    fn registrar_log(ruta_log: &str, solicitud: &SolicitudMailJson) {
+    /// Cuenta una solicitud más y dice si, según la configuración, tiene que fallar.
+    ///
+    /// Protege el contador de solicitudes recibidas, que comparten todas las conexiones.
+    /// Incrementar y comparar ocurren bajo el mismo lock: si fueran dos pasos, dos
+    /// conexiones podrían leer el mismo valor y hacer fallar más (o menos) de
+    /// `fallar_primeros` solicitudes. El lock se suelta al volver, antes de dormir o
+    /// escribir en el socket, y es el único que se toma: no hay deadlock posible.
+    ///
+    /// Si el lock está envenenado el contador ya no es confiable y se responde con error.
+    fn debe_fallar(config: &ConfiguracionMockMail, recibidas: &Mutex<u64>) -> bool {
+        match recibidas.lock() {
+            Ok(mut cantidad) => {
+                *cantidad = cantidad.saturating_add(1);
+                config.forzar_error || *cantidad <= config.fallar_primeros
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Serializa la respuesta como una línea JSON y la envía por el socket.
+    fn responder(
+        stream: &mut TcpStream,
+        respuesta: &RespuestaMailJson,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut respuesta_json = serde_json::to_string(respuesta)?;
+        respuesta_json.push('\n');
+        stream.write_all(respuesta_json.as_bytes())?;
+        stream.flush()?;
+        Ok(())
+    }
+
+    /// Agrega al log una línea con el mail y su estado (`ENVIADO` o `ERROR`).
+    fn registrar_log(ruta_log: &str, solicitud: &SolicitudMailJson, estado: &str) {
         if let Ok(mut archivo) = OpenOptions::new().create(true).append(true).open(ruta_log) {
             let _ = writeln!(
                 archivo,
-                "DESTINO: {} | EVENTO: {} | ASIENTOS: {:?} | TICKETS: {:?}",
+                "DESTINO: {} | EVENTO: {} | ASIENTOS: {:?} | TICKETS: {:?} | ESTADO: {}",
                 solicitud.email_destino,
                 solicitud.evento_id,
                 solicitud.asientos,
-                solicitud.tickets_ids
+                solicitud.tickets_ids,
+                estado
             );
         }
     }

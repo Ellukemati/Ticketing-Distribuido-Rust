@@ -4,11 +4,13 @@ use std::env;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tp_besteffort::cluster::EstadoCluster;
-use tp_besteffort::compra::GestorPagosTcp;
+use tp_besteffort::compra::{
+    ConfiguracionColaMail, GestorPagosTcp, NotificadorMailEnCola, NotificadorMailTcp,
+};
 use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::constantes::{
     EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
-    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA,
+    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO,
 };
 use tp_besteffort::dominio::{Evento, MotorReserva};
 use tp_besteffort::red::{
@@ -28,22 +30,56 @@ fn main() -> Result<(), String> {
     }
 }
 
-/// Construye la sesión del nodo y la configura para cobrar contra el procesador de pagos.
+/// Construye la sesión del nodo con sus cobros y sus avisos por mail.
 ///
-/// Con `--sin-pagos` las compras no se cobran y se confirman en el acto.
+/// Con `--sin-pagos` las compras no se cobran y se confirman en el acto. Con `--sin-mail`
+/// las compras confirmadas no mandan ningún mail.
 fn crear_sesion(config: &ConfigRed) -> Result<(Arc<SesionCliente>, String), String> {
-    let (sesion, descripcion) = crear_sesion_base(config)?;
+    let (sesion, cluster) = crear_sesion_base(config)?;
+    let (sesion, cobros) = con_cobros(sesion, config);
+    let (sesion, mails) = con_mails(sesion, config)?;
+    Ok((Arc::new(sesion), format!("{cluster}; {cobros}; {mails}")))
+}
+
+/// Configura el cobro de las compras y devuelve su descripción para el arranque.
+fn con_cobros(sesion: SesionCliente, config: &ConfigRed) -> (SesionCliente, String) {
     if !config.cobrar {
-        return Ok((Arc::new(sesion), format!("{descripcion}; sin cobros")));
+        return (sesion, String::from("sin cobros"));
     }
 
     let timeout = Duration::from_millis(config.timeout_cobro_ms);
     let pagos = GestorPagosTcp::nuevo(config.direccion_pagos.clone(), timeout);
     let descripcion = format!(
-        "{descripcion}; cobros en {} (timeout {} ms)",
+        "cobros en {} (timeout {} ms)",
         config.direccion_pagos, config.timeout_cobro_ms
     );
-    Ok((Arc::new(sesion.con_pagos(Arc::new(pagos))), descripcion))
+    (sesion.con_pagos(Arc::new(pagos)), descripcion)
+}
+
+/// Configura el aviso por mail y devuelve su descripción para el arranque.
+///
+/// El envío por TCP va envuelto en una cola con hilos propios, así que un servicio de mail
+/// lento o caído no frena a los workers que atienden a los clientes. Cada nodo registra sus
+/// mails no entregados en su propio archivo.
+fn con_mails(sesion: SesionCliente, config: &ConfigRed) -> Result<(SesionCliente, String), String> {
+    if !config.enviar_mails {
+        return Ok((sesion, String::from("sin mails")));
+    }
+
+    let timeout = Duration::from_millis(config.timeout_mail_ms);
+    let envio = NotificadorMailTcp::nuevo(config.direccion_mail.clone(), timeout);
+    let cola = NotificadorMailEnCola::nuevo(
+        Arc::new(envio),
+        ConfiguracionColaMail {
+            ruta_fallidos: format!("{PREFIJO_LOG_MAILS_FALLIDOS_NODO}{}.jsonl", config.id_nodo),
+            ..ConfiguracionColaMail::default()
+        },
+    )?;
+    let descripcion = format!(
+        "mails en {} (timeout {} ms)",
+        config.direccion_mail, config.timeout_mail_ms
+    );
+    Ok((sesion.con_notificador(Arc::new(cola)), descripcion))
 }
 
 /// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
