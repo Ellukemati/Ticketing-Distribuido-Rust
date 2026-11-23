@@ -1,6 +1,6 @@
 # Documentación del Proyecto
 
-Índice de la documentación del TP de Programación Concurrente (FIUBA 2026 2C) del equipo **BestEffort**.
+Índice de la documentación del TP.
 
 ## Diseño y Arquitectura (`docs/diseno/`)
 

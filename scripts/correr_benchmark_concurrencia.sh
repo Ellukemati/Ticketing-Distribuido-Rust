@@ -122,7 +122,7 @@ todo)
     HILOS="${HILOS:-1 4 16 64}"
     LLAMADAS="${LLAMADAS:-100 1000 100000}"
     preparar
-    csv="$(nuevo_csv "$RAIZ/docs/experimentos/datos")"
+    csv="$(nuevo_csv "$RAIZ/docs/experimentos/02_concurrencia")"
     combinaciones | medir "$csv"
     resumen="$(resumir "$csv")"
     echo "==> Datos crudos: $csv"
