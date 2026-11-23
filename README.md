@@ -140,7 +140,8 @@ cargo run --release --example equidad_mutex
 ```bash
 # Un cluster de 3 nodos, uno por terminal (config.ini). El líder se elige solo, por
 # Chang-Roberts: es el de mayor id vivo, el 3. Cada nodo guarda su WAL en data/nodo_N/ y se
-# recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch.
+# recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch
+# y --trazar, que muestra por consola cada petición que atiende (con su respuesta y su duración).
 cargo run --release --bin nodo_backend -- --id 1
 cargo run --release --bin nodo_backend -- --id 2
 cargo run --release --bin nodo_backend -- --id 3
@@ -159,7 +160,44 @@ La consulta es `{"tipo":"ConsultarAnalytics"}` por el mismo puerto de clientes (
 [`docs/diseno/02_especificacion_componentes_y_mocks.md`](docs/diseno/02_especificacion_componentes_y_mocks.md)).
 Los reportes impositivos que salen de las compras se generan con `reporte_batch`.
 
-### 6. Verificación de Calidad y Tests
+### 6. Demo en vivo
+
+`scripts/demo.sh` levanta los servicios simulados y un cluster de 3 nodos, y recorre las
+situaciones relevantes con una verificación en cada una: el camino feliz, todos queriendo comprar
+la misma entrada, una entrada usada varias veces, carga con 150 clientes simultáneos, fallas de
+pagos y de mail, la caída del líder, la recuperación del nodo caído desde su WAL y los reportes
+impositivos. Necesita `nc`, `bc` y `ss`, y libres los puertos del cluster y de los servicios.
+
+La cantidad de nodos y sus puertos salen del archivo de configuración (`config.ini` por defecto):
+la lista `nodos` de `[cluster]` y, por cada nodo, su sección `[nodo_N]` con `host`,
+`puerto_clientes` y `puerto_cluster`. Para otra topología alcanza con otro archivo; hay ejemplos
+de 2 y de 5 nodos en [`configs/`](configs/). El script solo levanta nodos en esta máquina.
+
+```bash
+./scripts/demo.sh                 # espera ENTER entre pasos, para comentar en vivo
+./scripts/demo.sh --auto          # sin pausas, para ensayar (unos 40 s)
+./scripts/demo.sh --sin-compilar  # reutiliza target/release
+./scripts/demo.sh --config configs/cluster_5_nodos.ini   # otra topología
+./scripts/demo.sh --config configs/cluster_5_nodos.ini --topologia   # solo muestra el cluster
+```
+
+Mientras corre, cada petición que atiende cualquier nodo aparece en la consola, en gris y con el
+prefijo `▸`: qué se pidió, qué se respondió y cuánto tardó. Se apaga con `--sin-peticiones`.
+
+Los escenarios de muchos clientes simultáneos los dispara `cliente_carga`, que también se usa solo:
+
+```bash
+cargo run --release --bin cliente_carga -- --escenario misma-entrada --clientes 100 --direccion 127.0.0.1:8084
+cargo run --release --bin cliente_carga -- --escenario ticket-repetido --clientes 100 --ticket EV1-S1-P1 --direccion 127.0.0.1:8084
+cargo run --release --bin cliente_carga -- --escenario compras-distintas --clientes 150 --asiento-inicial 30 --direccion 127.0.0.1:8084
+```
+
+Termina con código 0 si el resultado es consistente (a lo sumo un cliente logra lo que no se puede
+repetir, y ninguno queda sin respuesta) y 1 si no. En el paso del líder caído, la demo informa como
+limitación conocida que el nuevo líder no tiene las ventas del anterior, porque el WAL todavía no
+se replica entre nodos.
+
+### 7. Verificación de Calidad y Tests
 
 ```bash
 cargo test

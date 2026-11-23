@@ -1,0 +1,599 @@
+#!/usr/bin/env bash
+# Demo en vivo del sistema de ticketing.
+#
+# Levanta los servicios externos simulados (pagos y mail) y un cluster de 3 nodos, y recorre
+# las situaciones relevantes, cada una con su verificación:
+#
+#   1. Camino feliz: cartelera, sugerir, comprar, mail, cobro, molinete y analytics.
+#   2. Todos quieren comprar la misma entrada.
+#   3. Una misma entrada se intenta usar varias veces.
+#   4. Carga: muchos clientes comprando entradas distintas a la vez.
+#   5. Fallas de los servicios externos (pago rechazado y mail caído).
+#   6. Se cae el líder.
+#   7. El nodo caído se reinicia y se recupera desde su WAL.
+#   8. Reportes impositivos (diario y mensual).
+#
+# Uso:  ./scripts/demo.sh [--auto] [--sin-compilar] [--sin-peticiones] [--config ARCHIVO]
+#                         [--topologia] [--ayuda]
+#   (sin opciones)    espera ENTER entre pasos, para ir comentando en vivo
+#   --auto            corre todo seguido, sin pausas (sirve para ensayar)
+#   --sin-compilar    no recompila los binarios (usa target/release)
+#   --sin-peticiones  no muestra en vivo cada petición que atienden los nodos
+#   --config ARCHIVO  topología del cluster y puertos de los servicios (por defecto config.ini)
+#   --topologia       muestra el cluster que se levantaría y termina, sin arrancar nada
+#
+# Mientras corre, cada petición que atiende cualquier nodo aparece en la consola (en gris, con
+# el prefijo "▸"): qué se pidió, qué se respondió y cuánto tardó. La traza no frena a los nodos:
+# si llegan más peticiones de las que se pueden mostrar, se descartan y se avisa cuántas.
+#
+# La cantidad de nodos y sus puertos salen del archivo de configuración: la lista de [cluster]
+# y, por cada nodo, su sección [nodo_N] con host, puerto_clientes y puerto_cluster. Todos los
+# nodos se levantan en esta máquina. Hay ejemplos en configs/.
+#
+# Todo lo que escribe queda en target/demo/, que se borra al empezar: no toca data/. Solo si un
+# mail no se puede entregar, el nodo lo anota en logs/mails_fallidos_nodo_N.jsonl (ignorado
+# por git). Al terminar (o con Ctrl+C) se apagan todos los procesos que levantó.
+
+set -u
+
+RAIZ="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="$RAIZ/target/release"
+DEMO="$RAIZ/target/demo"
+CONFIG="$RAIZ/config.ini"
+AUTO=0
+COMPILAR=1
+PETICIONES=1
+SOLO_TOPOLOGIA=0
+cd "$RAIZ" || exit 1
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --auto) AUTO=1 ;;
+        --sin-compilar) COMPILAR=0 ;;
+        --sin-peticiones) PETICIONES=0 ;;
+        --topologia) SOLO_TOPOLOGIA=1 ;;
+        --config)
+            if [ $# -lt 2 ]; then echo "Falta el archivo luego de --config" >&2; exit 2; fi
+            CONFIG="$(cd "$(dirname "$2")" 2>/dev/null && pwd)/$(basename "$2")"
+            shift
+            ;;
+        --ayuda | -h)
+            # Muestra el comentario inicial del script, hasta la primera línea que no lo es.
+            awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
+            exit 0
+            ;;
+        *)
+            echo "Opción desconocida: $1 (usar --ayuda)" >&2
+            exit 2
+            ;;
+    esac
+    shift
+done
+
+# --- Presentación --------------------------------------------------------------------------
+
+if [ -t 1 ]; then
+    NEGRITA=$'\033[1m'; VERDE=$'\033[32m'; ROJO=$'\033[31m'
+    AMARILLO=$'\033[33m'; GRIS=$'\033[90m'; RESET=$'\033[0m'
+else
+    NEGRITA=""; VERDE=""; ROJO=""; AMARILLO=""; GRIS=""; RESET=""
+fi
+
+OKS=0
+MALOS=0
+AVISOS=0
+RESUMEN=()
+
+# Encabezado de un paso.
+titulo() {
+    echo
+    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+    echo "${NEGRITA}  $1${RESET}"
+    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+}
+
+# Explicación de lo que se está por mostrar.
+nota() { echo "${GRIS}$*${RESET}"; }
+
+# Muestra el comando que se va a ejecutar, como si se lo hubiera tipeado.
+cmd() { echo "${AMARILLO}\$ $*${RESET}"; }
+
+# Espera ENTER (salvo en modo --auto o si no hay terminal).
+pausa() {
+    if [ "$AUTO" -eq 0 ] && [ -t 0 ]; then
+        read -r -p "${GRIS}   [ENTER para continuar]${RESET} " _
+    fi
+}
+
+ok() { echo "${VERDE}  ✔ $*${RESET}"; OKS=$((OKS + 1)); RESUMEN+=("✔ $*"); }
+mal() { echo "${ROJO}  ✘ $*${RESET}"; MALOS=$((MALOS + 1)); RESUMEN+=("✘ $*"); }
+aviso() { echo "${AMARILLO}  ⚠ $*${RESET}"; AVISOS=$((AVISOS + 1)); RESUMEN+=("⚠ $*"); }
+
+# --- Procesos ------------------------------------------------------------------------------
+
+declare -A PID
+declare -A PUERTO_CLIENTES PUERTO_CONTROL
+IDS=()          # ids de los nodos, del mayor al menor
+PUERTO_PAGOS=9001
+PUERTO_MAIL=9002
+
+# Valor de `clave` en la sección `seccion` del archivo INI (vacío si no está).
+ini_valor() {
+    awk -v seccion="[$1]" -v clave="$2" '
+        { linea = $0; sub(/\r$/, "", linea) }
+        linea ~ /^[[:space:]]*\[/ { gsub(/[[:space:]]/, "", linea); dentro = (linea == seccion); next }
+        dentro && linea ~ /^[[:space:]]*[^#;[:space:]]/ {
+            posicion = index(linea, "=")
+            if (posicion == 0) next
+            nombre = substr(linea, 1, posicion - 1)
+            gsub(/[[:space:]]/, "", nombre)
+            if (nombre == clave) {
+                valor = substr(linea, posicion + 1)
+                sub(/^[[:space:]]+/, "", valor); sub(/[[:space:]]+$/, "", valor)
+                print valor
+                exit
+            }
+        }' "$3"
+}
+
+# Lee del archivo de configuración los nodos del cluster y los puertos de los servicios.
+cargar_topologia() {
+    if [ ! -f "$CONFIG" ]; then
+        echo "No existe el archivo de configuración: $CONFIG" >&2
+        exit 2
+    fi
+    local lista id host clientes control
+    lista="$(ini_valor cluster nodos "$CONFIG" | tr ',' ' ')"
+    if [ -z "${lista// /}" ]; then
+        echo "El archivo $CONFIG no define nodos en [cluster]." >&2
+        exit 2
+    fi
+    for id in $lista; do
+        case "$id" in
+            '' | *[!0-9]*) echo "Identificador de nodo inválido en [cluster]: '$id'" >&2; exit 2 ;;
+        esac
+        host="$(ini_valor "nodo_$id" host "$CONFIG")"
+        clientes="$(ini_valor "nodo_$id" puerto_clientes "$CONFIG")"
+        control="$(ini_valor "nodo_$id" puerto_cluster "$CONFIG")"
+        if [ -z "$host" ] || [ -z "$clientes" ] || [ -z "$control" ]; then
+            echo "Falta host, puerto_clientes o puerto_cluster en [nodo_$id] de $CONFIG." >&2
+            exit 2
+        fi
+        case "$host" in
+            127.0.0.1 | localhost) ;;
+            *) echo "La demo levanta todos los nodos en esta máquina: [nodo_$id] debe usar host 127.0.0.1." >&2; exit 2 ;;
+        esac
+        IDS+=("$id")
+        PUERTO_CLIENTES[$id]="$clientes"
+        PUERTO_CONTROL[$id]="$control"
+    done
+    mapfile -t IDS < <(printf '%s\n' "${IDS[@]}" | sort -rn)
+    PUERTO_PAGOS="$(ini_valor servidor_pagos puerto "$CONFIG")"; PUERTO_PAGOS="${PUERTO_PAGOS:-9001}"
+    PUERTO_MAIL="$(ini_valor servidor_mail puerto "$CONFIG")"; PUERTO_MAIL="${PUERTO_MAIL:-9002}"
+}
+
+# Muestra el cluster que se levantaría.
+mostrar_topologia() {
+    local id
+    echo "Archivo de configuración: $CONFIG"
+    echo "Cluster de ${#IDS[@]} nodo(s); el de mayor id (nodo ${IDS[0]}) es el líder inicial:"
+    for id in $(printf '%s\n' "${IDS[@]}" | sort -n); do
+        echo "  nodo $id: clientes en 127.0.0.1:${PUERTO_CLIENTES[$id]}, control en 127.0.0.1:${PUERTO_CONTROL[$id]}"
+    done
+    echo "Procesador de pagos simulado en el puerto $PUERTO_PAGOS y servicio de mail en el $PUERTO_MAIL."
+}
+
+puerto_del_nodo() { echo "${PUERTO_CLIENTES[$1]:-}"; }
+
+nodo_del_puerto() {
+    local id
+    for id in "${IDS[@]}"; do
+        [ "${PUERTO_CLIENTES[$id]}" = "$1" ] && { echo "$id"; return; }
+    done
+}
+
+# Puerto de un nodo que no es el líder `$1` (o el mismo líder si el cluster tiene un solo nodo).
+puerto_no_lider() {
+    local id
+    for id in "${IDS[@]}"; do
+        [ "${PUERTO_CLIENTES[$id]}" != "$1" ] && { echo "${PUERTO_CLIENTES[$id]}"; return; }
+    done
+    echo "$1"
+}
+
+# Apaga todo lo que levantó el script: lo que tiene registrado y, por las dudas, cualquier
+# otro proceso hijo suyo.
+limpiar() {
+    for pid in "${PID[@]:-}"; do
+        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+    done
+    pkill -f "[t]ail -q -n 0 -F $DEMO" 2>/dev/null
+    pkill -P $$ 2>/dev/null
+    wait 2>/dev/null
+}
+
+# Muestra en vivo, en gris, las peticiones que registran los nodos en sus logs.
+iniciar_visor_peticiones() {
+    [ "$PETICIONES" -eq 1 ] || return
+    (
+        tail -q -n 0 -F "$DEMO"/logs/nodo_*.log 2>/dev/null \
+            | grep --line-buffered '^\[petición\]' \
+            | sed -u "s/^\[petición\] /${GRIS}   ▸ /; s/\$/${RESET}/"
+    ) &
+    PID[visor]=$!
+}
+
+# Apaga los restos de una demo anterior que no pudo limpiar (por ejemplo, si se la mató con
+# kill -9 o se cerró la terminal): siguen ocupando los puertos y harían fallar la corrida.
+limpiar_restos_anteriores() {
+    local pids
+    pkill -f "[t]ail -q -n 0 -F $DEMO" 2>/dev/null
+    pids="$(pgrep -f "$BIN/(nodo_backend|mock_pagos|mock_mail)" | grep -vx "$$" || true)"
+    if [ -n "$pids" ]; then
+        echo "Se apagan procesos que quedaron de una demo anterior: $(echo "$pids" | tr '\n' ' ')"
+        # shellcheck disable=SC2086
+        kill $pids 2>/dev/null
+        sleep 1
+        # shellcheck disable=SC2086
+        kill -9 $pids 2>/dev/null
+    fi
+}
+trap limpiar EXIT
+trap 'echo; echo "Interrumpido."; exit 130' INT TERM
+
+iniciar_nodo() {
+    local id="$1"
+    "$BIN/nodo_backend" --config "$CONFIG" --id "$id" --dir-datos "$DEMO/datos" --trazar >"$DEMO/logs/nodo_$id.log" 2>&1 &
+    PID[nodo$id]=$!
+}
+
+iniciar_pagos() {
+    "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms 80 --log "$DEMO/logs/pagos.jsonl" "$@" >"$DEMO/logs/mock_pagos.out" 2>&1 &
+    PID[pagos]=$!
+}
+
+iniciar_mail() {
+    "$BIN/mock_mail" --puerto "$PUERTO_MAIL" --log "$DEMO/logs/mails.log" >"$DEMO/logs/mock_mail.out" 2>&1 &
+    PID[mail]=$!
+}
+
+detener() {
+    local clave="$1"
+    [ -n "${PID[$clave]:-}" ] && kill "${PID[$clave]}" 2>/dev/null
+    wait "${PID[$clave]:-}" 2>/dev/null
+    PID[$clave]=""
+}
+
+# --- Cliente mínimo ------------------------------------------------------------------------
+
+# Manda un mensaje JSON a un nodo y devuelve su respuesta.
+pedir() { printf '%s\n' "$2" | nc -q1 -w5 127.0.0.1 "$1" 2>/dev/null; }
+
+# Valor numérico de la primera aparición de una clave en un JSON (por la entrada estándar).
+numero_json() { grep -o "\"$1\":[0-9]*" | head -1 | cut -d: -f2; }
+
+# Puerto del nodo que hoy es líder, o nada si todavía no hay.
+puerto_lider() {
+    local id puerto
+    for id in "${IDS[@]}"; do
+        puerto="${PUERTO_CLIENTES[$id]}"
+        if pedir "$puerto" '{"tipo":"ConsultarEstado"}' | grep -q '"es_lider":true'; then
+            echo "$puerto"
+            return
+        fi
+    done
+}
+
+# Espera hasta `$1` segundos a que haya líder y lo devuelve; devuelve nada si no aparece.
+esperar_lider() {
+    local limite=$(($(date +%s) + $1)) puerto
+    while [ "$(date +%s)" -lt "$limite" ]; do
+        puerto="$(puerto_lider)"
+        if [ -n "$puerto" ]; then echo "$puerto"; return; fi
+        sleep 0.3
+    done
+}
+
+# Entradas vendidas del evento 1, según el nodo `$1`.
+vendidas() { pedir "$1" '{"tipo":"ConsultarAnalytics"}' | numero_json entradas_vendidas; }
+
+# Asientos libres del evento 1, según el nodo `$1`.
+libres() { pedir "$1" '{"tipo":"ListarEventos"}' | numero_json asientos_libres; }
+
+# Muestra y ejecuta una petición al nodo `$1`, y deja la respuesta en $RESPUESTA.
+mostrar_pedido() {
+    cmd "echo '$2' | nc -q1 127.0.0.1 $1"
+    RESPUESTA="$(pedir "$1" "$2")"
+    echo "$RESPUESTA"
+}
+
+# Corre el cliente de carga y evalúa su veredicto (código de salida 0 = consistente).
+correr_carga() {
+    local descripcion="$1"
+    shift
+    cmd "cliente_carga $*"
+    "$BIN/cliente_carga" "$@"
+    if [ $? -eq 0 ]; then ok "$descripcion"; else mal "$descripcion"; fi
+}
+
+# --- Pasos ---------------------------------------------------------------------------------
+
+preparar() {
+    titulo "PREPARACIÓN: servicios simulados y cluster de ${#IDS[@]} nodo(s)"
+    nota "Se levantan el procesador de pagos (con 80 ms de latencia), el servicio de mail y los"
+    nota "nodos backend. Cada nodo es un proceso independiente con su propio WAL en disco."
+    mostrar_topologia
+
+    if [ "$COMPILAR" -eq 1 ]; then
+        echo "Compilando (release)..."
+        (cd "$RAIZ" && cargo build --release --bins 2>&1 | tail -1)
+    fi
+    for binario in nodo_backend mock_pagos mock_mail cliente_carga cliente_analytics reporte_batch; do
+        if [ ! -x "$BIN/$binario" ]; then
+            echo "Falta $BIN/$binario: compilar con 'cargo build --release --bins'." >&2
+            exit 1
+        fi
+    done
+    limpiar_restos_anteriores
+    if command -v ss >/dev/null; then
+        local puertos=("$PUERTO_PAGOS" "$PUERTO_MAIL")
+        for id in "${IDS[@]}"; do puertos+=("${PUERTO_CLIENTES[$id]}" "${PUERTO_CONTROL[$id]}"); done
+        for puerto in "${puertos[@]}"; do
+            if ss -ltn "sport = :$puerto" | grep -q LISTEN; then
+                echo "El puerto $puerto ya está en uso: cerrar lo que lo ocupa y reintentar." >&2
+                exit 1
+            fi
+        done
+    fi
+
+    rm -rf "$DEMO"
+    mkdir -p "$DEMO/logs" "$DEMO/datos"
+    iniciar_pagos
+    iniciar_mail
+    for id in "${IDS[@]}"; do iniciar_nodo "$id"; done
+
+    iniciar_visor_peticiones
+    echo "Esperando la elección de líder..."
+    local lider
+    lider="$(esperar_lider 30)"
+    if [ -z "$lider" ]; then
+        mal "el cluster no eligió líder"
+        exit 1
+    fi
+    echo
+    for id in $(printf '%s\n' "${IDS[@]}" | sort -n); do
+        local puerto respuesta rol
+        puerto="$(puerto_del_nodo "$id")"
+        respuesta="$(pedir "$puerto" '{"tipo":"ConsultarEstado"}')"
+        if grep -q '"es_lider":true' <<<"$respuesta"; then rol="LÍDER"; else rol="réplica (redirige al líder)"; fi
+        echo "  nodo $id, clientes en 127.0.0.1:$puerto: $rol"
+    done
+    ok "cluster de ${#IDS[@]} nodo(s) levantado, líder en el puerto $lider (nodo $(nodo_del_puerto "$lider"))"
+    nota "Para mostrar los analytics en vivo en otra terminal:"
+    nota "  cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:$lider"
+}
+
+camino_feliz() {
+    titulo "1. CAMINO FELIZ"
+    local lider puerto_replica
+    lider="$(puerto_lider)"
+    puerto_replica="$(puerto_no_lider "$lider")"
+    if [ "$puerto_replica" != "$lider" ]; then
+        nota "Un cliente le habla a un nodo que NO es el líder: el nodo le dice quién lo es."
+        mostrar_pedido "$puerto_replica" '{"tipo":"ListarEventos"}'
+        pausa
+    fi
+
+    nota "El cliente va al líder. Cartelera: eventos y asientos disponibles en tiempo real."
+    mostrar_pedido "$lider" '{"tipo":"ListarEventos"}'
+    pausa
+
+    nota "Sugerir 3 asientos: el sistema propone un conjunto contiguo, sin reservar nada."
+    mostrar_pedido "$lider" '{"tipo":"SugerirAsientos","evento_id":1,"cantidad":3}'
+    pausa
+
+    nota "Comprar: reserva, cobra en el procesador de pagos, confirma y manda el mail."
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1,2,3],"cliente_id":7,"email":"hincha@fiuba.ar"}'
+    TICKET="$(grep -o '"tickets_ids":\["[^"]*"' <<<"$RESPUESTA" | sed 's/.*\["//; s/"//')"
+    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada (ticket $TICKET)"; else mal "la compra no se confirmó"; fi
+    sleep 1
+    nota "El cobro quedó registrado en el procesador de pagos y el mail, en el servicio de mail:"
+    cmd "tail -n 1 target/demo/logs/pagos.jsonl"; tail -n 1 "$DEMO/logs/pagos.jsonl"
+    cmd "tail -n 1 target/demo/logs/mails.log"; tail -n 1 "$DEMO/logs/mails.log"
+    pausa
+
+    nota "Molinete: se presenta el ticket. La primera vez pasa; la segunda se deniega."
+    mostrar_pedido "$lider" "{\"tipo\":\"ValidarIngreso\",\"evento_id\":1,\"ticket_id\":\"$TICKET\",\"molinete_id\":1}"
+    if grep -q '"permitido":true' <<<"$RESPUESTA"; then ok "primer ingreso permitido"; else mal "el primer ingreso no se permitió"; fi
+    mostrar_pedido "$lider" "{\"tipo\":\"ValidarIngreso\",\"evento_id\":1,\"ticket_id\":\"$TICKET\",\"molinete_id\":2}"
+    if grep -q '"permitido":false' <<<"$RESPUESTA"; then ok "segundo ingreso denegado"; else mal "el ticket entró dos veces"; fi
+    pausa
+
+    nota "Analytics en vivo: ventas e ingresos por evento, y contadores de cobros del nodo."
+    cmd "cliente_analytics --direccion 127.0.0.1:$lider --una-vez"
+    "$BIN/cliente_analytics" --direccion "127.0.0.1:$lider" --una-vez
+    pausa
+}
+
+misma_entrada() {
+    titulo "2. TODOS QUIEREN COMPRAR LA MISMA ENTRADA"
+    nota "100 clientes, a la vez y cada uno con su conexión, piden los mismos asientos (10, 11 y 12)."
+    nota "Apuntan a una réplica: siguen solos la redirección al líder. Solo uno puede comprar."
+    local lider antes despues
+    lider="$(puerto_lider)"
+    antes="$(vendidas "$lider")"
+    correr_carga "100 clientes por los mismos asientos: una sola compra, sin sobreventa" \
+        --escenario misma-entrada --clientes 100 --asientos 10,11,12 \
+        --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
+    despues="$(vendidas "$lider")"
+    nota "El inventario coincide: se vendieron exactamente 3 entradas más (no 300)."
+    if [ "$((despues - antes))" -eq 3 ]; then ok "entradas vendidas: $antes → $despues (+3)"; else mal "las entradas vendidas pasaron de $antes a $despues"; fi
+    pausa
+}
+
+ticket_repetido() {
+    titulo "3. UNA MISMA ENTRADA SE INTENTA USAR VARIAS VECES"
+    nota "Se compra una entrada y 100 molinetes presentan ese mismo ticket a la vez."
+    local lider ticket
+    lider="$(puerto_lider)"
+    pedir "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[20],"cliente_id":8}' >"$DEMO/compra_ticket.json"
+    ticket="$(grep -o '"tickets_ids":\["[^"]*"' "$DEMO/compra_ticket.json" | sed 's/.*\["//; s/"//')"
+    echo "Ticket comprado: $ticket"
+    correr_carga "100 molinetes con el mismo ticket: entra uno solo" \
+        --escenario ticket-repetido --clientes 100 --ticket "$ticket" \
+        --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
+    pausa
+}
+
+carga() {
+    titulo "4. CARGA: MUCHOS CLIENTES COMPRANDO ENTRADAS DISTINTAS"
+    nota "150 clientes simultáneos, cada uno con su asiento, con cobro real (80 ms) contra el mock."
+    local lider antes despues
+    lider="$(puerto_lider)"
+    antes="$(vendidas "$lider")"
+    correr_carga "150 compras simultáneas, todas confirmadas" \
+        --escenario compras-distintas --clientes 150 --asiento-inicial 30 \
+        --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
+    despues="$(vendidas "$lider")"
+    if [ "$((despues - antes))" -eq 150 ]; then ok "entradas vendidas: $antes → $despues (+150)"; else mal "las entradas vendidas pasaron de $antes a $despues"; fi
+    pausa
+}
+
+fallas_externas() {
+    titulo "5. FALLAS DE LOS SERVICIOS EXTERNOS"
+    local lider antes
+    lider="$(puerto_lider)"
+
+    nota "El procesador de pagos rechaza todos los cobros: la compra falla y NO queda nada retenido."
+    detener pagos
+    iniciar_pagos --forzar-rechazo
+    sleep 1
+    antes="$(libres "$lider")"
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[190],"cliente_id":9}'
+    if grep -q '"exito":false' <<<"$RESPUESTA" && grep -q 'rechazado' <<<"$RESPUESTA"; then ok "pago rechazado: la compra no se confirma"; else mal "no se rechazó la compra"; fi
+    if [ "$(libres "$lider")" = "$antes" ]; then ok "los asientos volvieron a estar libres ($antes libres)"; else mal "quedaron asientos retenidos"; fi
+    detener pagos
+    iniciar_pagos
+    sleep 1
+    pausa
+
+    nota "El servicio de mail se cae: la compra se confirma igual (el mail es un efecto posterior)."
+    detener mail
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[191],"cliente_id":10,"email":"hincha@fiuba.ar"}'
+    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada con el servicio de mail caído"; else mal "el mail caído rompió la compra"; fi
+    iniciar_mail
+    pausa
+}
+
+lider_caido() {
+    titulo "6. SE CAE EL LÍDER"
+    nota "Se mata al líder con kill -9 (sin avisar, sin cerrar nada). Los otros nodos lo detectan por"
+    nota "heartbeat, hacen una elección Chang-Roberts en anillo y eligen un nuevo líder."
+    if [ "${#IDS[@]}" -lt 2 ]; then
+        aviso "el cluster tiene un solo nodo: no hay otro que pueda ocupar el lugar del líder"
+        return
+    fi
+    local lider nodo inicio nuevo segundos
+    lider="$(puerto_lider)"
+    nodo="$(nodo_del_puerto "$lider")"
+    VENDIDAS_ANTES="$(vendidas "$lider")"
+    NODO_CAIDO="$nodo"
+    echo "Líder actual: nodo $nodo (puerto $lider), con $VENDIDAS_ANTES entradas vendidas."
+    pausa
+
+    cmd "kill -9 ${PID[nodo$nodo]}   # el proceso del nodo $nodo"
+    kill -9 "${PID[nodo$nodo]}" 2>/dev/null
+    wait "${PID[nodo$nodo]}" 2>/dev/null
+    PID[nodo$nodo]=""
+    inicio=$(date +%s.%N)
+    nuevo="$(esperar_lider 40)"
+    if [ -z "$nuevo" ]; then
+        mal "no se eligió un nuevo líder"
+        return
+    fi
+    segundos="$(echo "$(date +%s.%N) - $inicio" | bc)"
+    printf 'Nuevo líder: nodo %s (puerto %s), elegido en %.1f s.\n' "$(nodo_del_puerto "$nuevo")" "$nuevo" "$segundos"
+    ok "el cluster eligió un nuevo líder sin intervención (nodo $(nodo_del_puerto "$nuevo"))"
+    local otro="" id
+    for id in "${IDS[@]}"; do
+        puerto="${PUERTO_CLIENTES[$id]}"
+        [ "$puerto" != "$nuevo" ] && [ "$puerto" != "$lider" ] && otro="$puerto"
+    done
+    if [ -n "$otro" ]; then
+        nota "Los demás nodos ya redirigen al nuevo líder:"
+        mostrar_pedido "$otro" '{"tipo":"ListarEventos"}'
+        pausa
+    fi
+
+    nota "¿El nuevo líder tiene las ventas del anterior?"
+    local ahora
+    ahora="$(vendidas "$nuevo")"
+    echo "Entradas vendidas vistas por el nuevo líder: $ahora (antes de la caída: $VENDIDAS_ANTES)."
+    if [ "$ahora" = "$VENDIDAS_ANTES" ]; then
+        ok "las ventas se conservaron tras el failover"
+    else
+        aviso "LIMITACIÓN CONOCIDA: el nuevo líder no tiene las ventas del anterior ($ahora de $VENDIDAS_ANTES): falta replicar el WAL entre nodos"
+        nota "El WAL se escribe en disco en cada nodo, pero todavía no se copia a las réplicas. Por eso"
+        nota "no vendemos nada en este nodo: dejaría dos historias distintas del mismo evento."
+    fi
+    pausa
+}
+
+reinicio() {
+    titulo "7. EL NODO CAÍDO SE REINICIA Y SE RECUPERA DESDE SU WAL"
+    nota "Cada operación se escribió en disco antes de confirmarse. Al reiniciar, el nodo reconstruye"
+    nota "su estado completo reproduciendo ese archivo."
+    if [ -z "${NODO_CAIDO:-}" ]; then
+        aviso "no hubo ningún nodo caído que reiniciar"
+        return
+    fi
+    local nodo="$NODO_CAIDO"
+    cmd "nodo_backend --id $nodo"
+    iniciar_nodo "$nodo"
+    sleep 4
+    local lider ahora
+    echo "Línea de arranque del nodo $nodo:"
+    grep -o "WAL en [^;]*" "$DEMO/logs/nodo_$nodo.log" | sed "s#$DEMO/##"
+    lider="$(esperar_lider 30)"
+    ahora="$(vendidas "$lider")"
+    echo "Líder ahora: nodo $(nodo_del_puerto "$lider"). Entradas vendidas: $ahora (antes de la caída: ${VENDIDAS_ANTES:-?})."
+    if [ "$ahora" = "${VENDIDAS_ANTES:-}" ]; then ok "el nodo recuperó todas sus ventas desde el WAL"; else mal "el nodo reiniciado no recuperó sus ventas ($ahora de ${VENDIDAS_ANTES:-?})"; fi
+    pausa
+}
+
+reportes() {
+    titulo "8. REPORTES IMPOSITIVOS"
+    nota "Proceso diario: todas las ventas concretadas. Proceso mensual: operaciones con el"
+    nota "procesador de pagos agrupadas por su estado final."
+    cmd "reporte_batch --tipo diario --fecha $(date -u +%F) --dir target/demo/datos"
+    "$BIN/reporte_batch" --tipo diario --fecha "$(date -u +%F)" --dir "$DEMO/datos"
+    echo
+    cmd "reporte_batch --tipo mensual --periodo $(date -u +%Y-%m) --dir target/demo/datos"
+    "$BIN/reporte_batch" --tipo mensual --periodo "$(date -u +%Y-%m)" --dir "$DEMO/datos"
+}
+
+resumen_final() {
+    titulo "RESUMEN"
+    for linea in "${RESUMEN[@]}"; do echo "  $linea"; done
+    echo
+    echo "  Verificaciones correctas: $OKS | fallidas: $MALOS | limitaciones conocidas: $AVISOS"
+    [ "$MALOS" -eq 0 ]
+}
+
+cargar_topologia
+if [ "$SOLO_TOPOLOGIA" -eq 1 ]; then
+    mostrar_topologia
+    exit 0
+fi
+
+preparar
+pausa
+camino_feliz
+misma_entrada
+ticket_repetido
+carga
+fallas_externas
+lider_caido
+reinicio
+reportes
+resumen_final
