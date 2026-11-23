@@ -61,6 +61,18 @@ pub const RUTA_LOG_PAGOS_DEFAULT: &str = "logs/pagos_mes.jsonl";
 /// Ruta predeterminada del log de despachos de tickets digitales por correo.
 pub const RUTA_LOG_MAILS_DEFAULT: &str = "logs/mails_enviados.log";
 
+/// Directorio predeterminado para los archivos WAL y logs batch de persistencia.
+pub const DIR_DATOS_DEFAULT: &str = "data";
+
+/// Prefijo de los archivos de Sharded WAL por evento (`wal_evento_{id}.jsonl`).
+pub const PREFIJO_WAL_EVENTO: &str = "wal_evento_";
+
+/// Prefijo de los archivos de ventas concretadas para el batch diario (`ventas_YYYY_MM_DD.jsonl`).
+pub const PREFIJO_LOG_VENTAS: &str = "ventas_";
+
+/// Prefijo de los archivos de pagos para el batch mensual (`pagos_YYYY_MM.jsonl`).
+pub const PREFIJO_LOG_PAGOS: &str = "pagos_";
+
 /// Ruta de salida para los datos crudos del benchmark de protocolos en formato CSV.
 pub const RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV: &str =
     "docs/experimentos/01_protocolos/datos_crudos.csv";
