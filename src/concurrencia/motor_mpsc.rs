@@ -1,6 +1,6 @@
 //! Motor de reservas con un hilo dueño por evento y paso de mensajes por canales `mpsc`.
 //!
-//! Diseño en `docs/09_diseno_variantes_concurrencia.md`, sección 4.2.
+//! Diseño en `docs/10_diseno_variantes_concurrencia.md`, sección 4.2.
 
 use crate::concurrencia::comando_evento::ComandoEvento;
 use crate::concurrencia::estado_evento::EstadoEvento;

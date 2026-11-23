@@ -5,7 +5,7 @@
 //! - [`MotorMpsc`]: paso de mensajes, un hilo dueño por evento y canales `mpsc`.
 //! - [`ComandoEvento`]: los mensajes que recibe cada hilo dueño de [`MotorMpsc`].
 //!
-//! El diseño completo está en `docs/09_diseno_variantes_concurrencia.md`.
+//! El diseño completo está en `docs/10_diseno_variantes_concurrencia.md`.
 
 pub mod comando_evento;
 pub mod estado_evento;
