@@ -37,8 +37,14 @@ impl ResolutorHuerfanas {
         let mut resumen = ResumenFailover::default();
 
         for huerfana in huerfanas {
-            let cantidad = u64::try_from(huerfana.asientos.len()).unwrap_or(u64::MAX);
-            let monto = precio_por_asiento.saturating_mul(cantidad);
+            // Se cobra lo mismo que se había pedido; solo los registros anteriores al campo
+            // `monto` (que lo traen en cero) se calculan con el precio por asiento.
+            let monto = if huerfana.monto > 0 {
+                huerfana.monto
+            } else {
+                let cantidad = u64::try_from(huerfana.asientos.len()).unwrap_or(u64::MAX);
+                precio_por_asiento.saturating_mul(cantidad)
+            };
             let solicitud = SolicitudPagoJson::nuevo(
                 huerfana.transaccion_id.clone(),
                 huerfana.cliente_id,

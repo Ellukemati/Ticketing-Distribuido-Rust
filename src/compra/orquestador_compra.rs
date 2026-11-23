@@ -73,10 +73,12 @@ impl OrquestadorCompra {
         solicitud: &SolicitudCompra,
         ahora: u64,
     ) -> Result<ResultadoCompra, ErrorReserva> {
-        self.motor.reservar_asientos(
+        self.motor.reservar_asientos_de_cliente(
             solicitud.evento_id,
             &solicitud.asientos,
             solicitud.pedido,
+            solicitud.cliente_id,
+            solicitud.monto,
             ahora,
         )?;
 

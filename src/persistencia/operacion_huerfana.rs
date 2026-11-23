@@ -22,6 +22,9 @@ pub struct OperacionHuerfana {
     pub pedido_id: PedidoId,
     /// Identificador del cliente que inició la compra.
     pub cliente_id: u32,
+    /// Importe que se le cobra al cliente (cero si el registro es anterior a este campo).
+    #[serde(default)]
+    pub monto: u64,
     /// Asientos retenidos por la reserva en vuelo.
     pub asientos: Vec<u32>,
     /// Instante Unix (ms) de vencimiento de la reserva temporal.

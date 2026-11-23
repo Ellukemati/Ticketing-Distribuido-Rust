@@ -161,11 +161,25 @@ impl MotorReserva for MotorConWal {
         self.motor.sugerir_asientos(evento_id, cantidad, ahora)
     }
 
+    /// Una reserva sin datos del comprador se registra con cliente y monto en cero.
     fn reservar_asientos(
         &self,
         evento_id: u32,
         asientos: &[u32],
         pedido: PedidoId,
+        ahora: u64,
+    ) -> Result<ResultadoReserva, ErrorReserva> {
+        self.reservar_asientos_de_cliente(evento_id, asientos, pedido, 0, 0, ahora)
+    }
+
+    /// Reserva y escribe en el WAL, junto con la reserva, el cliente y el monto de la compra.
+    fn reservar_asientos_de_cliente(
+        &self,
+        evento_id: u32,
+        asientos: &[u32],
+        pedido: PedidoId,
+        cliente_id: u32,
+        monto: u64,
         ahora: u64,
     ) -> Result<ResultadoReserva, ErrorReserva> {
         let estado_ev = self.estado_de_evento(evento_id)?;
@@ -185,7 +199,8 @@ impl MotorReserva for MotorConWal {
         Self::purgar_desalojados(&mut activas, pedido, &resultado.asientos);
 
         let tipo = TipoOperacionWal::ReservaTemporal {
-            cliente_id: 0,
+            cliente_id,
+            monto,
             asientos: resultado.asientos.clone(),
             expira_ts: resultado.vence,
         };

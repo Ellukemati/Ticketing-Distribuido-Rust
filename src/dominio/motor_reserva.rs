@@ -38,6 +38,9 @@ pub trait MotorReserva: Send + Sync {
     /// Reserva de forma atómica (todo o nada) los asientos para el `pedido`.
     ///
     /// Es idempotente por `pedido`: repetir la misma solicitud devuelve el mismo resultado.
+    ///
+    /// No informa quién compra ni cuánto paga; para eso está
+    /// [`reservar_asientos_de_cliente`](MotorReserva::reservar_asientos_de_cliente).
     fn reservar_asientos(
         &self,
         evento_id: u32,
@@ -45,6 +48,24 @@ pub trait MotorReserva: Send + Sync {
         pedido: PedidoId,
         ahora: u64,
     ) -> Result<ResultadoReserva, ErrorReserva>;
+
+    /// Igual que [`reservar_asientos`](MotorReserva::reservar_asientos), e informa el `cliente_id`
+    /// que compra y el `monto` que se le cobra.
+    ///
+    /// Los motores que solo administran asientos no necesitan esos datos, así que por defecto
+    /// los ignoran. Quien los guarda (el motor con WAL) los sobreescribe, para que una
+    /// recuperación tras una caída sepa a quién y cuánto cobrar.
+    fn reservar_asientos_de_cliente(
+        &self,
+        evento_id: u32,
+        asientos: &[u32],
+        pedido: PedidoId,
+        _cliente_id: u32,
+        _monto: u64,
+        ahora: u64,
+    ) -> Result<ResultadoReserva, ErrorReserva> {
+        self.reservar_asientos(evento_id, asientos, pedido, ahora)
+    }
 
     /// Confirma la compra del `pedido` y emite un ticket por asiento.
     ///
