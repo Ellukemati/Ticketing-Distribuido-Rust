@@ -17,11 +17,13 @@ use std::collections::HashMap;
 /// Un [`Evento`] junto con sus tickets emitidos, indexados por `ticket_id`.
 ///
 /// Los tickets viven acá porque `validar_ingreso` ya conoce el evento: así ninguna operación
-/// necesita más de un lock.
+/// necesita más de un lock. También lleva la cuenta de los tickets ya usados, para informar
+/// cuántas personas ingresaron sin recorrer todos los tickets.
 #[derive(Debug, Clone)]
 pub struct EstadoEvento {
     evento: Evento,
     tickets: HashMap<String, Ticket>,
+    ingresados: usize,
 }
 
 impl EstadoEvento {
@@ -30,6 +32,7 @@ impl EstadoEvento {
         Self {
             evento,
             tickets: HashMap::new(),
+            ingresados: 0,
         }
     }
 
@@ -42,7 +45,7 @@ impl EstadoEvento {
     ///
     /// Ver [`Evento::resumen`].
     pub fn resumen(&self, ahora: u64) -> ResumenEvento {
-        self.evento.resumen(ahora)
+        self.evento.resumen(ahora, self.ingresados)
     }
 
     /// Propone `cantidad` asientos libres, idealmente contiguos, sin reservarlos.
@@ -103,12 +106,14 @@ impl EstadoEvento {
 
     /// Consume el ticket si existe y no se usó. Devuelve `false` si no existe o ya se usó.
     ///
-    /// La comprobación y el marcado son una sola operación sobre `&mut self`, así que con
-    /// exclusión mutua dos molinetes nunca pueden aceptar el mismo ticket.
+    /// La comprobación, el marcado y la cuenta de ingresados son una sola operación sobre
+    /// `&mut self`, así que con exclusión mutua dos molinetes nunca pueden aceptar el mismo
+    /// ticket y la cuenta siempre coincide con los tickets usados.
     pub fn validar_ingreso(&mut self, ticket_id: &str) -> bool {
         match self.tickets.get_mut(ticket_id) {
             Some(ticket) if !ticket.usado => {
                 ticket.usado = true;
+                self.ingresados += 1;
                 true
             }
             _ => false,

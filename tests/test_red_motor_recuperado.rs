@@ -90,6 +90,15 @@ fn tras_una_caida_se_recuperan_ventas_ingresos_reservas_y_numeracion() {
     assert_eq!(despues.huerfanas[0].pedido_id, 3);
     assert_eq!(despues.huerfanas[0].asientos, vec![4, 5]);
     assert_eq!(conteo(motor.as_ref(), AHORA), (6, 2, 2));
+    // El ingreso ya registrado también se recupera (se vuelve a contar al reproducir el WAL).
+    let ingresados = motor
+        .listar_eventos(AHORA)
+        .expect("listar")
+        .into_iter()
+        .find(|r| r.evento_id == EVENTO)
+        .expect("el evento está en el catálogo")
+        .ingresados;
+    assert_eq!(ingresados, 1);
 
     // El ticket que ya entró no vuelve a entrar; el que no entró todavía, sí.
     assert_eq!(

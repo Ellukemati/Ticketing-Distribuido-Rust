@@ -59,10 +59,18 @@ impl MotorReservaMock {
 
 impl MotorReserva for MotorReservaMock {
     fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
+        // Mismo orden de locks que `confirmar_reserva`: primero `eventos`, después los tickets.
         let eventos = self.eventos.read()?;
+        let tickets = self.tickets_emitidos.read()?;
         let mut resumenes: Vec<ResumenEvento> = eventos
             .values()
-            .map(|evento| evento.resumen(ahora))
+            .map(|evento| {
+                let ingresados = tickets
+                    .values()
+                    .filter(|t| t.evento_id == evento.id() && t.usado)
+                    .count();
+                evento.resumen(ahora, ingresados)
+            })
             .collect();
         resumenes.sort_unstable_by_key(|resumen| resumen.evento_id);
         Ok(resumenes)

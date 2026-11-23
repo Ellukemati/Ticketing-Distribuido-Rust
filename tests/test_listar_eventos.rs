@@ -51,6 +51,7 @@ fn resumen_nuevo(id: u32, nombre: &str, total: usize) -> ResumenEvento {
         libres: total,
         reservados: 0,
         vendidos: 0,
+        ingresados: 0,
     }
 }
 

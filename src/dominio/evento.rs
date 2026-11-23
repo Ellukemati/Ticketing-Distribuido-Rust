@@ -99,7 +99,10 @@ impl Evento {
     ///
     /// Recorre los asientos una sola vez (ver [`Evento::contar_por_estado`]), así que el
     /// resumen es una foto consistente: `libres + reservados + vendidos == total`.
-    pub fn resumen(&self, ahora: u64) -> ResumenEvento {
+    ///
+    /// `ingresados` es la cantidad de entradas ya usadas en un molinete. El evento no la
+    /// conoce (los tickets no viven acá), así que la aporta quien los administra.
+    pub fn resumen(&self, ahora: u64, ingresados: usize) -> ResumenEvento {
         let (libres, reservados, vendidos) = self.contar_por_estado(ahora);
         ResumenEvento {
             evento_id: self.id,
@@ -108,6 +111,7 @@ impl Evento {
             libres,
             reservados,
             vendidos,
+            ingresados,
         }
     }
 

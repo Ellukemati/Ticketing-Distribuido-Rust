@@ -1,6 +1,6 @@
 //! Resumen de la disponibilidad de un evento en un instante.
 
-/// Cartelera de un evento: su nombre y cuántos asientos hay en cada estado.
+/// Estado de un evento: su nombre, cuántos asientos hay en cada estado y cuántos ya ingresaron.
 ///
 /// Es una foto de un único evento tomada de forma consistente (con su lock o desde su hilo
 /// dueño): `libres + reservados + vendidos == total`. Entre dos resúmenes de eventos
@@ -19,4 +19,6 @@ pub struct ResumenEvento {
     pub reservados: usize,
     /// Asientos vendidos.
     pub vendidos: usize,
+    /// Entradas vendidas que ya entraron al estadio por un molinete.
+    pub ingresados: usize,
 }

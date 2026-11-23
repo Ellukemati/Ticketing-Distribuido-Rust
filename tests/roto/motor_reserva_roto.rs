@@ -101,11 +101,17 @@ impl MotorReservaRoto {
 
 impl MotorReserva for MotorReservaRoto {
     fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
-        let mut resumenes: Vec<ResumenEvento> = self
-            .eventos
-            .read()?
+        let eventos = self.eventos.read()?;
+        let tickets = self.tickets.read()?;
+        let mut resumenes: Vec<ResumenEvento> = eventos
             .values()
-            .map(|evento| evento.resumen(ahora))
+            .map(|evento| {
+                let ingresados = tickets
+                    .values()
+                    .filter(|t| t.evento_id == evento.id() && t.usado)
+                    .count();
+                evento.resumen(ahora, ingresados)
+            })
             .collect();
         resumenes.sort_unstable_by_key(|resumen| resumen.evento_id);
         Ok(resumenes)
