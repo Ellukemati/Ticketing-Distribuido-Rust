@@ -239,8 +239,11 @@ El servidor usa **`MotorMutex`**, que es lo que ya arma `nodo_backend`.
 - Gana en throughput (de 4 a casi 50 veces según el caso), en latencia típica, en CPU
   por llamada (hasta 50 veces menos) y en simplicidad del código (3 veces menos).
 - Pierde solo en la cola de latencia, y solo cuando un único evento es disputado
-  por más hilos que CPUs. El servidor en modo pool limita sus workers (16 por
-  defecto), y los cobros lentos acotan aún más esa disputa.
+  por más hilos que CPUs. Esta decisión se tomó cuando el servidor tenía un modo con
+  un pool de 16 workers, que acotaba esa disputa; hoy ese modo no existe y el
+  servidor atiende cada petición en un hilo bloqueante de Tokio (hasta 512 por
+  defecto), así que la disputa por un evento no tiene ese tope. Los cobros lentos
+  siguen acotándola, porque la petición espera el cobro lejos del lock del motor.
 - `MotorMpsc` se conserva en el repositorio como prototipo evaluado, la versión
   con `std` del modelo de actores.
 

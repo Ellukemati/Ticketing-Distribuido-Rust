@@ -135,19 +135,25 @@ es equitativo), hay una demostración de un segundo por caso:
 cargo run --release --example equidad_mutex
 ```
 
-### 5. Nodo backend y analytics en vivo
+### 5. Nodo backend, cluster y analytics en vivo
 
 ```bash
-# Líder del cluster de config.ini (nodo 3). Guarda el WAL en data/nodo_3/ y se recupera
-# solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch.
-cargo run --bin nodo_backend -- --id 3
+# Un cluster de 3 nodos, uno por terminal (config.ini). El líder se elige solo, por
+# Chang-Roberts: es el de mayor id vivo, el 3. Cada nodo guarda su WAL en data/nodo_N/ y se
+# recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch.
+cargo run --release --bin nodo_backend -- --id 1
+cargo run --release --bin nodo_backend -- --id 2
+cargo run --release --bin nodo_backend -- --id 3
 
 # Terminal de analytics: consulta cada segundo y muestra ventas e ingresos de cada evento.
-# Si se apunta a una réplica, sigue solo la redirección al líder.
-cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084
-cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084 --intervalo-ms 500
-cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084 --una-vez
+# Se la puede apuntar a cualquier nodo: si no es el líder, sigue sola la redirección.
+cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084
+cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084 --intervalo-ms 500
+cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084 --una-vez
 ```
+
+Puertos de clientes: 8080 (nodo 1), 8082 (nodo 2) y 8084 (nodo 3). Un nodo que no es líder
+contesta `NoSoyLider` con la dirección del líder, o sin dirección si todavía no hay uno elegido.
 
 La consulta es `{"tipo":"ConsultarAnalytics"}` por el mismo puerto de clientes (formato en
 [`docs/diseno/02_especificacion_componentes_y_mocks.md`](docs/diseno/02_especificacion_componentes_y_mocks.md)).
