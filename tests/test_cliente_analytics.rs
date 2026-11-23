@@ -3,7 +3,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
+use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::Duration;
 use tp_besteffort::cluster::nodo_par::NodoPar;
@@ -14,7 +14,7 @@ use tp_besteffort::protocolo::{
     AnalyticsResponseJson, ComprasAnalyticsJson, EventoAnalyticsJson, IngresoRequestJson,
     ReservarRequestJson, RespuestaServidor, SolicitudCliente,
 };
-use tp_besteffort::red::{ClienteAnalytics, ServidorTcpPool, SesionCliente};
+use tp_besteffort::red::{ClienteAnalytics, ServidorTcpAsync, SesionCliente};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -23,15 +23,47 @@ fn motor() -> Arc<dyn MotorReserva> {
     Arc::new(MotorMutex::nuevo(vec![evento]))
 }
 
-/// Levanta un servidor con la sesión dada y devuelve su dirección.
+/// Levanta un servidor asíncrono con la sesión dada y devuelve su dirección.
+///
+/// El servidor corre en un hilo propio con su runtime de Tokio, hasta que termina el proceso
+/// de pruebas: los tests son síncronos, como el cliente que se prueba.
 fn servir(sesion: SesionCliente) -> SocketAddr {
-    let servidor =
-        ServidorTcpPool::nuevo("127.0.0.1:0", 2, Arc::new(sesion)).expect("crear el servidor");
-    let direccion = servidor.direccion_local().expect("dirección local");
+    servir_compartida(Arc::new(sesion))
+}
+
+/// Igual que [`servir`], para una sesión que el test también usa por su lado.
+fn servir_compartida(sesion: Arc<SesionCliente>) -> SocketAddr {
+    let (direccion, recibir) = mpsc::channel();
     thread::spawn(move || {
-        let _ = servidor.servir();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_io()
+            .build()
+            .expect("crear el runtime");
+        runtime.block_on(async move {
+            let servidor = ServidorTcpAsync::nuevo("127.0.0.1:0", sesion)
+                .await
+                .expect("crear el servidor");
+            let local = servidor.direccion_local().expect("dirección local");
+            direccion.send(local).expect("avisar la dirección");
+            let _ = servidor.servir().await;
+        });
     });
-    direccion
+    recibir.recv().expect("dirección del servidor")
+}
+
+/// Estado de cluster de un nodo `id_propio` que conoce (o no) a su líder, el nodo 3.
+///
+/// El líder, si se indica, atiende clientes en `puerto_lider`.
+fn estado_de_replica(puerto_lider: Option<u16>) -> Arc<RwLock<EstadoCluster>> {
+    let nodos = [
+        NodoPar::nuevo(1, "127.0.0.1", 1, 0),
+        NodoPar::nuevo(3, "127.0.0.1", puerto_lider.unwrap_or(3), 0),
+    ];
+    let mut estado = EstadoCluster::nuevo(1, &nodos).expect("cluster");
+    if puerto_lider.is_some() {
+        assert!(estado.aplicar_coordinador(1, 3));
+    }
+    Arc::new(RwLock::new(estado))
 }
 
 /// Dirección en la que no escucha nadie.
@@ -85,11 +117,7 @@ fn consulta_las_metricas_actuales_del_nodo() {
 #[test]
 fn cada_consulta_ve_lo_que_paso_desde_la_anterior() {
     let sesion = Arc::new(SesionCliente::nuevo(motor()));
-    let servidor = ServidorTcpPool::nuevo("127.0.0.1:0", 2, Arc::clone(&sesion)).expect("servidor");
-    let direccion = servidor.direccion_local().expect("dirección local");
-    thread::spawn(move || {
-        let _ = servidor.servir();
-    });
+    let direccion = servir_compartida(Arc::clone(&sesion));
     let mut cliente = ClienteAnalytics::nuevo(direccion.to_string(), TIMEOUT);
 
     let antes = cliente.consultar().expect("primera consulta");
@@ -104,21 +132,25 @@ fn cada_consulta_ve_lo_que_paso_desde_la_anterior() {
 #[test]
 fn una_replica_redirige_y_el_cliente_se_queda_con_la_direccion_del_lider() {
     let lider = servir(SesionCliente::nuevo(motor()));
-    let nodos = [
-        NodoPar::nuevo(1, "127.0.0.1", 1, 0),
-        NodoPar::nuevo(3, "127.0.0.1", lider.port(), 0),
-    ];
-    let estado = EstadoCluster::nuevo_estatico(1, &nodos).expect("cluster");
-    let replica = servir(SesionCliente::con_cluster(
-        motor(),
-        Arc::new(RwLock::new(estado)),
-    ));
+    let estado = estado_de_replica(Some(lider.port()));
+    let replica = servir(SesionCliente::nuevo(motor()).con_cluster(estado));
     let mut cliente = ClienteAnalytics::nuevo(replica.to_string(), TIMEOUT);
 
     let analytics = cliente.consultar().expect("consulta con redirección");
 
     assert_eq!(analytics.eventos.len(), 1);
     assert_eq!(cliente.direccion(), lider.to_string());
+}
+
+#[test]
+fn una_replica_sin_lider_conocido_da_un_error_claro_y_no_cambia_de_direccion() {
+    let replica = servir(SesionCliente::nuevo(motor()).con_cluster(estado_de_replica(None)));
+    let mut cliente = ClienteAnalytics::nuevo(replica.to_string(), TIMEOUT);
+
+    let error = cliente.consultar().expect_err("todavía no hay líder");
+
+    assert!(error.contains("todavía no conoce al líder"), "{error}");
+    assert_eq!(cliente.direccion(), replica.to_string());
 }
 
 #[test]
@@ -156,7 +188,7 @@ fn una_redireccion_en_bucle_se_corta() {
             let mut escritor = conexion.try_clone().expect("clonar");
             let mut linea = String::new();
             let _ = BufReader::new(conexion).read_line(&mut linea);
-            let respuesta = RespuestaServidor::no_soy_lider(3, direccion.to_string());
+            let respuesta = RespuestaServidor::no_soy_lider(Some(3), Some(direccion.to_string()));
             let json = serde_json::to_string(&respuesta).expect("serializar");
             let _ = writeln!(escritor, "{json}");
         }

@@ -15,16 +15,20 @@ use crate::protocolo::{
     IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson, ReservarResponseJson,
     RespuestaServidor, SolicitudCliente, SugerirResponseJson,
 };
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
 ///
 /// Sugerir asientos y validar ingresos van directo al motor. Una compra pasa por el
-/// [`OrquestadorCompra`], que reserva, cobra, confirma o libera y avisa por mail. El pedido que exige
-/// el motor lo numera la sesión. El tiempo (`ahora`) se mide en milisegundos desde la época
-/// Unix, un origen común a todos los nodos y que sigue valiendo después de un reinicio, así
-/// los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
+/// [`OrquestadorCompra`], que reserva, cobra, confirma o libera y avisa por mail. El pedido
+/// que exige el motor lo numera la sesión. El tiempo (`ahora`) se mide en milisegundos desde
+/// la época Unix, un origen común a todos los nodos y que sigue valiendo después de un
+/// reinicio, así los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
+///
+/// Vinculada a un cluster (ver [`con_cluster`](Self::con_cluster)), la sesión solo
+/// procesa peticiones mientras el nodo local es líder; si no, responde
+/// [`RespuestaServidor::NoSoyLider`] con la dirección del líder conocido.
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
     pagos: Arc<dyn GestorPagos>,
@@ -134,15 +138,32 @@ impl SesionCliente {
         )
     }
 
-    /// Crea una sesión que acepta solicitudes solo cuando el estado de cluster local es líder.
-    pub fn con_cluster(
-        motor: Arc<dyn MotorReserva>,
-        estado_cluster: Arc<RwLock<EstadoCluster>>,
-    ) -> Self {
-        Self {
-            estado_cluster: Some(estado_cluster),
-            ..Self::nuevo(motor)
+    /// Vincula la sesión a la copia del estado del cluster que publica
+    /// [`NodoControl`](crate::cluster::NodoControl), para que solo el líder procese
+    /// peticiones.
+    pub fn con_cluster(mut self, estado: Arc<RwLock<EstadoCluster>>) -> Self {
+        self.estado_cluster = Some(estado);
+        self
+    }
+
+    /// Devuelve la redirección al líder si la sesión está en un cluster y el nodo
+    /// local no es líder.
+    ///
+    /// El lock de lectura se suelta antes de devolver: si el rol cambia mientras se
+    /// ejecuta la petición, esta termina sobre el motor local.
+    fn redireccion(&self) -> Option<RespuestaServidor> {
+        let estado = self
+            .estado_cluster
+            .as_ref()?
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        if estado.es_lider() {
+            return None;
         }
+        Some(RespuestaServidor::no_soy_lider(
+            estado.lider,
+            estado.direccion_clientes_lider(),
+        ))
     }
 
     /// Asigna el siguiente identificador de pedido, único dentro de la sesión.
@@ -213,28 +234,11 @@ impl SesionCliente {
         }
     }
 
-    /// Ejecuta una solicitud ya deserializada contra el motor de reservas.
+    /// Ejecuta una solicitud ya deserializada contra el motor de reservas, o responde
+    /// la redirección al líder si el nodo pertenece a un cluster y no es líder.
     pub fn procesar_solicitud(&self, solicitud: SolicitudCliente) -> RespuestaServidor {
-        // Modularizar el codigo para manejar el estado del cluster en otra funcion aparte.
-        if let Some(estado_compartido) = &self.estado_cluster {
-            let redireccion = {
-                let estado = match estado_compartido.read() {
-                    Ok(estado) => estado,
-                    Err(_) => {
-                        return RespuestaServidor::error(
-                            "El estado compartido del cluster se encuentra envenenado",
-                        );
-                    }
-                };
-                if estado.es_lider() {
-                    None
-                } else {
-                    Some((estado.lider.id, estado.lider.direccion_clientes()))
-                }
-            };
-            if let Some((lider_id, direccion)) = redireccion {
-                return RespuestaServidor::no_soy_lider(lider_id, direccion);
-            }
+        if let Some(redireccion) = self.redireccion() {
+            return redireccion;
         }
 
         match solicitud {

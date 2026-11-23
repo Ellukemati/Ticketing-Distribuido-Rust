@@ -1,6 +1,7 @@
 //! Pruebas del despacho entre una línea NDJSON y el motor de reservas.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
+use tp_besteffort::cluster::{EstadoCluster, NodoPar};
 use tp_besteffort::dominio::MotorReservaMock;
 use tp_besteffort::protocolo::RespuestaServidor;
 use tp_besteffort::red::SesionCliente;
@@ -111,5 +112,67 @@ fn test_sesion_devuelve_error_para_json_invalido_y_error_del_motor() {
     assert_eq!(
         evento_inexistente,
         RespuestaServidor::error("El evento #99 no existe")
+    );
+}
+
+const SUGERIR: &str = r#"{"tipo":"SugerirAsientos","evento_id":1,"cantidad":2}"#;
+const RESERVAR: &str =
+    r#"{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1],"cliente_id":42}"#;
+
+/// Estado de cluster de tres nodos visto desde `id_propio`, con el líder anunciado
+/// en la ronda 1 si se indica.
+fn estado_cluster(id_propio: u32, lider: Option<u32>) -> Arc<RwLock<EstadoCluster>> {
+    let nodos = vec![
+        NodoPar::nuevo(1, "127.0.0.1", 8080, 8081),
+        NodoPar::nuevo(2, "127.0.0.1", 8082, 8083),
+        NodoPar::nuevo(3, "127.0.0.1", 8084, 8085),
+    ];
+    let mut estado = EstadoCluster::nuevo(id_propio, &nodos).expect("Crear estado");
+    if let Some(lider) = lider {
+        assert!(estado.aplicar_coordinador(1, lider));
+    }
+    Arc::new(RwLock::new(estado))
+}
+
+#[test]
+fn test_seguidor_redirige_al_lider_sin_tocar_el_motor() {
+    let estado = estado_cluster(1, Some(3));
+    let sesion = nueva_sesion().con_cluster(Arc::clone(&estado));
+
+    let esperado = RespuestaServidor::no_soy_lider(Some(3), Some("127.0.0.1:8084".into()));
+    assert_eq!(procesar(&sesion, SUGERIR), esperado);
+    assert_eq!(procesar(&sesion, RESERVAR), esperado);
+
+    assert!(estado.write().expect("Lock").aplicar_coordinador(2, 1));
+    assert!(matches!(
+        procesar(&sesion, RESERVAR),
+        RespuestaServidor::ResultadoReserva(respuesta) if respuesta.exito
+    ));
+}
+
+#[test]
+fn test_seguidor_sin_lider_conocido_redirige_sin_destino() {
+    let sesion = nueva_sesion().con_cluster(estado_cluster(1, None));
+    assert_eq!(
+        procesar(&sesion, SUGERIR),
+        RespuestaServidor::no_soy_lider(None, None)
+    );
+}
+
+#[test]
+fn test_lider_procesa_las_peticiones() {
+    let sesion = nueva_sesion().con_cluster(estado_cluster(3, Some(3)));
+    assert!(matches!(
+        procesar(&sesion, SUGERIR),
+        RespuestaServidor::AsientosSugeridos(_)
+    ));
+}
+
+#[test]
+fn test_no_soy_lider_se_serializa_con_tipo_y_campos_planos() {
+    let sesion = nueva_sesion().con_cluster(estado_cluster(1, Some(3)));
+    assert_eq!(
+        sesion.procesar_linea(SUGERIR),
+        r#"{"tipo":"NoSoyLider","lider_id":3,"direccion":"127.0.0.1:8084"}"#
     );
 }

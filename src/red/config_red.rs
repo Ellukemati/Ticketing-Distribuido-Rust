@@ -2,31 +2,22 @@
 
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
-    CAPACIDAD_THREAD_POOL_DEFAULT, DIR_DATOS_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_CLUSTER_DEFAULT,
-    PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT,
-    RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT, TIMEOUT_MAIL_MS_DEFAULT,
-    TTL_RESERVA_SEGUNDOS_DEFAULT,
+    DIR_DATOS_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT,
+    PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT,
+    TIMEOUT_MAIL_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
 };
-use crate::red::modo_servidor::ModoServidor;
 use ini::Ini;
 use std::path::Path;
-use std::str::FromStr;
 
-/// Parámetros de red y concurrencia con los que inicia el nodo backend.
+/// Parámetros de red con los que inicia el nodo backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigRed {
     /// Identificador único del nodo backend local dentro del cluster.
     pub id_nodo: u32,
     /// Puerto TCP de escucha para ventas, molinetes y demás clientes externos.
     pub puerto_clientes: u16,
-    /// Puerto TCP reservado para futuras comunicaciones internas del cluster.
-    pub puerto_cluster: u16,
-    /// Cantidad de workers del servidor en modo [`ModoServidor::Pool`].
-    pub capacidad_thread_pool: usize,
     /// Duración de una reserva temporal antes de liberarse automáticamente.
     pub ttl_reserva_segundos: u64,
-    /// Estrategia de concurrencia utilizada para atender las conexiones.
-    pub modo: ModoServidor,
     /// Nodos configurados para formar parte del cluster, incluido el nodo local.
     pub nodos_cluster: Vec<NodoPar>,
     /// Si es `false`, las compras no se cobran: se confirman en el acto.
@@ -54,10 +45,7 @@ impl Default for ConfigRed {
         Self {
             id_nodo: 1,
             puerto_clientes: PUERTO_NODO_BACKEND_DEFAULT,
-            puerto_cluster: PUERTO_CLUSTER_DEFAULT,
-            capacidad_thread_pool: CAPACIDAD_THREAD_POOL_DEFAULT,
             ttl_reserva_segundos: TTL_RESERVA_SEGUNDOS_DEFAULT,
-            modo: ModoServidor::default(),
             nodos_cluster: Vec::new(),
             cobrar: true,
             direccion_pagos: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_MOCK_PAGOS_DEFAULT}"),
@@ -91,24 +79,6 @@ impl ConfigRed {
                 format!("puerto_clientes inválido en '{}': {error}", ruta.display())
             })?;
         }
-        if let Some(valor) = seccion.get("puerto_cluster") {
-            config.puerto_cluster = valor.parse().map_err(|error| {
-                format!("puerto_cluster inválido en '{}': {error}", ruta.display())
-            })?;
-        }
-        if let Some(valor) = seccion.get("capacidad_thread_pool") {
-            config.capacidad_thread_pool = valor.parse().map_err(|error| {
-                format!(
-                    "capacidad_thread_pool inválida en '{}': {error}",
-                    ruta.display()
-                )
-            })?;
-            if config.capacidad_thread_pool == 0 {
-                return Err(String::from(
-                    "capacidad_thread_pool debe ser mayor que cero",
-                ));
-            }
-        }
         if let Some(valor) = seccion.get("ttl_reserva_segundos") {
             config.ttl_reserva_segundos = valor.parse().map_err(|error| {
                 format!(
@@ -116,9 +86,6 @@ impl ConfigRed {
                     ruta.display()
                 )
             })?;
-        }
-        if let Some(valor) = seccion.get("modo") {
-            config.modo = ModoServidor::from_str(valor)?;
         }
         if let Some(valor) = seccion.get("timeout_cobro_ms") {
             config.timeout_cobro_ms = valor.parse().map_err(|error| {
@@ -168,7 +135,6 @@ impl ConfigRed {
                 .find(|nodo| nodo.id == id_nodo)
                 .ok_or_else(|| format!("El nodo #{id_nodo} no figura en la sección [cluster]"))?;
             config.puerto_clientes = nodo_local.puerto_clientes;
-            config.puerto_cluster = nodo_local.puerto_cluster;
         }
 
         Ok(config)
@@ -176,8 +142,7 @@ impl ConfigRed {
 
     /// Lee `config.ini` o la ruta indicada por `--config`, y luego aplica los argumentos CLI.
     ///
-    /// Los argumentos `--id`, `--puerto`, `--puerto-cluster`,
-    /// `--capacidad-thread-pool`, `--ttl-reserva-segundos`, `--modo`, `--pagos`,
+    /// Los argumentos `--id`, `--puerto`, `--ttl-reserva-segundos`, `--pagos`,
     /// `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms`, `--sin-mail`,
     /// `--dir-datos`, `--sin-wal` y `--sin-batch` tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
@@ -319,28 +284,6 @@ impl ConfigRed {
                         .map_err(|error| format!("Valor inválido para --puerto: {error}"))?;
                     indice += 2;
                 }
-                "--puerto-cluster" => {
-                    self.puerto_cluster = Self::valor_argumento(args, indice, "--puerto-cluster")?
-                        .parse()
-                        .map_err(|error| {
-                            format!("Valor inválido para --puerto-cluster: {error}")
-                        })?;
-                    indice += 2;
-                }
-                "--capacidad-thread-pool" => {
-                    self.capacidad_thread_pool =
-                        Self::valor_argumento(args, indice, "--capacidad-thread-pool")?
-                            .parse()
-                            .map_err(|error| {
-                                format!("Valor inválido para --capacidad-thread-pool: {error}")
-                            })?;
-                    if self.capacidad_thread_pool == 0 {
-                        return Err(String::from(
-                            "--capacidad-thread-pool debe ser mayor que cero",
-                        ));
-                    }
-                    indice += 2;
-                }
                 "--ttl-reserva-segundos" => {
                     self.ttl_reserva_segundos =
                         Self::valor_argumento(args, indice, "--ttl-reserva-segundos")?
@@ -348,11 +291,6 @@ impl ConfigRed {
                             .map_err(|error| {
                                 format!("Valor inválido para --ttl-reserva-segundos: {error}")
                             })?;
-                    indice += 2;
-                }
-                "--modo" => {
-                    self.modo =
-                        ModoServidor::from_str(Self::valor_argumento(args, indice, "--modo")?)?;
                     indice += 2;
                 }
                 "--pagos" => {

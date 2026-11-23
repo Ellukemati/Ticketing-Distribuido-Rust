@@ -18,7 +18,8 @@ const MAX_REDIRECCIONES: usize = 3;
 /// Cada consulta abre su propia conexión: es una operación por línea de comandos que se repite
 /// cada tanto, y así un nodo que se reinicia entre dos consultas no deja una conexión rota.
 /// Si el nodo consultado es una réplica, la consulta sigue la redirección al líder y se queda
-/// con su dirección para las consultas siguientes.
+/// con su dirección para las consultas siguientes. Si todavía no hay líder elegido, falla y la
+/// terminal reintenta en la próxima consulta.
 pub struct ClienteAnalytics {
     direccion: String,
     timeout: Duration,
@@ -54,7 +55,18 @@ impl ClienteAnalytics {
             )?;
             match leer_json::<RespuestaServidor>(&conexion, SERVICIO)? {
                 RespuestaServidor::Analytics(analytics) => return Ok(analytics),
-                RespuestaServidor::NoSoyLider { direccion, .. } => self.direccion = direccion,
+                RespuestaServidor::NoSoyLider {
+                    direccion: Some(direccion),
+                    ..
+                } => self.direccion = direccion,
+                RespuestaServidor::NoSoyLider {
+                    direccion: None, ..
+                } => {
+                    return Err(format!(
+                        "El nodo {} todavía no conoce al líder del cluster (elección en curso)",
+                        self.direccion
+                    ))
+                }
                 RespuestaServidor::Error { mensaje } => {
                     return Err(format!("El nodo respondió un error: {mensaje}"))
                 }

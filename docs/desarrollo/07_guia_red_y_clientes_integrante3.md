@@ -54,8 +54,8 @@ simultáneos por socket.
 
 Servidor que escucha conexiones de clientes y molinetes:
 
-1. Lee parámetros desde `config.ini` o argumentos CLI (`--puerto 8080`,
-   `--modo async/sync`).
+1. Lee parámetros desde `config.ini` o argumentos CLI (`--puerto 8080`). Atiende
+   a los clientes con el servidor asíncrono sobre el runtime Tokio.
 2. Recibe peticiones de red (`SugerirAsientos`, `ReservarAsientos`,
    `ValidarIngreso`).
 3. Invoca los métodos correspondientes del `MotorReserva` que desarrolló el
@@ -101,7 +101,7 @@ src/
 ├── red/
 │   ├── mod.rs
 │   ├── servidor_tcp_async.rs   # struct ServidorTcpAsync (Tokio)
-│   ├── servidor_tcp_pool.rs    # struct ServidorTcpPool (ThreadPool)
+│   ├── puerto_clientes.rs      # struct PuertoClientes (abre/cierra según rol)
 │   ├── sesion_cliente.rs       # struct SesionCliente (socket individual)
 │   └── config_red.rs           # struct ConfigRed (puertos y buffers)
 ```
@@ -223,7 +223,7 @@ Para evaluar la estabilidad concurrente bajo carga extrema:
 2. **Terminal 2 (Servidor):**
 
    ```bash
-   cargo run --bin nodo_backend -- --puerto 8080 --modo async
+   cargo run --bin nodo_backend -- --puerto 8080
    ```
 
 3. **Terminal 3 (Stress Masivo):**

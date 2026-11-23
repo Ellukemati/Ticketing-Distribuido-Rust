@@ -3,8 +3,10 @@
 /// Responsabilidad actual de un nodo dentro del cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RolNodo {
-    /// Nodo autorizado a atender clientes y modificar el estado de reservas.
+    /// Único dueño del motor de reservas: atiende sólo el puerto de control y
+    /// resuelve las operaciones que le reenvían los seguidores.
     Lider,
-    /// Nodo que conserva el rol pasivo y redirige clientes hacia el líder.
-    Replica,
+    /// Nodo sin estado de negocio que atiende a los clientes externos y reenvía
+    /// cada operación al líder por el puerto de control.
+    Seguidor,
 }
