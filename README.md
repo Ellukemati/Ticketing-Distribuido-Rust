@@ -108,7 +108,27 @@ cargo run --release --bin benchmark_concurrencia -- \
   --variante mpsc --escenario e2 --hilos 16 --llamadas 100000 --semilla 1
 ```
 
-### 4. Nodo backend y analytics en vivo
+### 4. Benchmark de analytics (cuánto frenan las consultas a las ventas)
+
+Mide las ventas de un evento (reservar y liberar) mientras 0, 1, 4 u 8 hilos consultan su
+cartelera, con eventos de 200 y de 50.000 asientos y los dos motores. Es independiente del
+benchmark de concurrencia: no cambia su CSV ni sus resultados. La corrida completa tarda unos
+tres minutos; conviene hacerla con el equipo en reposo, como la del experimento de concurrencia.
+
+```bash
+# Corrida de prueba (unos 10 s): solo sirve para ver que anda, no son datos del experimento.
+cargo run --release --bin benchmark_analytics -- --rapido
+
+# Corrida completa: guarda cada corrida en un CSV y el resumen en Markdown.
+mkdir -p docs/experimentos/03_analytics
+cargo run --release --bin benchmark_analytics -- \
+  --salida docs/experimentos/03_analytics/datos_crudos.csv \
+  > docs/experimentos/03_analytics/resumen.md
+```
+
+Opciones: `--duracion-ms` (por defecto 1000), `--repeticiones` (5) y `--hilos` vendedores (4).
+
+### 5. Nodo backend y analytics en vivo
 
 ```bash
 # Líder del cluster de config.ini (nodo 3). Guarda el WAL en data/nodo_3/ y se recupera
@@ -126,7 +146,7 @@ La consulta es `{"tipo":"ConsultarAnalytics"}` por el mismo puerto de clientes (
 [`docs/diseno/02_especificacion_componentes_y_mocks.md`](docs/diseno/02_especificacion_componentes_y_mocks.md)).
 Los reportes impositivos que salen de las compras se generan con `reporte_batch`.
 
-### 5. Verificación de Calidad y Tests
+### 6. Verificación de Calidad y Tests
 
 ```bash
 cargo test
