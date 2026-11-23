@@ -1,75 +1,27 @@
 //! Pruebas del cliente de consola de analytics contra servidores TCP reales.
 
+mod falsos;
+
+use falsos::servidor_async::{direccion_cerrada, estado_de_replica, servir, servir_compartida};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
 use std::process::Command;
-use std::sync::{mpsc, Arc, RwLock};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tp_besteffort::cluster::nodo_par::NodoPar;
-use tp_besteffort::cluster::EstadoCluster;
 use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::dominio::{Evento, MotorReserva};
 use tp_besteffort::protocolo::{
     AnalyticsResponseJson, ComprasAnalyticsJson, EventoAnalyticsJson, IngresoRequestJson,
     ReservarRequestJson, RespuestaServidor, SolicitudCliente,
 };
-use tp_besteffort::red::{ClienteAnalytics, ServidorTcpAsync, SesionCliente};
+use tp_besteffort::red::{ClienteAnalytics, SesionCliente};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 
 fn motor() -> Arc<dyn MotorReserva> {
     let evento = Evento::nuevo(1, "Final", 2, 5).expect("grilla válida");
     Arc::new(MotorMutex::nuevo(vec![evento]))
-}
-
-/// Levanta un servidor asíncrono con la sesión dada y devuelve su dirección.
-///
-/// El servidor corre en un hilo propio con su runtime de Tokio, hasta que termina el proceso
-/// de pruebas: los tests son síncronos, como el cliente que se prueba.
-fn servir(sesion: SesionCliente) -> SocketAddr {
-    servir_compartida(Arc::new(sesion))
-}
-
-/// Igual que [`servir`], para una sesión que el test también usa por su lado.
-fn servir_compartida(sesion: Arc<SesionCliente>) -> SocketAddr {
-    let (direccion, recibir) = mpsc::channel();
-    thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_io()
-            .build()
-            .expect("crear el runtime");
-        runtime.block_on(async move {
-            let servidor = ServidorTcpAsync::nuevo("127.0.0.1:0", sesion)
-                .await
-                .expect("crear el servidor");
-            let local = servidor.direccion_local().expect("dirección local");
-            direccion.send(local).expect("avisar la dirección");
-            let _ = servidor.servir().await;
-        });
-    });
-    recibir.recv().expect("dirección del servidor")
-}
-
-/// Estado de cluster de un nodo `id_propio` que conoce (o no) a su líder, el nodo 3.
-///
-/// El líder, si se indica, atiende clientes en `puerto_lider`.
-fn estado_de_replica(puerto_lider: Option<u16>) -> Arc<RwLock<EstadoCluster>> {
-    let nodos = [
-        NodoPar::nuevo(1, "127.0.0.1", 1, 0),
-        NodoPar::nuevo(3, "127.0.0.1", puerto_lider.unwrap_or(3), 0),
-    ];
-    let mut estado = EstadoCluster::nuevo(1, &nodos).expect("cluster");
-    if puerto_lider.is_some() {
-        assert!(estado.aplicar_coordinador(1, 3));
-    }
-    Arc::new(RwLock::new(estado))
-}
-
-/// Dirección en la que no escucha nadie.
-fn direccion_cerrada() -> SocketAddr {
-    let oyente = TcpListener::bind("127.0.0.1:0").expect("puerto libre");
-    oyente.local_addr().expect("dirección local")
 }
 
 fn analytics_de_ejemplo() -> AnalyticsResponseJson {

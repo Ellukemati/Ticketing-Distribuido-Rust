@@ -9,3 +9,4 @@ pub mod motor_espia;
 pub mod notificador_mail_falso;
 pub mod procesador_falso;
 pub mod registro_compras_falso;
+pub mod servidor_async;

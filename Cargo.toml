@@ -48,3 +48,7 @@ path = "src/bin/cliente_analytics.rs"
 [[bin]]
 name = "benchmark_analytics"
 path = "src/bin/benchmark_analytics.rs"
+
+[[bin]]
+name = "cliente_carga"
+path = "src/bin/cliente_carga.rs"
