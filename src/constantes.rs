@@ -73,6 +73,15 @@ pub const RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV: &str =
 pub const LATENCIA_MS_PAGOS_DEFAULT: u64 = 30;
 
 // ============================================================================
+// Simulación del Mock de Mail
+// ============================================================================
+
+/// Latencia artificial simulada por omisión en el servicio de mail (en milisegundos).
+///
+/// Es cero para que, sin flags, el mock responda de inmediato.
+pub const LATENCIA_MS_MAIL_DEFAULT: u64 = 0;
+
+// ============================================================================
 // Parámetros Estadísticos y de Benchmarking
 // ============================================================================
 
