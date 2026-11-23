@@ -3,7 +3,7 @@
 Este reporte evalúa dos formas de proteger el estado de un evento en el motor de
 reservas y decide cuál usa el servidor. El diseño de las variantes y las
 hipótesis previas están en
-[`docs/10_diseno_variantes_concurrencia.md`](../../10_diseno_variantes_concurrencia.md).
+[`docs/diseno/05_diseno_variantes_concurrencia.md`](../../diseno/05_diseno_variantes_concurrencia.md).
 Los datos crudos de esta carpeta son la evidencia de las ejecuciones.
 
 ## 1. Objetivo
@@ -171,7 +171,7 @@ un valor atípico mueve el promedio pero no la mediana. Los datos completos
 ## 6. Contraste con las hipótesis
 
 Las hipótesis se escribieron antes de medir
-([`docs/10_diseno_variantes_concurrencia.md`](../../10_diseno_variantes_concurrencia.md),
+([`docs/diseno/05_diseno_variantes_concurrencia.md`](../../diseno/05_diseno_variantes_concurrencia.md),
 sección 6).
 
 | Hipótesis | Resultado | Evidencia |
