@@ -31,4 +31,3 @@ Corridas totales: 100. Cada celda es la mediana de las repeticiones de una combi
 | mpsc | 4 | 0 | 28753 | -94.2 % | 155.05 | 28732 | 136.67 | 155.16 | 1.3 |
 | mpsc | 4 | 1000 | 406664 | -17.6 % | 40.33 | 3638 | 41.81 | 72.38 | 2.9 |
 | mpsc | 8 | 0 | 14078 | -97.1 % | 297.77 | 28144 | 284.62 | 297.49 | 1.2 |
-

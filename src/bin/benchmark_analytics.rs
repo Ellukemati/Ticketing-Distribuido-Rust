@@ -152,7 +152,8 @@ fn main() -> ExitCode {
     });
     match resultado {
         Ok(resultados) => {
-            println!("{}", resumir(&resultados));
+            // El resumen ya termina en salto de línea: `print!` evita una línea en blanco de más.
+            print!("{}", resumir(&resultados));
             ExitCode::SUCCESS
         }
         Err(error) => {

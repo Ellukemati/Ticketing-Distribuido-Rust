@@ -132,7 +132,7 @@ Igualmente con lo de MotorConWal aunque cambie un poco los resultados, la difere
   - **Datos de la corrida equivocada.** El reporte citaba el porcentaje de confirmación de la corrida de noviembre (9,93 %) y no el de la nueva (9,95 %). Se detectó al releer.
   - **Explicaciones imprecisas.** Dijo "12 núcleos" cuando son 12 hilos de hardware (6 núcleos con SMT), mezcló dos cambios de trait distintos, y afirmó que los mensajes de error no cambiarían al compartir `conexion_lineas` (sí cambiaron un poco). Dijo que `transicionar` era el lugar para enchufar el WAL, y después se corrigió: el registro tiene que ser uno por operación.
   - **Una conclusión demasiado fuerte.** El reporte decía que había que repetir el benchmark con `MotorConWal` antes de dar la decisión por definitiva. Lo cuestioné, se midió un `sync_data` (unos 0,5 ms), y se reescribió.
-- **¿Qué modificaciones o mejoras aplicó el grupo?** 
+- **¿Qué modificaciones o mejoras aplicó el grupo?**
   - Definí que el mail no cancela la compra (el pago ya está hecho), y elegí la cola acotada, de 1500 mails.
   - Pedí agregar las fallas al mock de mail en esta misma sesión, y avisarle después a mi compañero.
   - Frené el plan del WAL: le dejé a mi compañero el cableado y me quedé solo con los prerrequisitos de mi parte.
