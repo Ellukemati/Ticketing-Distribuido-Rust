@@ -88,6 +88,15 @@ pub const RUTA_LOG_MAILS_DEFAULT: &str = "logs/mails_enviados.log";
 /// Directorio predeterminado para los archivos WAL y logs batch de persistencia.
 pub const DIR_DATOS_DEFAULT: &str = "data";
 
+/// Timeout máximo (en milisegundos) que espera el Líder por el quórum de ACKs de replicación.
+pub const TIMEOUT_REPLICACION_MS_DEFAULT: u64 = 500;
+
+/// Cantidad máxima de registros WAL enviados en un único lote de respuesta `RegistrosSync`.
+pub const MAX_REGISTROS_SYNC_LOTE: usize = 64;
+
+/// Límite de lotes solicitados en una sesión de catch-up para evitar bucles infinitos.
+pub const MAX_RONDAS_SYNC_INICIAL: usize = 512;
+
 /// Prefijo de los archivos de Sharded WAL por evento (`wal_evento_{id}.jsonl`).
 pub const PREFIJO_WAL_EVENTO: &str = "wal_evento_";
 

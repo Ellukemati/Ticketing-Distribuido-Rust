@@ -15,6 +15,12 @@ use std::time::{Duration, Instant};
 /// Acción que se ejecuta cada vez que cambia el rol del nodo local.
 type ObservadorRol = Box<dyn FnMut(RolNodo) + Send>;
 
+/// Acción que se ejecuta cada vez que cambia el líder conocido (recibe el nuevo líder y rol).
+type ObservadorLider = Box<dyn FnMut(Option<u32>, RolNodo) + Send>;
+
+/// Proveedor del progreso WAL acumulado (`total_seq`) del nodo local para la elección.
+type ProveedorSeq = Arc<dyn Fn() -> u64 + Send + Sync>;
+
 /// Actor del plano de control: único hilo que modifica el [`EstadoCluster`].
 ///
 /// Atiende los [`EventoControl`] de a uno y en orden de llegada, así cada transición
@@ -47,11 +53,13 @@ pub struct NodoControl {
     publicado: Arc<RwLock<EstadoCluster>>,
     eventos: Receiver<EventoControl>,
     enlace: Sender<MensajeControl>,
-    reenviados: BTreeSet<u32>,
+    reenviados: BTreeSet<(u64, u32)>,
     ronda_resuelta: u64,
     vencimiento_eleccion: Option<Instant>,
     timeout_eleccion: Duration,
+    proveedor_seq: ProveedorSeq,
     al_cambiar_rol: Option<ObservadorRol>,
+    al_cambiar_lider: Option<ObservadorLider>,
 }
 
 impl NodoControl {
@@ -71,7 +79,9 @@ impl NodoControl {
             ronda_resuelta: 0,
             vencimiento_eleccion: None,
             timeout_eleccion: Duration::from_millis(TIMEOUT_ELECCION_MS),
+            proveedor_seq: Arc::new(|| 0),
             al_cambiar_rol: None,
+            al_cambiar_lider: None,
         }
     }
 
@@ -95,6 +105,25 @@ impl NodoControl {
     /// Se ejecuta en el hilo del actor, así que debe ser una operación local y corta.
     pub fn con_observador_rol(mut self, observador: impl FnMut(RolNodo) + Send + 'static) -> Self {
         self.al_cambiar_rol = Some(Box::new(observador));
+        self
+    }
+
+    /// Registra la acción a ejecutar cuando cambia el líder conocido (por ejemplo, disparar catch-up).
+    /// Se ejecuta en el hilo del actor: si hace I/O de red debe lanzar un hilo aparte.
+    pub fn con_observador_lider(
+        mut self,
+        observador: impl FnMut(Option<u32>, RolNodo) + Send + 'static,
+    ) -> Self {
+        self.al_cambiar_lider = Some(Box::new(observador));
+        self
+    }
+
+    /// Configura el proveedor del progreso WAL (`total_seq`) usado en la elección Chang-Roberts.
+    ///
+    /// El candidato con mayor `(total_seq, id_nodo)` gana la elección, evitando que un nodo
+    /// atrasado desplace a uno con registros más recientes.
+    pub fn con_proveedor_seq(mut self, proveedor: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
+        self.proveedor_seq = proveedor;
         self
     }
 
@@ -146,8 +175,12 @@ impl NodoControl {
     /// Aplica un evento al estado local y encola los mensajes del anillo que genere.
     fn atender(&mut self, evento: EventoControl) {
         match evento {
-            EventoControl::Mensaje(MensajeControl::Eleccion { ronda, mejor_id }) => {
-                self.recibir_eleccion(ronda, mejor_id);
+            EventoControl::Mensaje(MensajeControl::Eleccion {
+                ronda,
+                mejor_id,
+                mejor_seq,
+            }) => {
+                self.recibir_eleccion(ronda, mejor_seq, mejor_id);
             }
             EventoControl::Mensaje(MensajeControl::Coordinador { ronda, lider_id }) => {
                 self.recibir_coordinador(ronda, lider_id);
@@ -163,7 +196,12 @@ impl NodoControl {
                     self.iniciar_eleccion();
                 }
             }
-            EventoControl::Mensaje(MensajeControl::Heartbeat) | EventoControl::Detener => {}
+            EventoControl::Mensaje(
+                MensajeControl::Heartbeat
+                | MensajeControl::SyncWal { .. }
+                | MensajeControl::PedirSync { .. },
+            )
+            | EventoControl::Detener => {}
         }
     }
 
@@ -172,11 +210,17 @@ impl NodoControl {
         self.ronda_resuelta < self.estado.ronda
     }
 
-    /// Inicia una elección en la ronda siguiente, proponiendo el id propio.
+    /// Devuelve el progreso WAL actual (`total_seq`) del nodo local.
+    fn mi_seq(&self) -> u64 {
+        (self.proveedor_seq)()
+    }
+
+    /// Inicia una elección en la ronda siguiente, proponiendo `(mi_seq, id_propio)`.
     fn iniciar_eleccion(&mut self) {
         let ronda = self.estado.ronda.saturating_add(1);
         self.adoptar_ronda(ronda);
-        self.reenviar_eleccion(ronda, self.estado.id_propio);
+        let seq = self.mi_seq();
+        self.reenviar_eleccion(ronda, seq, self.estado.id_propio);
     }
 
     /// Inicia una elección si no hay líder conocido ni otra elección en curso.
@@ -201,8 +245,8 @@ impl NodoControl {
         self.vencimiento_eleccion = Some(Instant::now() + self.timeout_eleccion);
     }
 
-    /// Procesa un token de elección según Chang-Roberts.
-    fn recibir_eleccion(&mut self, ronda: u64, mejor_id: u32) {
+    /// Procesa un token de elección según Chang-Roberts comparando `(mejor_seq, mejor_id)`.
+    fn recibir_eleccion(&mut self, ronda: u64, mejor_seq: u64, mejor_id: u32) {
         let ronda_resuelta = ronda == self.estado.ronda && !self.eleccion_en_curso();
         if ronda < self.estado.ronda || ronda_resuelta {
             if !self.eleccion_en_curso() {
@@ -214,24 +258,29 @@ impl NodoControl {
             self.adoptar_ronda(ronda);
         }
 
-        let id = self.estado.id_propio;
-        if mejor_id == id && self.reenviados.contains(&id) {
-            if self.reenviados.last() == Some(&id) {
+        let propio = (self.mi_seq(), self.estado.id_propio);
+        let entrante = (mejor_seq, mejor_id);
+        if entrante == propio && self.reenviados.contains(&propio) {
+            if self.reenviados.last() == Some(&propio) {
                 self.proclamarse(ronda);
             }
-        } else if mejor_id > id {
-            if !self.reenviados.contains(&mejor_id) {
-                self.reenviar_eleccion(ronda, mejor_id);
+        } else if entrante > propio {
+            if !self.reenviados.contains(&entrante) {
+                self.reenviar_eleccion(ronda, mejor_seq, mejor_id);
             }
         } else if self.reenviados.is_empty() {
-            self.reenviar_eleccion(ronda, id);
+            self.reenviar_eleccion(ronda, propio.0, propio.1);
         }
     }
 
-    /// Registra el candidato reenviado en la ronda y encola el token hacia el sucesor.
-    fn reenviar_eleccion(&mut self, ronda: u64, mejor_id: u32) {
-        self.reenviados.insert(mejor_id);
-        self.enviar(MensajeControl::Eleccion { ronda, mejor_id });
+    /// Registra el candidato `(mejor_seq, mejor_id)` reenviado en la ronda y encola el token.
+    fn reenviar_eleccion(&mut self, ronda: u64, mejor_seq: u64, mejor_id: u32) {
+        self.reenviados.insert((mejor_seq, mejor_id));
+        self.enviar(MensajeControl::Eleccion {
+            ronda,
+            mejor_id,
+            mejor_seq,
+        });
     }
 
     /// El token propio dio la vuelta: el nodo pasa a líder y anuncia `Coordinador`.
@@ -299,6 +348,9 @@ impl NodoControl {
                 "[CONTROL] nodo #{} | ronda {} | líder {} | rol {:?}",
                 self.estado.id_propio, self.estado.ronda, lider, self.estado.rol
             );
+            if let Some(observador) = self.al_cambiar_lider.as_mut() {
+                observador(self.estado.lider, self.estado.rol);
+            }
         }
 
         if self.estado.rol != anterior.rol {
@@ -493,6 +545,7 @@ mod tests {
         nodo.atender(EventoControl::Mensaje(MensajeControl::Eleccion {
             ronda: 1,
             mejor_id: 9,
+            mejor_seq: 0,
         }));
         assert!(anillo[0].1.try_recv().is_ok());
 
@@ -500,6 +553,7 @@ mod tests {
         nodo.atender(EventoControl::Mensaje(MensajeControl::Eleccion {
             ronda: 1,
             mejor_id: 9,
+            mejor_seq: 0,
         }));
         assert!(
             anillo[0].1.try_recv().is_err(),
@@ -516,10 +570,12 @@ mod tests {
         nodo.atender(EventoControl::Mensaje(MensajeControl::Eleccion {
             ronda: 1,
             mejor_id: 3,
+            mejor_seq: 0,
         }));
         nodo.atender(EventoControl::Mensaje(MensajeControl::Eleccion {
             ronda: 1,
             mejor_id: 2,
+            mejor_seq: 0,
         }));
         assert_eq!(nodo.estado.lider, None);
         assert_eq!(nodo.estado.rol, RolNodo::Seguidor);
@@ -553,7 +609,8 @@ mod tests {
             token,
             MensajeControl::Eleccion {
                 ronda: 1,
-                mejor_id: 1
+                mejor_id: 1,
+                mejor_seq: 0,
             }
         );
         anillo[0] = tardio;
@@ -561,6 +618,20 @@ mod tests {
         propagar(&mut anillo, &[]);
         assert_lider(&anillo, 3, &[]);
         assert!(anillo.iter().all(|(nodo, _)| nodo.estado.ronda == 3));
+    }
+
+    #[test]
+    fn eleccion_prioriza_mayor_seq_sobre_mayor_id() {
+        let mut anillo = crear_anillo(&[1, 2, 3]);
+        // Nodo 1 tiene el WAL más al día (seq 10) que Nodo 2 (seq 0) y Nodo 3 (seq 5)
+        anillo[0].0 = std::mem::replace(&mut anillo[0].0, crear_anillo(&[1]).remove(0).0)
+            .con_proveedor_seq(Arc::new(|| 10));
+        anillo[2].0 = std::mem::replace(&mut anillo[2].0, crear_anillo(&[3]).remove(0).0)
+            .con_proveedor_seq(Arc::new(|| 5));
+
+        anillo[1].0.iniciar_eleccion();
+        propagar(&mut anillo, &[]);
+        assert_lider(&anillo, 1, &[]);
     }
 
     #[test]

@@ -112,9 +112,11 @@ impl WalEvento {
 
     /// Persiste un registro recibido por replicación desde el Líder en un nodo Follower.
     ///
-    /// Es idempotente por `seq`: si `registro.seq <= self.ultimo_seq`, retorna `Ok(false)` sin
-    /// duplicar la línea en disco. Si `registro.seq > self.ultimo_seq`, lo escribe, hace `sync`
-    /// y retorna `Ok(true)`.
+    /// Es idempotente por `seq` y exige continuidad estricta (`registro.seq == ultimo_seq + 1`):
+    /// - Si `registro.seq <= self.ultimo_seq`: retorna `Ok(false)` sin duplicar la línea.
+    /// - Si `registro.seq > self.ultimo_seq + 1`: rechaza con [`ErrorPersistencia::SecuenciaInvalida`]
+    ///   para impedir gaps en el WAL (el Follower debe ponerse al día primero vía `PedirSync`).
+    /// - Si `registro.seq == self.ultimo_seq + 1`: lo escribe, hace `sync` y retorna `Ok(true)`.
     pub fn aplicar_replicado(
         &mut self,
         registro: &RegistroWalEvento,
@@ -127,12 +129,19 @@ impl WalEvento {
         }
         if registro.seq == 0 {
             return Err(ErrorPersistencia::SecuenciaInvalida {
-                esperada: self.ultimo_seq,
+                esperada: self.ultimo_seq.saturating_add(1),
                 recibida: registro.seq,
             });
         }
         if registro.seq <= self.ultimo_seq {
             return Ok(false);
+        }
+        let esperada = self.ultimo_seq.saturating_add(1);
+        if registro.seq > esperada {
+            return Err(ErrorPersistencia::SecuenciaInvalida {
+                esperada,
+                recibida: registro.seq,
+            });
         }
 
         self.escribir_registro(registro)?;

@@ -63,57 +63,16 @@ Con esto, toda llamada a `reservar_asientos`, `confirmar_reserva`, `liberar_rese
 
 ---
 
-## 3. Paso 3: Conectar con replicación y failover (`src/cluster/`)
+## 3. Paso 3: Replicación con Quórum, Catch-Up y Elección por `seq` (Integrado)
 
-### En el Líder (replicación semi-sincrónica)
+Ya integrado en `src/cluster/` y `src/bin/nodo_backend.rs`:
 
-Implementar `ReplicadorWal` en el canal de replicación del cluster y pasarlo a `MotorConWal::con_replicador`:
-
-```rust
-use tp_besteffort::persistencia::{ErrorPersistencia, RegistroWalEvento, ReplicadorWal};
-
-impl ReplicadorWal for CanalReplicacionCluster {
-    fn replicar(&self, registro: &RegistroWalEvento) -> Result<(), ErrorPersistencia> {
-        // 1. Broadcast SyncWal(registro) a todos los Followers
-        // 2. Esperar ACK de al menos 1 réplica con timeout (ej. 500 ms)
-        // 3. Si falla el quórum, devolver Err(...) -> MotorConWal revierte la reserva en RAM
-        Ok(())
-    }
-}
-```
-
-```rust
-let motor_persistente: Arc<dyn MotorReserva> = Arc::new(MotorConWal::con_replicador(
-    motor_en_memoria,
-    Arc::clone(&wal),
-    Arc::clone(&canal_replicacion),
-));
-```
-
-### En los Followers (recepción de `SyncWal`)
-
-Al recibir un `RegistroWalEvento` del Líder:
-
-1. Llamar a `wal.aplicar_replicado(&registro)?`. Es idempotente por `seq` (`Ok(true)` si se escribió por primera vez, `Ok(false)` si ya existía).
-2. Si devolvió `Ok(true)`, aplicar la mutación en el motor local en RAM.
-3. Responder `ACK` al Líder recién después de que `aplicar_replicado` haya retornado `Ok`.
-
-### Al ganar elección Chang-Roberts (nuevo Líder)
-
-Cuando un Follower pasa a `RolNodo::Lider`:
-
-```rust
-use tp_besteffort::persistencia::{ReconstructorWal, ResolutorHuerfanas};
-
-for evento_id in wal.listar_eventos_en_disco()? {
-    let registros = wal.leer_evento(evento_id)?;
-    let huerfanas = ReconstructorWal::detectar_operaciones_huerfanas(&registros);
-    if !huerfanas.is_empty() {
-        let resumen = ResolutorHuerfanas::resolver(&huerfanas, motor.as_ref(), pagos.as_ref());
-        // resumen.confirmadas, resumen.liberadas, resumen.pendientes
-    }
-}
-```
+- **Quórum de mayoría (`ReplicadorCluster`):** En un cluster de $N$ nodos, el Líder persiste en su WAL local y envía `MensajeControl::SyncWal` en paralelo a los followers exigiendo $\lfloor N/2 \rfloor$ ACKs (1 ACK en 3 nodos, 2 ACKs en 5 nodos) con timeout de `500 ms`. Si no alcanza quórum, `MotorConWal` aborta y revierte la RAM.
+- **Recepción en Followers (`ServidorControl` + `AplicadorWalNodo`):** Al recibir `SyncWal`, el Follower llama a `MotorConWal::aplicar_registro_replicado` (idempotente por `seq` y con continuidad estricta `seq == ultimo_seq + 1` en `WalEvento::aplicar_replicado` para impedir gaps: si falta algún registro previo responde `Error` y no cuenta como ACK), avanza el contador compartido `ultimo_pedido` para evitar colisiones tras failover y recién entonces responde `RespuestaControl::Ack`.
+- **Catch-up automático (`SincronizadorWal`):**
+  - Cuando un Follower se levanta o reconoce un nuevo Líder, pide `MensajeControl::PedirSync { progreso }` al Líder en lotes acotados (`RegistrosSync`) y aplica todos los registros faltantes.
+  - Cuando un nodo asume como nuevo Líder, ejecuta `SincronizadorWal::sincronizar_con_pares` contra los demás pares vivos para absorber cualquier registro puntual de otro evento que algún Follower hubiera recibido antes de la caída.
+- **Elección Chang-Roberts por frescura (`NodoControl`):** El token `MensajeControl::Eleccion` circula `(mejor_seq, mejor_id)` usando `GestorWal::total_seq()`, garantizando que un nodo atrasado nunca desplace a uno con el WAL más actualizado.
 
 ---
 

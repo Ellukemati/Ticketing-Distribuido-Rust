@@ -1,5 +1,6 @@
 //! Infraestructura de red para exponer el motor de reservas mediante sockets TCP.
 
+pub mod aplicador_wal_nodo;
 pub mod cliente_analytics;
 pub mod cliente_carga;
 pub mod config_red;
@@ -13,6 +14,7 @@ pub mod servidor_tcp_async;
 pub mod sesion_cliente;
 pub mod traza_peticiones;
 
+pub use aplicador_wal_nodo::AplicadorWalNodo;
 pub use cliente_analytics::ClienteAnalytics;
 pub use cliente_carga::ClienteCarga;
 pub use config_red::ConfigRed;
