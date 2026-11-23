@@ -16,6 +16,10 @@ pub enum SolicitudCliente {
     ///
     /// No lleva campos: `{"tipo":"ListarEventos"}`.
     ListarEventos,
+    /// Pedido de las métricas en vivo de ventas e ingresos de todos los eventos.
+    ///
+    /// No lleva campos: `{"tipo":"ConsultarAnalytics"}`.
+    ConsultarAnalytics,
     /// Pedido de sugerencia de N asientos libres para un evento.
     SugerirAsientos(SugerirRequestJson),
     /// Pedido de reserva atómica de asientos específicos.

@@ -2,16 +2,18 @@
 
 use crate::cluster::estado_cluster::EstadoCluster;
 use crate::compra::{
-    GestorPagos, GestorPagosSinCobro, NotificadorMail, NotificadorMailSinEnvio, OrquestadorCompra,
-    RegistroCompras, RegistroComprasSinRegistro, ResultadoCompra, SolicitudCompra,
+    EstadisticasCompras, GestorPagos, GestorPagosSinCobro, NotificadorMail,
+    NotificadorMailSinEnvio, OrquestadorCompra, RegistroCompras, RegistroComprasMultiple,
+    RegistroComprasSinRegistro, ResultadoCompra, ResumenCompras, SolicitudCompra,
 };
 use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
 use crate::dominio::{PedidoId, ResumenEvento};
 use crate::protocolo::{
-    EventoResumenJson, IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson,
-    ReservarResponseJson, RespuestaServidor, SolicitudCliente, SugerirResponseJson,
+    AnalyticsResponseJson, ComprasAnalyticsJson, EventoAnalyticsJson, EventoResumenJson,
+    IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson, ReservarResponseJson,
+    RespuestaServidor, SolicitudCliente, SugerirResponseJson,
 };
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,6 +30,7 @@ pub struct SesionCliente {
     pagos: Arc<dyn GestorPagos>,
     notificador: Arc<dyn NotificadorMail>,
     registro: Arc<dyn RegistroCompras>,
+    estadisticas: Arc<EstadisticasCompras>,
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
     ultimo_pedido: Mutex<PedidoId>,
@@ -44,12 +47,20 @@ impl SesionCliente {
         let pagos: Arc<dyn GestorPagos> = Arc::new(GestorPagosSinCobro);
         let notificador: Arc<dyn NotificadorMail> = Arc::new(NotificadorMailSinEnvio);
         let registro: Arc<dyn RegistroCompras> = Arc::new(RegistroComprasSinRegistro);
+        let estadisticas = Arc::new(EstadisticasCompras::default());
         Self {
-            orquestador: Self::armar_orquestador(&motor, &pagos, &notificador, &registro),
+            orquestador: Self::armar_orquestador(
+                &motor,
+                &pagos,
+                &notificador,
+                &registro,
+                &estadisticas,
+            ),
             motor,
             pagos,
             notificador,
             registro,
+            estadisticas,
             estado_cluster: None,
             ultimo_pedido: Mutex::new(0),
         }
@@ -94,22 +105,33 @@ impl SesionCliente {
         }
     }
 
-    /// Arma el orquestador de compra con el motor, el gestor de pagos, el notificador y el
-    /// registro dados.
+    /// Arma el orquestador de compra con el motor, el gestor de pagos y el notificador dados.
+    ///
+    /// Cada compra se anota en dos registros: las estadísticas de la sesión, que alimentan los
+    /// analytics, y el `registro` que se haya configurado.
     fn armar_orquestador(
         motor: &Arc<dyn MotorReserva>,
         pagos: &Arc<dyn GestorPagos>,
         notificador: &Arc<dyn NotificadorMail>,
         registro: &Arc<dyn RegistroCompras>,
+        estadisticas: &Arc<EstadisticasCompras>,
     ) -> OrquestadorCompra {
+        let estadisticas: Arc<dyn RegistroCompras> = Arc::clone(estadisticas) as _;
+        let registros = RegistroComprasMultiple::nuevo(vec![estadisticas, Arc::clone(registro)]);
         OrquestadorCompra::nuevo(Arc::clone(motor), Arc::clone(pagos))
             .con_notificador(Arc::clone(notificador))
-            .con_registro(Arc::clone(registro))
+            .con_registro(Arc::new(registros))
     }
 
     /// Arma de nuevo el orquestador con las piezas que tiene la sesión.
     fn rearmar_orquestador(&self) -> OrquestadorCompra {
-        Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador, &self.registro)
+        Self::armar_orquestador(
+            &self.motor,
+            &self.pagos,
+            &self.notificador,
+            &self.registro,
+            &self.estadisticas,
+        )
     }
 
     /// Crea una sesión que acepta solicitudes solo cuando el estado de cluster local es líder.
@@ -152,6 +174,20 @@ impl SesionCliente {
             Err(error) if es_rechazo_de_negocio(&error) => RespuestaServidor::ResultadoReserva(
                 ReservarResponseJson::fallida(error.to_string()),
             ),
+            Err(error) => RespuestaServidor::error(error.to_string()),
+        }
+    }
+
+    /// Arma la respuesta de analytics: las métricas de cada evento y los contadores del nodo.
+    ///
+    /// La recaudación de un evento es el precio por asiento por las entradas vendidas, igual
+    /// que el monto que se cobra en cada compra.
+    fn analytics(&self) -> RespuestaServidor {
+        match self.motor.listar_eventos(ahora_unix_ms()) {
+            Ok(resumenes) => RespuestaServidor::Analytics(AnalyticsResponseJson::nuevo(
+                resumenes.iter().map(evento_analytics_json).collect(),
+                compras_analytics_json(&self.estadisticas.resumen()),
+            )),
             Err(error) => RespuestaServidor::error(error.to_string()),
         }
     }
@@ -202,6 +238,7 @@ impl SesionCliente {
         }
 
         match solicitud {
+            SolicitudCliente::ConsultarAnalytics => self.analytics(),
             SolicitudCliente::ListarEventos => self
                 .motor
                 .listar_eventos(ahora_unix_ms())
@@ -273,6 +310,34 @@ fn evento_resumen_json(resumen: &ResumenEvento) -> EventoResumenJson {
         a_u64(resumen.reservados),
         a_u64(resumen.vendidos),
     )
+}
+
+/// Traduce el estado de un evento del dominio a sus métricas de analytics.
+fn evento_analytics_json(resumen: &ResumenEvento) -> EventoAnalyticsJson {
+    let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
+    EventoAnalyticsJson {
+        evento_id: resumen.evento_id,
+        nombre: resumen.nombre.clone(),
+        asientos_totales: a_u64(resumen.total),
+        asientos_libres: a_u64(resumen.libres),
+        asientos_reservados: a_u64(resumen.reservados),
+        entradas_vendidas: a_u64(resumen.vendidos),
+        ingresados: a_u64(resumen.ingresados),
+        pendientes_de_ingreso: a_u64(resumen.vendidos.saturating_sub(resumen.ingresados)),
+        recaudacion: monto_total(resumen.vendidos),
+    }
+}
+
+/// Traduce los contadores de compras del nodo al mensaje de analytics.
+fn compras_analytics_json(resumen: &ResumenCompras) -> ComprasAnalyticsJson {
+    ComprasAnalyticsJson {
+        cobros_aprobados: resumen.cobros_aprobados,
+        cobros_rechazados: resumen.cobros_rechazados,
+        cobros_inciertos: resumen.cobros_inciertos,
+        ventas_confirmadas: resumen.ventas_confirmadas,
+        entradas_vendidas: resumen.entradas_vendidas,
+        recaudacion: resumen.recaudacion,
+    }
 }
 
 /// Monto provisorio de una compra: el precio por asiento por la cantidad de asientos.

@@ -6,7 +6,10 @@
 //! Las estructuras experimentales de Protocol Buffers (`prost`) se encuentran separadas
 //! en el submódulo [`proto`].
 
+pub mod analytics_response_json;
+pub mod compras_analytics_json;
 pub mod estado_pago;
+pub mod evento_analytics_json;
 pub mod evento_resumen_json;
 pub mod formato_protocolo;
 pub mod ingreso_request_json;
@@ -24,7 +27,10 @@ pub mod solicitud_pago_json;
 pub mod sugerir_request_json;
 pub mod sugerir_response_json;
 
+pub use analytics_response_json::AnalyticsResponseJson;
+pub use compras_analytics_json::ComprasAnalyticsJson;
 pub use estado_pago::EstadoPago;
+pub use evento_analytics_json::EventoAnalyticsJson;
 pub use evento_resumen_json::EventoResumenJson;
 pub use formato_protocolo::FormatoProtocolo;
 pub use ingreso_request_json::IngresoRequestJson;
