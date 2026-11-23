@@ -35,6 +35,13 @@ pub const TTL_RESERVA_SEGUNDOS_DEFAULT: u64 = 120;
 /// cubre la compra entera, y el cobro es una parte de ella.
 pub const TIMEOUT_COBRO_MS_DEFAULT: u64 = 25_000;
 
+/// Tiempo máximo, en milisegundos, que se espera cada paso de un envío de mail (conectar,
+/// enviar y recibir la respuesta) antes de darlo por fallido.
+///
+/// Es menor que el del cobro porque el mail no está en el camino crítico de la compra: lo
+/// envían los hilos de la cola de mails, no el worker que atiende al cliente.
+pub const TIMEOUT_MAIL_MS_DEFAULT: u64 = 5_000;
+
 /// Precio provisorio de un asiento. El enunciado no define precios: el monto de una compra
 /// es este valor por la cantidad de asientos, hasta que el equipo decida otra cosa.
 pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
@@ -78,6 +85,18 @@ pub const RUTA_LOG_PAGOS_DEFAULT: &str = "logs/pagos_mes.jsonl";
 /// Ruta predeterminada del log de despachos de tickets digitales por correo.
 pub const RUTA_LOG_MAILS_DEFAULT: &str = "logs/mails_enviados.log";
 
+/// Directorio predeterminado para los archivos WAL y logs batch de persistencia.
+pub const DIR_DATOS_DEFAULT: &str = "data";
+
+/// Prefijo de los archivos de Sharded WAL por evento (`wal_evento_{id}.jsonl`).
+pub const PREFIJO_WAL_EVENTO: &str = "wal_evento_";
+
+/// Prefijo de los archivos de ventas concretadas para el batch diario (`ventas_YYYY_MM_DD.jsonl`).
+pub const PREFIJO_LOG_VENTAS: &str = "ventas_";
+
+/// Prefijo de los archivos de pagos para el batch mensual (`pagos_YYYY_MM.jsonl`).
+pub const PREFIJO_LOG_PAGOS: &str = "pagos_";
+
 /// Ruta de salida para los datos crudos del benchmark de protocolos en formato CSV.
 pub const RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV: &str =
     "docs/experimentos/01_protocolos/datos_crudos.csv";
@@ -88,6 +107,40 @@ pub const RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV: &str =
 
 /// Latencia de red artificial simulada por omisión en el servicio de pagos (en milisegundos).
 pub const LATENCIA_MS_PAGOS_DEFAULT: u64 = 30;
+
+// ============================================================================
+// Simulación del Mock de Mail
+// ============================================================================
+
+/// Latencia artificial simulada por omisión en el servicio de mail (en milisegundos).
+///
+/// Es cero para que, sin flags, el mock responda de inmediato.
+pub const LATENCIA_MS_MAIL_DEFAULT: u64 = 0;
+
+// ============================================================================
+// Cola de Mails
+// ============================================================================
+
+/// Cantidad máxima de mails que esperan en la cola antes de descartar los nuevos.
+pub const COLA_MAIL_CAPACIDAD_DEFAULT: usize = 1500;
+
+/// Hilos que envían los mails de la cola.
+pub const COLA_MAIL_HILOS_DEFAULT: usize = 4;
+
+/// Intentos de envío por mail antes de darlo por no entregado.
+pub const COLA_MAIL_INTENTOS_DEFAULT: u32 = 5;
+
+/// Espera, en milisegundos, antes del primer reintento; se duplica en cada reintento.
+pub const COLA_MAIL_ESPERA_INICIAL_MS_DEFAULT: u64 = 200;
+
+/// Ruta predeterminada del log de mails que no se pudieron entregar.
+pub const RUTA_LOG_MAILS_FALLIDOS_DEFAULT: &str = "logs/mails_fallidos.jsonl";
+
+/// Prefijo del log de mails no entregados de cada nodo (`{prefijo}{id_nodo}.jsonl`).
+///
+/// Cada nodo usa su propio archivo, como el WAL usa su propio directorio, para que varios
+/// nodos en la misma máquina no escriban en el mismo log.
+pub const PREFIJO_LOG_MAILS_FALLIDOS_NODO: &str = "logs/mails_fallidos_nodo_";
 
 // ============================================================================
 // Parámetros Estadísticos y de Benchmarking

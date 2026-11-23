@@ -2,7 +2,8 @@
 
 use crate::cluster::estado_cluster::EstadoCluster;
 use crate::compra::{
-    GestorPagos, GestorPagosSinCobro, OrquestadorCompra, ResultadoCompra, SolicitudCompra,
+    GestorPagos, GestorPagosSinCobro, NotificadorMail, NotificadorMailSinEnvio, OrquestadorCompra,
+    ResultadoCompra, SolicitudCompra,
 };
 use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
@@ -13,23 +14,25 @@ use crate::protocolo::{
     SolicitudCliente, SugerirResponseJson,
 };
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
 ///
 /// Sugerir asientos y validar ingresos van directo al motor. Una compra pasa por el
-/// [`OrquestadorCompra`], que reserva, cobra y confirma o libera. El pedido que exige
-/// el motor lo numera la sesión y el tiempo (`ahora`) se mide en milisegundos desde
-/// que se creó.
+/// [`OrquestadorCompra`], que reserva, cobra, confirma o libera y avisa por mail. El pedido
+/// que exige el motor lo numera la sesión. El tiempo (`ahora`) se mide en milisegundos desde
+/// la época Unix, un origen común a todos los nodos y que sigue valiendo después de un
+/// reinicio, así los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
 ///
 /// Vinculada a un cluster (ver [`con_cluster`](Self::con_cluster)), la sesión solo
 /// procesa peticiones mientras el nodo local es líder; si no, responde
 /// [`RespuestaServidor::NoSoyLider`] con la dirección del líder conocido.
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
+    pagos: Arc<dyn GestorPagos>,
+    notificador: Arc<dyn NotificadorMail>,
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
-    inicio: Instant,
     ultimo_pedido: Mutex<PedidoId>,
 }
 
@@ -37,24 +40,59 @@ impl SesionCliente {
     /// Crea una sesión que delega las operaciones de negocio en el motor indicado.
     ///
     /// Sin un gestor de pagos real (ver [`con_pagos`](Self::con_pagos)) las compras no
-    /// se cobran: se confirman en el acto.
+    /// se cobran: se confirman en el acto. Sin un notificador (ver
+    /// [`con_notificador`](Self::con_notificador)) no se manda ningún mail.
     pub fn nuevo(motor: Arc<dyn MotorReserva>) -> Self {
+        let pagos: Arc<dyn GestorPagos> = Arc::new(GestorPagosSinCobro);
+        let notificador: Arc<dyn NotificadorMail> = Arc::new(NotificadorMailSinEnvio);
         Self {
-            orquestador: OrquestadorCompra::nuevo(
-                Arc::clone(&motor),
-                Arc::new(GestorPagosSinCobro),
-            ),
+            orquestador: Self::armar_orquestador(&motor, &pagos, &notificador),
             motor,
+            pagos,
+            notificador,
             estado_cluster: None,
-            inicio: Instant::now(),
             ultimo_pedido: Mutex::new(0),
         }
     }
 
     /// Hace que las compras de la sesión se cobren con el gestor de pagos indicado.
     pub fn con_pagos(mut self, pagos: Arc<dyn GestorPagos>) -> Self {
-        self.orquestador = OrquestadorCompra::nuevo(Arc::clone(&self.motor), pagos);
+        self.pagos = pagos;
+        self.orquestador = Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador);
         self
+    }
+
+    /// Hace que las compras confirmadas avisen al comprador con el notificador indicado.
+    ///
+    /// Puede combinarse con [`con_pagos`](Self::con_pagos) en cualquier orden: la sesión
+    /// recuerda ambos y rearma el orquestador con los dos.
+    pub fn con_notificador(mut self, notificador: Arc<dyn NotificadorMail>) -> Self {
+        self.notificador = notificador;
+        self.orquestador = Self::armar_orquestador(&self.motor, &self.pagos, &self.notificador);
+        self
+    }
+
+    /// Hace que el próximo pedido de la sesión sea `ultimo + 1`.
+    ///
+    /// Sirve al arrancar con un estado recuperado (por ejemplo, de un WAL): los pedidos que ya
+    /// existen no se pueden repetir, porque el motor identifica cada reserva por su pedido y
+    /// un número ya usado se tomaría por un reintento del pedido anterior. Con cero (o sin
+    /// llamarlo) el primer pedido es el 1.
+    pub fn con_ultimo_pedido(self, ultimo: PedidoId) -> Self {
+        Self {
+            ultimo_pedido: Mutex::new(ultimo),
+            ..self
+        }
+    }
+
+    /// Arma el orquestador de compra con el motor, el gestor de pagos y el notificador dados.
+    fn armar_orquestador(
+        motor: &Arc<dyn MotorReserva>,
+        pagos: &Arc<dyn GestorPagos>,
+        notificador: &Arc<dyn NotificadorMail>,
+    ) -> OrquestadorCompra {
+        OrquestadorCompra::nuevo(Arc::clone(motor), Arc::clone(pagos))
+            .con_notificador(Arc::clone(notificador))
     }
 
     /// Vincula la sesión a la copia del estado del cluster que publica
@@ -85,11 +123,6 @@ impl SesionCliente {
         ))
     }
 
-    /// Milisegundos transcurridos desde la creación de la sesión (el `ahora` del motor).
-    fn ahora_ms(&self) -> u64 {
-        u64::try_from(self.inicio.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
     /// Asigna el siguiente identificador de pedido, único dentro de la sesión.
     fn nuevo_pedido(&self) -> Result<PedidoId, ErrorReserva> {
         let mut ultimo = self.ultimo_pedido.lock()?;
@@ -102,14 +135,15 @@ impl SesionCliente {
     /// El monto es provisorio: el precio por asiento por la cantidad de asientos.
     fn reservar(&self, solicitud: &ReservarRequestJson) -> RespuestaServidor {
         let compra = self.nuevo_pedido().and_then(|pedido| {
-            let compra = SolicitudCompra::nuevo(
+            let mut compra = SolicitudCompra::nuevo(
                 pedido,
                 solicitud.evento_id,
                 solicitud.asientos.clone(),
                 solicitud.cliente_id,
                 monto_total(solicitud.asientos.len()),
             );
-            let resultado = self.orquestador.comprar(&compra, self.ahora_ms())?;
+            compra.email = solicitud.email.clone();
+            let resultado = self.orquestador.comprar(&compra, ahora_unix_ms())?;
             Ok((compra.transaccion_id(), resultado))
         });
 
@@ -156,7 +190,7 @@ impl SesionCliente {
                 .sugerir_asientos(
                     solicitud.evento_id,
                     solicitud.cantidad as usize,
-                    self.ahora_ms(),
+                    ahora_unix_ms(),
                 )
                 .map(|sugerencia| {
                     RespuestaServidor::AsientosSugeridos(SugerirResponseJson::nuevo(
@@ -185,6 +219,19 @@ impl SesionCliente {
                 .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
         }
     }
+}
+
+/// Milisegundos transcurridos desde la época Unix: el `ahora` que se le pasa al motor.
+///
+/// Es el reloj de pared, así que puede saltar si el sistema ajusta la hora. El dominio lo
+/// tolera: un `ahora` desordenado solo cambia si una reserva se ve vencida un instante
+/// antes o después (ver las reglas del dominio). Si el reloj estuviera antes de 1970 se
+/// devuelve 0.
+fn ahora_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|desde_epoca| u64::try_from(desde_epoca.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Monto provisorio de una compra: el precio por asiento por la cantidad de asientos.

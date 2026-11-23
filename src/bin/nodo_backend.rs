@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tp_besteffort::cluster::{EstadoCluster, MonitorHeartbeat, NodoControl, ServidorControl};
-use tp_besteffort::compra::GestorPagosTcp;
+use tp_besteffort::compra::{
+    ConfiguracionColaMail, GestorPagosTcp, NotificadorMailEnCola, NotificadorMailTcp,
+};
 use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::constantes::{
     EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
-    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA,
+    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO,
 };
 use tp_besteffort::dominio::{Evento, MotorReserva};
 use tp_besteffort::red::{ConfigRed, ServidorTcpAsync, SesionCliente};
@@ -22,17 +24,11 @@ fn main() -> Result<(), String> {
     let motor = crear_motor()?;
 
     if config.nodos_cluster.is_empty() {
-        let sesion = Arc::new(configurar_pagos(SesionCliente::nuevo(motor), &config));
+        let (sesion, cobros) = con_cobros(SesionCliente::nuevo(motor), &config);
+        let (sesion, mails) = con_mails(sesion, &config)?;
         let direccion = format!("{}:{}", HOST_LOCAL_ESCUCHA, config.puerto_clientes);
-        let descripcion = if config.cobrar {
-            format!(
-                "instancia única; cobros en {} (timeout {} ms)",
-                config.direccion_pagos, config.timeout_cobro_ms
-            )
-        } else {
-            String::from("instancia única; sin cobros")
-        };
-        return servir_clientes(sesion, direccion, descripcion);
+        let descripcion = format!("instancia única; {cobros}; {mails}");
+        return servir_clientes(Arc::new(sesion), direccion, descripcion);
     }
 
     iniciar_cluster(config, motor)
@@ -50,14 +46,45 @@ fn crear_motor() -> Result<Arc<dyn MotorReserva>, String> {
     Ok(Arc::new(MotorMutex::nuevo(vec![evento])))
 }
 
-/// Configura el cobro de la sesión según `--sin-pagos` y la dirección del mock de pagos.
-fn configurar_pagos(sesion: SesionCliente, config: &ConfigRed) -> SesionCliente {
+/// Configura el cobro de las compras y devuelve su descripción para el arranque.
+fn con_cobros(sesion: SesionCliente, config: &ConfigRed) -> (SesionCliente, String) {
     if !config.cobrar {
-        return sesion;
+        return (sesion, String::from("sin cobros"));
     }
+
     let timeout = Duration::from_millis(config.timeout_cobro_ms);
     let pagos = GestorPagosTcp::nuevo(config.direccion_pagos.clone(), timeout);
-    sesion.con_pagos(Arc::new(pagos))
+    let descripcion = format!(
+        "cobros en {} (timeout {} ms)",
+        config.direccion_pagos, config.timeout_cobro_ms
+    );
+    (sesion.con_pagos(Arc::new(pagos)), descripcion)
+}
+
+/// Configura el aviso por mail y devuelve su descripción para el arranque.
+///
+/// El envío por TCP va envuelto en una cola con hilos propios, así que un servicio de mail
+/// lento o caído no frena a los workers que atienden a los clientes. Cada nodo registra sus
+/// mails no entregados en su propio archivo.
+fn con_mails(sesion: SesionCliente, config: &ConfigRed) -> Result<(SesionCliente, String), String> {
+    if !config.enviar_mails {
+        return Ok((sesion, String::from("sin mails")));
+    }
+
+    let timeout = Duration::from_millis(config.timeout_mail_ms);
+    let envio = NotificadorMailTcp::nuevo(config.direccion_mail.clone(), timeout);
+    let cola = NotificadorMailEnCola::nuevo(
+        Arc::new(envio),
+        ConfiguracionColaMail {
+            ruta_fallidos: format!("{PREFIJO_LOG_MAILS_FALLIDOS_NODO}{}.jsonl", config.id_nodo),
+            ..ConfiguracionColaMail::default()
+        },
+    )?;
+    let descripcion = format!(
+        "mails en {} (timeout {} ms)",
+        config.direccion_mail, config.timeout_mail_ms
+    );
+    Ok((sesion.con_notificador(Arc::new(cola)), descripcion))
 }
 
 /// Levanta el plano de control del cluster y después el puerto de clientes.
@@ -77,18 +104,13 @@ fn iniciar_cluster(config: ConfigRed, motor: Arc<dyn MotorReserva>) -> Result<()
         .ok_or_else(|| format!("El nodo #{} no figura en la membresía", estado.id_propio))?;
     let direccion_control = nodo_local.direccion_cluster();
     let direccion_clientes = nodo_local.direccion_clientes();
-    let mut descripcion = format!(
-        "nodo #{} {:?}; control en {}; clientes en {}",
+
+    let (sesion, cobros) = con_cobros(SesionCliente::nuevo(motor), &config);
+    let (sesion, mails) = con_mails(sesion, &config)?;
+    let descripcion = format!(
+        "nodo #{} {:?}; control en {}; clientes en {}; {cobros}; {mails}",
         estado.id_propio, estado.rol, direccion_control, direccion_clientes
     );
-    if config.cobrar {
-        descripcion.push_str(&format!(
-            "; cobros en {} (timeout {} ms)",
-            config.direccion_pagos, config.timeout_cobro_ms
-        ));
-    } else {
-        descripcion.push_str("; sin cobros");
-    }
 
     let estado_monitor = estado.clone();
     let (nodo, eventos) = NodoControl::sobre_tcp(estado);
@@ -102,8 +124,7 @@ fn iniciar_cluster(config: ConfigRed, motor: Arc<dyn MotorReserva>) -> Result<()
     monitor.iniciar();
     nodo.iniciar();
 
-    let sesion =
-        Arc::new(configurar_pagos(SesionCliente::nuevo(motor), &config).con_cluster(publicado));
+    let sesion = Arc::new(sesion.con_cluster(publicado));
     let resultado = servir_clientes(sesion, direccion_clientes, descripcion);
     drop(parada_monitor);
     drop(eventos);

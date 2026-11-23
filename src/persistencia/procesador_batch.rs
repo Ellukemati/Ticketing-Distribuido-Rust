@@ -1,0 +1,232 @@
+//! Procesador batch concurrente (MapReduce con `std::thread::scope`) para reportes impositivos.
+
+use crate::constantes::{PREFIJO_LOG_PAGOS, PREFIJO_LOG_VENTAS};
+use crate::persistencia::error_persistencia::ErrorPersistencia;
+use crate::persistencia::registro_pago_batch::RegistroPagoBatch;
+use crate::persistencia::registro_venta_diaria::RegistroVentaDiaria;
+use crate::persistencia::reporte_diario::ReporteDiario;
+use crate::persistencia::reporte_mensual::ReporteMensual;
+use crate::persistencia::resumen_evento_diario::ResumenEventoDiario;
+use crate::protocolo::EstadoPago;
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::thread;
+
+/// Procesa archivos de logs NDJSON en paralelo (fase Map) y consolida resultados (fase Reduce).
+///
+/// # Modelo de Concurrencia
+/// - Cuando hay múltiples archivos de entrada, lanza un hilo por archivo dentro de
+///   `std::thread::scope` (sin estado compartido mutable ni locks).
+/// - Cada hilo produce su agregado parcial y el hilo coordinador combina todos los parciales al
+///   finalizar, garantizando ausencia total de *race conditions* y *deadlocks*.
+pub struct ProcesadorBatch;
+
+impl ProcesadorBatch {
+    /// Busca archivos `ventas_*.jsonl` dentro de `directorio`, filtrando por `fecha` si se indica.
+    pub fn buscar_archivos_ventas(
+        directorio: impl AsRef<Path>,
+        fecha: Option<&str>,
+    ) -> Result<Vec<PathBuf>, ErrorPersistencia> {
+        let patron = fecha.map(|f| format!("{PREFIJO_LOG_VENTAS}{}.jsonl", f.replace('-', "_")));
+        Self::buscar_archivos_por_prefijo(directorio, PREFIJO_LOG_VENTAS, patron.as_deref())
+    }
+
+    /// Busca archivos `pagos_*.jsonl` dentro de `directorio`, filtrando por `periodo` si se indica.
+    pub fn buscar_archivos_pagos(
+        directorio: impl AsRef<Path>,
+        periodo: Option<&str>,
+    ) -> Result<Vec<PathBuf>, ErrorPersistencia> {
+        let patron = periodo.map(|p| format!("{PREFIJO_LOG_PAGOS}{}.jsonl", p.replace('-', "_")));
+        Self::buscar_archivos_por_prefijo(directorio, PREFIJO_LOG_PAGOS, patron.as_deref())
+    }
+
+    /// Genera el [`ReporteDiario`] consolidado a partir de uno o más archivos de ventas NDJSON.
+    pub fn generar_reporte_diario(
+        archivos: &[PathBuf],
+        fecha: impl Into<String>,
+    ) -> Result<ReporteDiario, ErrorPersistencia> {
+        let fecha = fecha.into();
+        if archivos.is_empty() {
+            return Ok(ReporteDiario::vacio(fecha));
+        }
+        if archivos.len() == 1 {
+            return Self::map_archivo_ventas(&archivos[0], &fecha);
+        }
+
+        let parciales: Vec<Result<ReporteDiario, ErrorPersistencia>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(archivos.len());
+            for ruta in archivos {
+                let fecha_ref = fecha.as_str();
+                handles.push(scope.spawn(move || Self::map_archivo_ventas(ruta, fecha_ref)));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or(Err(ErrorPersistencia::LockEnvenenado))
+                })
+                .collect()
+        });
+
+        let mut total = ReporteDiario::vacio(fecha);
+        for parcial in parciales {
+            total.combinar(parcial?);
+        }
+        Ok(total)
+    }
+
+    /// Genera el [`ReporteMensual`] consolidado a partir de uno o más archivos de pagos NDJSON.
+    pub fn generar_reporte_mensual(
+        archivos: &[PathBuf],
+        periodo: impl Into<String>,
+    ) -> Result<ReporteMensual, ErrorPersistencia> {
+        let periodo = periodo.into();
+        if archivos.is_empty() {
+            return Ok(ReporteMensual::vacio(periodo));
+        }
+        if archivos.len() == 1 {
+            return Self::map_archivo_pagos(&archivos[0], &periodo);
+        }
+
+        let parciales: Vec<Result<ReporteMensual, ErrorPersistencia>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(archivos.len());
+            for ruta in archivos {
+                let periodo_ref = periodo.as_str();
+                handles.push(scope.spawn(move || Self::map_archivo_pagos(ruta, periodo_ref)));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or(Err(ErrorPersistencia::LockEnvenenado))
+                })
+                .collect()
+        });
+
+        let mut total = ReporteMensual::vacio(periodo);
+        for parcial in parciales {
+            total.combinar(parcial?);
+        }
+        Ok(total)
+    }
+
+    /// Fase Map de un archivo de ventas diario.
+    fn map_archivo_ventas(ruta: &Path, fecha: &str) -> Result<ReporteDiario, ErrorPersistencia> {
+        let archivo = File::open(ruta)?;
+        let lector = BufReader::new(archivo);
+        let mut reporte = ReporteDiario::vacio(fecha);
+        reporte.archivos_procesados = 1;
+
+        for (indice, linea) in lector.lines().enumerate() {
+            let linea = linea?;
+            let texto = linea.trim();
+            if texto.is_empty() {
+                continue;
+            }
+            let venta: RegistroVentaDiaria = serde_json::from_str(texto).map_err(|error| {
+                ErrorPersistencia::Deserializacion {
+                    linea: indice + 1,
+                    detalle: error.to_string(),
+                }
+            })?;
+
+            let entradas = u64::try_from(venta.asientos.len()).unwrap_or(u64::MAX);
+            reporte.ventas_totales = reporte.ventas_totales.saturating_add(1);
+            reporte.entradas_totales = reporte.entradas_totales.saturating_add(entradas);
+            reporte.recaudacion_total = reporte.recaudacion_total.saturating_add(venta.monto);
+
+            let resumen = reporte
+                .por_evento
+                .entry(venta.evento_id)
+                .or_insert_with(|| ResumenEventoDiario {
+                    evento_id: venta.evento_id,
+                    ..ResumenEventoDiario::default()
+                });
+            resumen.ventas_concretadas = resumen.ventas_concretadas.saturating_add(1);
+            resumen.entradas_vendidas = resumen.entradas_vendidas.saturating_add(entradas);
+            resumen.recaudacion_total = resumen.recaudacion_total.saturating_add(venta.monto);
+        }
+
+        Ok(reporte)
+    }
+
+    /// Fase Map de un archivo de pagos mensual.
+    fn map_archivo_pagos(ruta: &Path, periodo: &str) -> Result<ReporteMensual, ErrorPersistencia> {
+        let archivo = File::open(ruta)?;
+        let lector = BufReader::new(archivo);
+        let mut reporte = ReporteMensual::vacio(periodo);
+        reporte.archivos_procesados = 1;
+
+        for (indice, linea) in lector.lines().enumerate() {
+            let linea = linea?;
+            let texto = linea.trim();
+            if texto.is_empty() {
+                continue;
+            }
+            let pago: RegistroPagoBatch = serde_json::from_str(texto).map_err(|error| {
+                ErrorPersistencia::Deserializacion {
+                    linea: indice + 1,
+                    detalle: error.to_string(),
+                }
+            })?;
+
+            let clave_estado = nombre_estado_pago(&pago.estado);
+            reporte.operaciones_totales = reporte.operaciones_totales.saturating_add(1);
+            reporte.monto_total_general = reporte.monto_total_general.saturating_add(pago.monto);
+
+            let resumen = reporte
+                .por_estado
+                .entry(clave_estado.to_owned())
+                .or_default();
+            resumen.cantidad_operaciones = resumen.cantidad_operaciones.saturating_add(1);
+            resumen.monto_total = resumen.monto_total.saturating_add(pago.monto);
+        }
+
+        Ok(reporte)
+    }
+
+    /// Busca archivos `.jsonl` con el prefijo indicado o con nombre exacto si `nombre_exacto` está presente.
+    fn buscar_archivos_por_prefijo(
+        directorio: impl AsRef<Path>,
+        prefijo: &str,
+        nombre_exacto: Option<&str>,
+    ) -> Result<Vec<PathBuf>, ErrorPersistencia> {
+        let dir = directorio.as_ref();
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+
+        let mut rutas = Vec::new();
+        for entrada in fs::read_dir(dir)? {
+            let entrada = entrada?;
+            let path = entrada.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(nombre) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let coincide = match nombre_exacto {
+                Some(esperado) => nombre == esperado,
+                None => nombre.starts_with(prefijo) && nombre.ends_with(".jsonl"),
+            };
+            if coincide {
+                rutas.push(path);
+            }
+        }
+        rutas.sort();
+        Ok(rutas)
+    }
+}
+
+/// Nombre canónico del estado de pago para el agrupamiento del reporte mensual.
+fn nombre_estado_pago(estado: &EstadoPago) -> &'static str {
+    match estado {
+        EstadoPago::Aprobado => "Aprobado",
+        EstadoPago::Rechazado => "Rechazado",
+        EstadoPago::ErrorServicio => "ErrorServicio",
+    }
+}

@@ -2,8 +2,9 @@
 
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
-    HOST_LOCAL_LOOPBACK, PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT,
-    RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
+    HOST_LOCAL_LOOPBACK, PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT,
+    PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT,
+    TIMEOUT_MAIL_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
 };
 use ini::Ini;
 use std::path::Path;
@@ -25,6 +26,12 @@ pub struct ConfigRed {
     pub direccion_pagos: String,
     /// Tiempo máximo, en milisegundos, que se espera cada paso de un cobro.
     pub timeout_cobro_ms: u64,
+    /// Si es `false`, las compras confirmadas no mandan mail al comprador.
+    pub enviar_mails: bool,
+    /// Dirección `host:puerto` del servicio de mail.
+    pub direccion_mail: String,
+    /// Tiempo máximo, en milisegundos, que se espera cada paso de un envío de mail.
+    pub timeout_mail_ms: u64,
 }
 
 impl Default for ConfigRed {
@@ -37,6 +44,9 @@ impl Default for ConfigRed {
             cobrar: true,
             direccion_pagos: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_MOCK_PAGOS_DEFAULT}"),
             timeout_cobro_ms: TIMEOUT_COBRO_MS_DEFAULT,
+            enviar_mails: true,
+            direccion_mail: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_MOCK_MAIL_DEFAULT}"),
+            timeout_mail_ms: TIMEOUT_MAIL_MS_DEFAULT,
         }
     }
 }
@@ -73,6 +83,24 @@ impl ConfigRed {
                 format!("timeout_cobro_ms inválido en '{}': {error}", ruta.display())
             })?;
         }
+        if let Some(valor) = seccion.get("timeout_mail_ms") {
+            config.timeout_mail_ms = valor.parse().map_err(|error| {
+                format!("timeout_mail_ms inválido en '{}': {error}", ruta.display())
+            })?;
+        }
+        if let Some(mail) = ini.section(Some("servidor_mail")) {
+            let host = mail.get("host").unwrap_or(HOST_LOCAL_LOOPBACK);
+            let puerto: u16 = match mail.get("puerto") {
+                Some(valor) => valor.parse().map_err(|error| {
+                    format!(
+                        "puerto inválido en [servidor_mail] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?,
+                None => PUERTO_MOCK_MAIL_DEFAULT,
+            };
+            config.direccion_mail = format!("{host}:{puerto}");
+        }
         if let Some(pagos) = ini.section(Some("servidor_pagos")) {
             let host = pagos.get("host").unwrap_or(HOST_LOCAL_LOOPBACK);
             let puerto: u16 = match pagos.get("puerto") {
@@ -103,7 +131,8 @@ impl ConfigRed {
     /// Lee `config.ini` o la ruta indicada por `--config`, y luego aplica los argumentos CLI.
     ///
     /// Los argumentos `--id`, `--puerto`, `--ttl-reserva-segundos`, `--pagos`,
-    /// `--timeout-cobro-ms` y `--sin-pagos` tienen prioridad sobre el archivo INI.
+    /// `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms` y `--sin-mail`
+    /// tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let ruta = Self::ruta_configuracion(args)?;
         let id_nodo = Self::id_nodo_argumentos(args)?;
@@ -268,6 +297,23 @@ impl ConfigRed {
                 }
                 "--sin-pagos" => {
                     self.cobrar = false;
+                    indice += 1;
+                }
+                "--mail" => {
+                    self.direccion_mail = Self::valor_argumento(args, indice, "--mail")?.to_owned();
+                    indice += 2;
+                }
+                "--timeout-mail-ms" => {
+                    self.timeout_mail_ms =
+                        Self::valor_argumento(args, indice, "--timeout-mail-ms")?
+                            .parse()
+                            .map_err(|error| {
+                                format!("Valor inválido para --timeout-mail-ms: {error}")
+                            })?;
+                    indice += 2;
+                }
+                "--sin-mail" => {
+                    self.enviar_mails = false;
                     indice += 1;
                 }
                 argumento if argumento.starts_with("--") => {

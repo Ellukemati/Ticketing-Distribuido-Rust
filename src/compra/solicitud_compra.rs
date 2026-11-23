@@ -15,10 +15,14 @@ pub struct SolicitudCompra {
     pub cliente_id: u32,
     /// Importe total a cobrar.
     pub monto: u64,
+    /// Correo al que se envían las entradas si la compra se confirma.
+    ///
+    /// Si falta, la compra se hace igual pero no se envía ningún mail.
+    pub email: Option<String>,
 }
 
 impl SolicitudCompra {
-    /// Construye una solicitud de compra.
+    /// Construye una solicitud de compra, sin email.
     pub fn nuevo(
         pedido: PedidoId,
         evento_id: u32,
@@ -32,7 +36,14 @@ impl SolicitudCompra {
             asientos,
             cliente_id,
             monto,
+            email: None,
         }
+    }
+
+    /// Indica el correo al que se enviarán las entradas.
+    pub fn con_email(mut self, email: impl Into<String>) -> Self {
+        self.email = Some(email.into());
+        self
     }
 
     /// Identificador de la transacción de cobro (`TX-{evento}-P{pedido}`).
