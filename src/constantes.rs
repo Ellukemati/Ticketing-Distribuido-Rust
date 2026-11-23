@@ -41,6 +41,13 @@ pub const TTL_RESERVA_SEGUNDOS_DEFAULT: u64 = 120;
 /// cubre la compra entera, y el cobro es una parte de ella.
 pub const TIMEOUT_COBRO_MS_DEFAULT: u64 = 25_000;
 
+/// Tiempo máximo, en milisegundos, que se espera cada paso de un envío de mail (conectar,
+/// enviar y recibir la respuesta) antes de darlo por fallido.
+///
+/// Es menor que el del cobro porque el mail no está en el camino crítico de la compra: lo
+/// envían los hilos de la cola de mails, no el worker que atiende al cliente.
+pub const TIMEOUT_MAIL_MS_DEFAULT: u64 = 5_000;
+
 /// Precio provisorio de un asiento. El enunciado no define precios: el monto de una compra
 /// es este valor por la cantidad de asientos, hasta que el equipo decida otra cosa.
 pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
@@ -111,6 +118,12 @@ pub const COLA_MAIL_ESPERA_INICIAL_MS_DEFAULT: u64 = 200;
 
 /// Ruta predeterminada del log de mails que no se pudieron entregar.
 pub const RUTA_LOG_MAILS_FALLIDOS_DEFAULT: &str = "logs/mails_fallidos.jsonl";
+
+/// Prefijo del log de mails no entregados de cada nodo (`{prefijo}{id_nodo}.jsonl`).
+///
+/// Cada nodo usa su propio archivo, como el WAL usa su propio directorio, para que varios
+/// nodos en la misma máquina no escriban en el mismo log.
+pub const PREFIJO_LOG_MAILS_FALLIDOS_NODO: &str = "logs/mails_fallidos_nodo_";
 
 // ============================================================================
 // Parámetros Estadísticos y de Benchmarking
