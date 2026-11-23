@@ -14,21 +14,21 @@ use crate::protocolo::{
     SolicitudCliente, SugerirResponseJson,
 };
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
 ///
 /// Sugerir asientos y validar ingresos van directo al motor. Una compra pasa por el
 /// [`OrquestadorCompra`], que reserva, cobra, confirma o libera y avisa por mail. El pedido que exige
-/// el motor lo numera la sesión y el tiempo (`ahora`) se mide en milisegundos desde
-/// que se creó.
+/// el motor lo numera la sesión. El tiempo (`ahora`) se mide en milisegundos desde la época
+/// Unix, un origen común a todos los nodos y que sigue valiendo después de un reinicio, así
+/// los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
     pagos: Arc<dyn GestorPagos>,
     notificador: Arc<dyn NotificadorMail>,
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
-    inicio: Instant,
     ultimo_pedido: Mutex<PedidoId>,
 }
 
@@ -47,7 +47,6 @@ impl SesionCliente {
             pagos,
             notificador,
             estado_cluster: None,
-            inicio: Instant::now(),
             ultimo_pedido: Mutex::new(0),
         }
     }
@@ -90,11 +89,6 @@ impl SesionCliente {
         }
     }
 
-    /// Milisegundos transcurridos desde la creación de la sesión (el `ahora` del motor).
-    fn ahora_ms(&self) -> u64 {
-        u64::try_from(self.inicio.elapsed().as_millis()).unwrap_or(u64::MAX)
-    }
-
     /// Asigna el siguiente identificador de pedido, único dentro de la sesión.
     fn nuevo_pedido(&self) -> Result<PedidoId, ErrorReserva> {
         let mut ultimo = self.ultimo_pedido.lock()?;
@@ -115,7 +109,7 @@ impl SesionCliente {
                 monto_total(solicitud.asientos.len()),
             );
             compra.email = solicitud.email.clone();
-            let resultado = self.orquestador.comprar(&compra, self.ahora_ms())?;
+            let resultado = self.orquestador.comprar(&compra, ahora_unix_ms())?;
             Ok((compra.transaccion_id(), resultado))
         });
 
@@ -179,7 +173,7 @@ impl SesionCliente {
                 .sugerir_asientos(
                     solicitud.evento_id,
                     solicitud.cantidad as usize,
-                    self.ahora_ms(),
+                    ahora_unix_ms(),
                 )
                 .map(|sugerencia| {
                     RespuestaServidor::AsientosSugeridos(SugerirResponseJson::nuevo(
@@ -208,6 +202,19 @@ impl SesionCliente {
                 .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
         }
     }
+}
+
+/// Milisegundos transcurridos desde la época Unix: el `ahora` que se le pasa al motor.
+///
+/// Es el reloj de pared, así que puede saltar si el sistema ajusta la hora. El dominio lo
+/// tolera: un `ahora` desordenado solo cambia si una reserva se ve vencida un instante
+/// antes o después (ver las reglas del dominio). Si el reloj estuviera antes de 1970 se
+/// devuelve 0.
+fn ahora_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|desde_epoca| u64::try_from(desde_epoca.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Monto provisorio de una compra: el precio por asiento por la cantidad de asientos.

@@ -5,5 +5,6 @@
 
 pub mod gestor_pagos_falso;
 pub mod mock_mail_real;
+pub mod motor_espia;
 pub mod notificador_mail_falso;
 pub mod procesador_falso;
