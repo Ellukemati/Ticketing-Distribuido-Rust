@@ -75,6 +75,9 @@ métodos reciben `&self` y devuelven `Result<_, ErrorReserva>`.
 | `liberar_reserva(evento, pedido)` | Devuelve los asientos a `Libre`. Falla si el pedido ya se confirmó. |
 | `validar_ingreso(evento, ticket, molinete)` | Consume el ticket. Devuelve `false` si no existe, es de otro evento o ya se usó. |
 
+- **Ingresos:** el `ResumenEvento` incluye `ingresados`, las entradas ya usadas en un
+  molinete. Es un contador dentro del estado del evento, así que sube en la misma
+  operación que marca el ticket como usado y nunca se desajusta de los tickets.
 - **Cartelera:** `listar_eventos` resume cada evento por separado (libres,
   reservados y vendidos suman el total) pero no es una foto simultánea de todo
   el catálogo. Los motores recorren los eventos de a uno, sin tomar nunca dos

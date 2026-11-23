@@ -174,9 +174,12 @@ Para la entrega y los check-ins, mediremos 10.000 operaciones con ambos modos:
      `{"tipo": "ResultadoIngreso", "permitido": true}` (o `false` si ya fue
      usado o no existe).
 5. **`ConsultarAnalytics`**:
-   - Request: `{"tipo": "ConsultarAnalytics", "evento_id": 1}`
-   - Response: Estadísticas de asientos libres, entradas vendidas, ingresos
-     validados y recaudación.
+   - Request: `{"tipo": "ConsultarAnalytics"}` (sin campos: responde todos los
+     eventos).
+   - Response: métricas de cada evento (asientos libres y reservados, entradas
+     vendidas, ingresados, pendientes de ingreso y recaudación) y, aparte,
+     los contadores de cobros y ventas del nodo desde que arrancó:
+     `{"tipo": "Analytics", "eventos": [{"evento_id": 1, "nombre": "Final", "asientos_totales": 200, "asientos_libres": 195, "asientos_reservados": 0, "entradas_vendidas": 5, "ingresados": 2, "pendientes_de_ingreso": 3, "recaudacion": 5000}], "compras": {"cobros_aprobados": 2, "cobros_rechazados": 0, "cobros_inciertos": 0, "ventas_confirmadas": 2, "entradas_vendidas": 5, "recaudacion": 5000}}`
 
 ---
 

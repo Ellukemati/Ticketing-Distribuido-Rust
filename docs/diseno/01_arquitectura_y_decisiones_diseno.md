@@ -263,6 +263,26 @@ ni de los molinetes.
     nodo procesa $X$ ventas o cada $500\text{ ms}$, un hilo publicador envía un
     snapshot JSON por el socket a los monitores conectados.
 
+**Resolución (implementación actual)**: se adoptó la Opción A, consulta *pull* por
+el mismo socket de clientes (`ConsultarAnalytics`), con estas precisiones:
+
+- **Ingresos:** cada evento lleva un contador `ingresados` dentro de su estado,
+  que se incrementa en la misma operación (bajo el mismo lock) que marca el
+  ticket como usado. Consultarlo es O(1) y, como el WAL se reproduce con
+  `validar_ingreso`, se recupera solo tras una caída.
+- **Disponibilidad:** libres, reservados y vendidos se calculan recorriendo los
+  asientos, porque el vencimiento de las reservas depende del instante de la
+  consulta y no se puede mantener en un contador. Su costo sobre las ventas se
+  mide en el experimento de analytics.
+- **Recaudación por evento:** precio por asiento por entradas vendidas. Los
+  montos reales de cada compra todavía no viajan al WAL.
+- **Cobros y ventas del nodo:** contadores atómicos (`EstadisticasCompras`) que
+  alimenta el orquestador a través de `RegistroCompras`. Viven en memoria y
+  arrancan en cero con cada nodo.
+- **Opción B descartada:** el servidor es pedido/respuesta por línea, y una
+  suscripción obligaría a que cada conexión tenga un hilo emisor y estado
+  propio. Consultas pull repetidas dan el mismo efecto en tiempo real.
+
 ---
 
 ### Decisión 7: Procesos Batch Impositivos (Diario y Mensual)
