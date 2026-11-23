@@ -1,6 +1,6 @@
 //! Motor de reservas con memoria compartida: un `Mutex` por evento.
 //!
-//! Diseño en `docs/09_diseno_variantes_concurrencia.md`, sección 4.1.
+//! Diseño en `docs/10_diseno_variantes_concurrencia.md`, sección 4.1.
 
 use crate::concurrencia::estado_evento::EstadoEvento;
 use crate::constantes::TTL_RESERVA_MS_DEFAULT;
@@ -27,11 +27,21 @@ pub struct MotorMutex {
 }
 
 impl MotorMutex {
-    /// Crea un motor con `eventos`. Si dos eventos tienen el mismo id, queda el último.
+    /// Crea un motor con `eventos`, todos sin asientos vendidos ni tickets emitidos.
+    ///
+    /// Si dos eventos tienen el mismo id, queda el último.
     pub fn nuevo(eventos: Vec<Evento>) -> Self {
-        let eventos = eventos
+        Self::desde_estados(eventos.into_iter().map(EstadoEvento::nuevo).collect())
+    }
+
+    /// Crea un motor con `estados` ya construidos, por ejemplo recuperados de un WAL.
+    ///
+    /// Conservan sus asientos reservados y vendidos, sus tickets emitidos y cuáles de ellos
+    /// ya se usaron en un molinete. Si dos estados tienen el mismo id, queda el último.
+    pub fn desde_estados(estados: Vec<EstadoEvento>) -> Self {
+        let eventos = estados
             .into_iter()
-            .map(|evento| (evento.id(), Mutex::new(EstadoEvento::nuevo(evento))))
+            .map(|estado| (estado.evento().id(), Mutex::new(estado)))
             .collect();
         Self { eventos }
     }
