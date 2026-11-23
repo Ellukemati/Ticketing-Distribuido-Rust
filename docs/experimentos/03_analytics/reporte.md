@@ -101,11 +101,19 @@ por segundo): lo que se sostiene es el orden de magnitud, no el valor exacto.
   asientos las ventas caen un 26 % con un lector y un 79 % con ocho, aunque cada
   consulta dure menos de 3 µs: el costo es la competencia por el lock, no el
   recorrido.
-- **Con `MotorMutex` y 50.000 asientos aparece inanición.** Durante esas corridas
-  la CPU media fue de 1,2 núcleos, frente a 3,6 sin lectores: los vendedores
-  estaban bloqueados esperando el lock mientras los lectores lo volvían a tomar
-  apenas lo soltaban. Es coherente con que el `Mutex` de la biblioteca estándar no
-  es equitativo, pero eso es una explicación y no se midió directamente.
+- **Con `MotorMutex` y 50.000 asientos aparece una inanición casi total.** Los
+  lectores ocupan el lock entre el 97 % y el 99 % del tiempo (consultas por segundo
+  por duración de cada una: 37.546 × 26,3 µs con un lector, y lo mismo con 4 y con
+  8, porque el lock ya está saturado). Los vendedores no se detienen del todo, pero
+  avanzan a 10 o 72 operaciones por segundo, y la CPU media es de 1,2 núcleos contra
+  3,6 sin lectores porque pasan casi todo el tiempo dormidos. La causa es que el
+  `Mutex` de la biblioteca estándar no es equitativo: al soltarse no se lo entrega a
+  quien espera, y un lector que lo vuelve a pedir enseguida se lo queda antes de que
+  el vendedor despierte. El ejemplo `cargo run --release --example equidad_mutex`
+  reproduce el patrón con un `Mutex` y hilos de juguete: con un lector que retiene el
+  lock 29 µs, cuatro vendedores entran de una a unas pocas decenas de veces por
+  segundo (el valor cambia entre ejecuciones), contra cientos de miles si el lector
+  lo retiene 0,15 µs.
 - **`MotorMpsc` degrada de forma gradual.** Atiende los mensajes en orden de
   llegada, así que las consultas hacen cola en vez de adelantarse. Con 50.000
   asientos y 8 lectores sin pausa todavía vende 14.078 operaciones por segundo,

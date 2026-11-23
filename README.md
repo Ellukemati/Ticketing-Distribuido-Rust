@@ -128,6 +128,13 @@ cargo run --release --bin benchmark_analytics -- \
 
 Opciones: `--duracion-ms` (por defecto 1000), `--repeticiones` (5) y `--hilos` vendedores (4).
 
+Para ver por qué `MotorMutex` casi no vende cuando lo consultan sin pausa (el `Mutex` de `std` no
+es equitativo), hay una demostración de un segundo por caso:
+
+```bash
+cargo run --release --example equidad_mutex
+```
+
 ### 5. Nodo backend y analytics en vivo
 
 ```bash
