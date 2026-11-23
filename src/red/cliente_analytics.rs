@@ -1,17 +1,8 @@
 //! Cliente de consola de la API de analytics del nodo backend.
 
-use crate::compra::conexion_lineas::{abrir, enviar_json, leer_json};
 use crate::protocolo::{AnalyticsResponseJson, RespuestaServidor, SolicitudCliente};
+use crate::red::pedido_al_lider::pedir_al_lider;
 use std::time::Duration;
-
-/// Nombre con el que se nombra al nodo en los mensajes de error.
-const SERVICIO: &str = "nodo backend";
-
-/// Cantidad máxima de redirecciones que se siguen en una misma consulta.
-///
-/// Un nodo réplica contesta con la dirección del líder; si el líder también redirigiera
-/// (por ejemplo, en medio de una elección), no se insiste para siempre.
-const MAX_REDIRECCIONES: usize = 3;
 
 /// Consulta las métricas en vivo de ventas e ingresos que expone un nodo backend.
 ///
@@ -46,37 +37,19 @@ impl ClienteAnalytics {
     /// Falla, con un mensaje, si no se puede conectar, si el nodo no responde a tiempo o si
     /// contesta un error. Si el nodo redirige al líder, lo consulta a él.
     pub fn consultar(&mut self) -> Result<AnalyticsResponseJson, String> {
-        for _ in 0..=MAX_REDIRECCIONES {
-            let mut conexion = abrir(&self.direccion, self.timeout, SERVICIO)?;
-            enviar_json(
-                &mut conexion,
-                &SolicitudCliente::ConsultarAnalytics,
-                SERVICIO,
-            )?;
-            match leer_json::<RespuestaServidor>(&conexion, SERVICIO)? {
-                RespuestaServidor::Analytics(analytics) => return Ok(analytics),
-                RespuestaServidor::NoSoyLider {
-                    direccion: Some(direccion),
-                    ..
-                } => self.direccion = direccion,
-                RespuestaServidor::NoSoyLider {
-                    direccion: None, ..
-                } => {
-                    return Err(format!(
-                        "El nodo {} todavía no conoce al líder del cluster (elección en curso)",
-                        self.direccion
-                    ))
-                }
-                RespuestaServidor::Error { mensaje } => {
-                    return Err(format!("El nodo respondió un error: {mensaje}"))
-                }
-                otra => return Err(format!("Respuesta inesperada del nodo: {otra:?}")),
+        let (respuesta, destino) = pedir_al_lider(
+            &self.direccion,
+            self.timeout,
+            &SolicitudCliente::ConsultarAnalytics,
+        )?;
+        self.direccion = destino;
+        match respuesta {
+            RespuestaServidor::Analytics(analytics) => Ok(analytics),
+            RespuestaServidor::Error { mensaje } => {
+                Err(format!("El nodo respondió un error: {mensaje}"))
             }
+            otra => Err(format!("Respuesta inesperada del nodo: {otra:?}")),
         }
-        Err(format!(
-            "Demasiadas redirecciones al consultar los analytics (última dirección: {})",
-            self.direccion
-        ))
     }
 
     /// Arma el texto para mostrar en consola las métricas recibidas.
