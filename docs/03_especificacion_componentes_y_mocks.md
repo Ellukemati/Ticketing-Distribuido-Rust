@@ -153,8 +153,9 @@ Para la entrega y los check-ins, mediremos 10.000 operaciones con ambos modos:
 
 1. **`ListarEventos`**:
    - Request: `{"tipo": "ListarEventos"}`
-   - Response: Lista de eventos con nombre, cantidad de asientos libres y
-     ocupados en tiempo real.
+   - Response: Lista de eventos con nombre, cantidad de asientos libres,
+     reservados y vendidos en tiempo real, ordenados por id:
+     `{"tipo": "EventosListados", "eventos": [{"evento_id": 1, "nombre": "Final", "asientos_totales": 20, "asientos_libres": 17, "asientos_reservados": 0, "asientos_vendidos": 3}]}`
 2. **`SugerirAsientos` (El "Sugerir N" confirmado en Discord)**:
    - Request: `{"tipo": "SugerirAsientos", "evento_id": 1, "cantidad": 3}`
    - Response:

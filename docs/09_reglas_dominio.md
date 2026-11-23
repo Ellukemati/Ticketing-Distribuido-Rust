@@ -68,12 +68,19 @@ métodos reciben `&self` y devuelven `Result<_, ErrorReserva>`.
 
 | Método | Qué hace |
 | :--- | :--- |
+| `listar_eventos(ahora)` | Lista los eventos del catálogo con su disponibilidad. Devuelve un `ResumenEvento` por evento, ordenados por id. |
 | `sugerir_asientos(evento, cantidad, ahora)` | Propone asientos sin reservar. Devuelve `Sugerencia`. |
 | `reservar_asientos(evento, asientos, pedido, ahora)` | Reserva todo o nada. Idempotente por `pedido`. |
 | `confirmar_reserva(evento, pedido)` | Vende los asientos y emite un ticket por asiento. Idempotente. |
 | `liberar_reserva(evento, pedido)` | Devuelve los asientos a `Libre`. Falla si el pedido ya se confirmó. |
 | `validar_ingreso(evento, ticket, molinete)` | Consume el ticket. Devuelve `false` si no existe, es de otro evento o ya se usó. |
 
+- **Cartelera:** `listar_eventos` resume cada evento por separado (libres,
+  reservados y vendidos suman el total) pero no es una foto simultánea de todo
+  el catálogo. Los motores recorren los eventos de a uno, sin tomar nunca dos
+  locks a la vez, así que listar no agrega ninguna espera circular. Una reserva
+  vencida cuenta como libre, igual que al sugerir. Mientras se resume un evento
+  sus ventas esperan: el costo es proporcional a su cantidad de asientos.
 - **Pedido:** `PedidoId` es un `u64` que asigna quien invoca al motor (el
   servidor). Es la clave de la idempotencia.
 - **Tiempo:** `ahora` es un instante en milisegundos que provee el servidor; el
