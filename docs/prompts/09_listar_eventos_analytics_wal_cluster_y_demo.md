@@ -125,11 +125,6 @@ Ahora mejor, pero los mensajes de error en algunos pasos tapan toda la consola 1
 
 ## 4. Análisis Crítico, Errores y Correcciones de los Alumnos
 
-> [!IMPORTANT]
-> En esta sección se documenta la supervisión activa del equipo sobre la IA.
-
-<!-- Propuesta: lo de abajo sale de lo que pasó en la sesión. Revisar y reemplazar con palabras propias. -->
-
 - **¿Qué problemas o limitaciones tenía la propuesta inicial de la IA?**
   - **Afirmó algo sin probarlo.** Dijo que la terminal de analytics "sigue sola al nuevo líder". Lo que había probado era seguir una redirección, no sobrevivir a la caída del líder que ya tenía memorizado: con nodos reales la terminal insistía con el líder muerto para siempre. Se arregló recién cuando hablamos de usar dos terminales en la demo.
   - **El primer resultado del experimento de analytics era engañoso.** La corrida con `powersave` y aplicaciones abiertas daba un costo de entre 6 % y 7 % a ritmo fijo con 50.000 asientos, y la corrida con `performance` dio entre 18 % y 25 %. El reporte y la decisión tuvieron que reescribirse.
@@ -139,9 +134,6 @@ Ahora mejor, pero los mensajes de error en algunos pasos tapan toda la consola 1
   - **Errores de medición y de tests propios de la IA.** Un `grep` mal armado dio "1 ms" para 3000 clientes, un test esperaba al menos 3 líneas con el hilo escritor y tenía una carrera, otro esperaba un texto que no existía, y el script ocultaba las respuestas con un `>/dev/null` de más.
   - **Commits intermedios que no compilan.** `src/red/mod.rs` acumuló declaraciones de varias funcionalidades y entró entero en el primer commit, que declara módulos que llegan en commits posteriores. El estado final sí es correcto.
 - **¿Qué modificaciones o mejoras aplicó el grupo?**
-
-<!-- Propuesta: escrita en primera persona a partir de lo que pediste y decidiste. Ajustar. -->
-
   - Pedí mantener el analytics lo más simple posible y dejar las decisiones de WAL para cuando el WAL estuviera funcionando, y después retomamos `cliente_id` y el monto.
   - Pedí que, en el merge, el mock de mail quedara con la versión de mi compañero, y respeté la decisión de eliminar el servidor con pool en la rama de la elección de líder.
   - Cuestioné si hacía falta un benchmark nuevo y qué decisión había que respaldar, y eso llevó a replantear el experimento.
