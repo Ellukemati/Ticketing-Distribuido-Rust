@@ -108,7 +108,25 @@ cargo run --release --bin benchmark_concurrencia -- \
   --variante mpsc --escenario e2 --hilos 16 --llamadas 100000 --semilla 1
 ```
 
-### 4. Verificación de Calidad y Tests
+### 4. Nodo backend y analytics en vivo
+
+```bash
+# Líder del cluster de config.ini (nodo 3). Guarda el WAL en data/nodo_3/ y se recupera
+# solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch.
+cargo run --bin nodo_backend -- --id 3
+
+# Terminal de analytics: consulta cada segundo y muestra ventas e ingresos de cada evento.
+# Si se apunta a una réplica, sigue solo la redirección al líder.
+cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084
+cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084 --intervalo-ms 500
+cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084 --una-vez
+```
+
+La consulta es `{"tipo":"ConsultarAnalytics"}` por el mismo puerto de clientes (formato en
+[`docs/diseno/02_especificacion_componentes_y_mocks.md`](docs/diseno/02_especificacion_componentes_y_mocks.md)).
+Los reportes impositivos que salen de las compras se generan con `reporte_batch`.
+
+### 5. Verificación de Calidad y Tests
 
 ```bash
 cargo test
