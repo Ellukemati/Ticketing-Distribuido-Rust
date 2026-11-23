@@ -561,3 +561,244 @@ fn resolutor_huerfanas_confirma_libera_y_deja_pendientes_segun_pagos() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Regresión Bug 1: libera y reserva el mismo asiento en paralelo desde múltiples hilos y valida
+/// que el WAL conserva el orden exacto de memoria y se puede reproducir sin errores.
+#[test]
+fn motor_con_wal_mantiene_orden_exacto_bajo_contencion_en_mismo_asiento() {
+    let dir = crear_dir_temporal("wal_orden_concurrente");
+    let wal = Arc::new(GestorWal::nuevo_con_sincronizacion(&dir, false).expect("wal"));
+    let evento = Evento::nuevo(1, "Evento Caliente", 1, 2).expect("evento");
+    let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+    let motor = Arc::new(MotorConWal::nuevo(motor_interno, Arc::clone(&wal)));
+
+    let mut handles = Vec::new();
+    for hilo in 0..8u64 {
+        let motor_clon = Arc::clone(&motor);
+        handles.push(thread::spawn(move || {
+            for iter in 0..30u64 {
+                let pedido = hilo * 100 + iter + 1;
+                let ahora = 10_000 + iter;
+                if motor_clon.reservar_asientos(1, &[1], pedido, ahora).is_ok() {
+                    motor_clon
+                        .liberar_reserva(1, pedido)
+                        .expect("liberar reserva propia");
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("join hilo");
+    }
+
+    // Reproducir todo el WAL desde cero: si alguna ReservaTemporal hubiera quedado antes de la
+    // ReservaCancelada previa, `reconstruir_evento` fallaría con AsientoNoDisponible(1).
+    let evento_nuevo = Evento::nuevo(1, "Evento Caliente", 1, 2).expect("evento nuevo");
+    let recuperado = ReconstructorWal::reconstruir_evento(&wal, evento_nuevo)
+        .expect("el replay del WAL debe coincidir con el orden real en memoria");
+    assert!(!recuperado.tiene_huerfanas());
+    assert_eq!(
+        recuperado.estado.evento().contar_por_estado(20_000),
+        (2, 0, 0)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regresión Bug 2: si falla la persistencia/replicación al confirmar, la RAM NO debe quedar en
+/// `Vendido` de forma irreversible (verdadero Write-Ahead).
+#[test]
+fn motor_con_wal_fallo_al_confirmar_no_muta_memoria_a_vendido() {
+    use std::sync::atomic::AtomicBool;
+    use tp_besteffort::persistencia::ReplicadorWal;
+
+    struct ReplicadorConFallaControlada {
+        fallar: AtomicBool,
+    }
+
+    impl ReplicadorWal for ReplicadorConFallaControlada {
+        fn replicar(&self, _registro: &RegistroWalEvento) -> Result<(), ErrorPersistencia> {
+            if self.fallar.load(Ordering::SeqCst) {
+                return Err(ErrorPersistencia::Recuperacion(String::from(
+                    "Fallo simulado de disco o quórum",
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    let dir = crear_dir_temporal("wal_confirmar_falla");
+    let wal = Arc::new(GestorWal::nuevo(&dir).expect("wal"));
+    let replicador = Arc::new(ReplicadorConFallaControlada {
+        fallar: AtomicBool::new(false),
+    });
+    let evento = Evento::nuevo(1, "Final", 1, 4).expect("evento");
+    let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+    let motor = MotorConWal::con_replicador(
+        Arc::clone(&motor_interno),
+        wal,
+        Arc::clone(&replicador) as Arc<dyn ReplicadorWal>,
+    );
+
+    // 1. Reservar funciona normalmente
+    motor
+        .reservar_asientos(1, &[1, 2], 1, 1000)
+        .expect("reservar");
+
+    // 2. Activar fallo antes de confirmar: debe fallar SIN pasar la memoria a Vendido
+    replicador.fallar.store(true, Ordering::SeqCst);
+    assert!(motor.confirmar_reserva(1, 1).is_err());
+
+    // 3. Como la memoria siguió en Reservado (no Vendido), se puede liberar o reintentar al recuperarse
+    replicador.fallar.store(false, Ordering::SeqCst);
+    motor
+        .liberar_reserva(1, 1)
+        .expect("si no quedó Vendido en RAM, liberar debe funcionar");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Verifica que `registrar_reservas_recuperadas` conserva los asientos reales tras un reinicio.
+#[test]
+fn motor_con_wal_preserva_asientos_de_reservas_recuperadas_al_liberar() {
+    let dir = crear_dir_temporal("wal_recuperadas");
+    let wal = Arc::new(GestorWal::nuevo(&dir).expect("wal"));
+
+    // Simular un nodo previo que dejó una reserva en vuelo
+    {
+        let evento = Evento::nuevo(1, "Evento", 1, 4).expect("evento");
+        let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+        let motor = MotorConWal::nuevo(motor_interno, Arc::clone(&wal));
+        motor
+            .reservar_asientos(1, &[2, 3], 7, 5000)
+            .expect("reservar");
+    }
+
+    // Reinicio: reconstruimos estado y sembramos las huérfanas en el nuevo MotorConWal
+    let evento_base = Evento::nuevo(1, "Evento", 1, 4).expect("evento base");
+    let recuperado = ReconstructorWal::reconstruir_evento(&wal, evento_base).expect("reconstruir");
+    assert_eq!(recuperado.operaciones_huerfanas.len(), 1);
+
+    let motor_interno: Arc<dyn MotorReserva> =
+        Arc::new(MotorMutex::nuevo(vec![
+            Evento::nuevo(1, "Evento", 1, 4).unwrap()
+        ]));
+    motor_interno
+        .reservar_asientos(1, &[2, 3], 7, 5000)
+        .expect("estado equivalente en motor");
+    let motor = MotorConWal::nuevo(motor_interno, Arc::clone(&wal));
+    motor
+        .registrar_reservas_recuperadas(&recuperado.operaciones_huerfanas)
+        .expect("sembrar reservas");
+
+    motor.liberar_reserva(1, 7).expect("liberar tras reinicio");
+
+    let registros = wal.leer_evento(1).expect("leer wal");
+    let ultimo = registros.last().expect("debe existir ReservaCancelada");
+    assert!(matches!(
+        &ultimo.tipo,
+        TipoOperacionWal::ReservaCancelada { asientos, .. } if asientos == &vec![2, 3]
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regresión Crash Safety: tras una cola truncada sin `\n`, reabrir `WalEvento` debe truncar
+/// físicamente la basura antes de anexar nuevos registros, evitando corrupción intermedia.
+#[test]
+fn wal_reabrir_trunca_cola_corrupta_y_permite_seguir_escribiendo() {
+    let dir = crear_dir_temporal("wal_truncar_cola");
+    let ruta = WalEvento::ruta_para_evento(&dir, 9);
+
+    {
+        let mut wal = WalEvento::abrir(&dir, 9).expect("abrir wal");
+        wal.registrar(
+            100,
+            "TX-9-P1",
+            TipoOperacionWal::ReservaTemporal {
+                cliente_id: 1,
+                asientos: vec![1],
+                expira_ts: 120_100,
+            },
+        )
+        .expect("seq 1");
+    }
+
+    // Simular kill -9 dejando una línea parcial SIN salto de línea final
+    {
+        let mut archivo = OpenOptions::new().append(true).open(&ruta).expect("abrir");
+        archivo
+            .write_all(br#"{"evento_id":9,"seq":2,"trunca"#)
+            .expect("escribir basura");
+    }
+
+    // Reabrir, escribir un nuevo registro (seq 2) y cerrar
+    {
+        let mut wal = WalEvento::abrir(&dir, 9).expect("reabrir y truncar cola");
+        assert_eq!(wal.ultimo_seq(), 1);
+        let r2 = wal
+            .registrar(
+                200,
+                "TX-9-P1",
+                TipoOperacionWal::VentaConfirmada {
+                    asientos: vec![1],
+                    ticket_ids: vec![String::from("EV9-S1-P1")],
+                },
+            )
+            .expect("escribir seq 2 tras truncado");
+        assert_eq!(r2.seq, 2);
+    }
+
+    // Reabrir por segunda vez: debe leer ambos registros sin error de deserialización
+    let registros = WalEvento::leer_registros_desde_ruta(&ruta).expect("leer limpio");
+    assert_eq!(registros.len(), 2);
+    assert_eq!(registros[0].seq, 1);
+    assert_eq!(registros[1].seq, 2);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regresión Replay: una reserva vencida desalojada por otro pedido no debe quedar como huérfana.
+#[test]
+fn reconstructor_descarta_huerfana_desalojada_por_vencimiento() {
+    let registros = vec![
+        RegistroWalEvento::nuevo(
+            1,
+            1,
+            1_000,
+            "TX-1-P1",
+            TipoOperacionWal::ReservaTemporal {
+                cliente_id: 1,
+                asientos: vec![1, 2],
+                expira_ts: 5_000,
+            },
+        ),
+        RegistroWalEvento::nuevo(
+            1,
+            2,
+            6_000,
+            "TX-1-P2",
+            TipoOperacionWal::ReservaTemporal {
+                cliente_id: 2,
+                asientos: vec![2],
+                expira_ts: 126_000,
+            },
+        ),
+    ];
+
+    let evento = Evento::nuevo(1, "Evento", 1, 4).expect("evento");
+    let recuperado =
+        ReconstructorWal::reconstruir_desde_registros(evento, &registros).expect("reconstruir");
+
+    // P1 fue desalojada al vencer; solo P2 sigue activa en memoria y como huérfana
+    assert_eq!(recuperado.operaciones_huerfanas.len(), 1);
+    assert_eq!(
+        recuperado.operaciones_huerfanas[0].transaccion_id,
+        "TX-1-P2"
+    );
+    assert_eq!(
+        recuperado.estado.evento().contar_por_estado(7_000),
+        (3, 1, 0)
+    );
+}

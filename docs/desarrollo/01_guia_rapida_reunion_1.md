@@ -15,7 +15,7 @@ enlaza a los documentos técnicos detallados en `docs/`.
   3. *Llamadas a servicios lentos*: Pago y mail simulados por procesos mock.
 - **Restricción central**: Todo se ejecuta en procesos CLI independientes
   comunicados por sockets TCP. Cero GUIs/TUIs.
-- *Referencia completa*: [Resumen Ejecutivo](01_resumen_y_guia_reunion_1.md).
+- *Referencia completa*: [Resumen Ejecutivo](02_resumen_y_guia_reunion_1.md).
 
 ---
 
@@ -34,7 +34,7 @@ Discutir y consensuar las siguientes 4 decisiones técnicas:
 - **Métricas a contrastar**: Bytes transmitidos en red, tiempo de parsing (CPU)
   y throughput de peticiones por segundo.
 - *Referencia completa*:
-  [Protocolo y Mensajes](03_especificacion_componentes_y_mocks.md#3-protocolo-de-comunicacion-sobre-sockets-tcp).
+  [Protocolo y Mensajes](../diseno/02_especificacion_componentes_y_mocks.md#3-protocolo-de-comunicacion-sobre-sockets-tcp).
 
 ### B. Concurrencia de Reserva (El Problema de los 2 Pasos)
 
@@ -47,7 +47,7 @@ Discutir y consensuar las siguientes 4 decisiones técnicas:
   3. Si aprueba $\rightarrow$ pasar a `Vendido`. Si falla o expira $\rightarrow$
      volver a `Libre`.
 - *Referencia completa*:
-  [Decisión 1: Consistencia y Transaccionalidad](02_arquitectura_y_decisiones_diseno.md#decision-1-consistencia-transaccionalidad-y-reserva-de-asientos).
+  [Decisión 1: Consistencia y Transaccionalidad](../diseno/01_arquitectura_y_decisiones_diseno.md#decision-1-consistencia-transaccionalidad-y-reserva-de-asientos).
 
 ### C. Estrategia de Prototipos a Comparar (Requisito de Cátedra)
 
@@ -56,7 +56,7 @@ Discutir y consensuar las siguientes 4 decisiones técnicas:
   - *Opción A*: Hilos de SO (`std::thread`) + `Arc<RwLock<Evento>>`.
   - *Opción B*: Canales / Actores (`std::sync::mpsc`) con hilo dueño de evento.
 - *Referencia completa*:
-  [Métricas y Evaluación Formal](04_metodologia_ia_y_experimentos.md#3-como-hacer-las-pruebas-de-carga-y-tomar-metricas-formales).
+  [Métricas y Evaluación Formal](03_metodologia_ia_y_experimentos.md#3-como-hacer-las-pruebas-de-carga-y-tomar-metricas-formales).
 
 ### D. Algoritmo para "Sugerir N"
 
@@ -65,7 +65,7 @@ Discutir y consensuar las siguientes 4 decisiones técnicas:
 - **Criterio**: Buscar rachas de $N$ asientos contiguos en una misma fila; si no
   hay $N$ consecutivos, devolver los $N$ más cercanos disponibles.
 - *Referencia completa*:
-  [Decisión 2: Sugerir Asientos](02_arquitectura_y_decisiones_diseno.md#decision-2-algoritmo-para-sugerir-n-asientos-contiguos).
+  [Decisión 2: Sugerir Asientos](../diseno/01_arquitectura_y_decisiones_diseno.md#decision-2-algoritmo-para-sugerir-n-asientos-contiguos).
 
 ---
 
@@ -80,7 +80,7 @@ experimentos y una demo funcional en consola.
     consola, simulación de fallas y log para reportes batch).
   - Ejecutar el benchmark comparativo RPC Binario vs NDJSON.
   - *Guía de implementación*:
-    [Plan Integrante 1](05_plan_implementacion_integrante_1.md).
+    [Plan Integrante 1](04_plan_implementacion_integrante_1.md).
 - **Integrante 2 (Core de Concurrencia y Benchmark)**:
   - Implementar la lógica del `Evento` y `Asiento` con reserva en 2 fases y
     búsqueda contigua de "Sugerir N".
@@ -91,7 +91,7 @@ experimentos y una demo funcional en consola.
     compitan por los mismos asientos, demostrando cero sobreventas.
 
 *Referencia de tareas*:
-[Planificación del Check-in](01_resumen_y_guia_reunion_1.md#4-agenda-paso-a-paso-para-la-reunion-de-hoy-60-a-90-min).
+[Planificación del Check-in](02_resumen_y_guia_reunion_1.md#4-agenda-paso-a-paso-para-la-reunion-de-hoy-60-a-90-min).
 
 ---
 

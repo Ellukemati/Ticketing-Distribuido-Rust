@@ -41,8 +41,8 @@ impl ReconstructorWal {
     /// Reproduce en orden una lista de registros WAL sobre `evento_base`.
     ///
     /// Además de restaurar asientos, tickets y validaciones de molinete en [`EstadoEvento`],
-    /// identifica todas las reservas temporales que quedaron sin cierre (`VentaConfirmada` ni
-    /// `ReservaCancelada`) para su verificación en *failover*.
+    /// identifica las reservas temporales que siguen activas en memoria sin confirmación ni
+    /// cancelación (descartando las ya desalojadas por vencimiento).
     pub fn reconstruir_desde_registros(
         evento_base: Evento,
         registros: &[RegistroWalEvento],
@@ -91,22 +91,21 @@ impl ReconstructorWal {
                             ))
                         })?;
 
-                    let huerfana = OperacionHuerfana {
-                        evento_id: registro.evento_id,
-                        seq: registro.seq,
-                        timestamp: registro.timestamp,
-                        transaccion_id: registro.transaccion_id.clone(),
+                    purgar_huerfanas_desalojadas(
+                        &mut en_vuelo,
+                        &mut seq_por_tx,
+                        &registro.transaccion_id,
+                        asientos,
+                    );
+                    registrar_huerfana(
+                        &mut en_vuelo,
+                        &mut seq_por_tx,
+                        registro,
                         pedido_id,
-                        cliente_id: *cliente_id,
-                        asientos: asientos.clone(),
-                        expira_ts: *expira_ts,
-                    };
-                    if let Some(seq_previa) =
-                        seq_por_tx.insert(registro.transaccion_id.clone(), registro.seq)
-                    {
-                        en_vuelo.remove(&seq_previa);
-                    }
-                    en_vuelo.insert(registro.seq, huerfana);
+                        *cliente_id,
+                        asientos,
+                        *expira_ts,
+                    );
                 }
                 TipoOperacionWal::VentaConfirmada { .. } => {
                     let pedido_id = resolver_pedido_id(
@@ -155,7 +154,7 @@ impl ReconstructorWal {
         })
     }
 
-    /// Filtra las reservas temporales que quedaron sin confirmar ni cancelar en una lista de registros.
+    /// Filtra las reservas temporales que quedaron sin confirmar, cancelar ni ser desalojadas.
     ///
     /// Devuelve las operaciones huérfanas ordenadas por su `seq` ascendente.
     pub fn detectar_operaciones_huerfanas(
@@ -178,23 +177,20 @@ impl ReconstructorWal {
                         &mut mapa_pedidos,
                         &mut ultimo_pedido_id,
                     );
-                    if let Some(seq_previa) =
-                        seq_por_tx.insert(registro.transaccion_id.clone(), registro.seq)
-                    {
-                        en_vuelo.remove(&seq_previa);
-                    }
-                    en_vuelo.insert(
-                        registro.seq,
-                        OperacionHuerfana {
-                            evento_id: registro.evento_id,
-                            seq: registro.seq,
-                            timestamp: registro.timestamp,
-                            transaccion_id: registro.transaccion_id.clone(),
-                            pedido_id,
-                            cliente_id: *cliente_id,
-                            asientos: asientos.clone(),
-                            expira_ts: *expira_ts,
-                        },
+                    purgar_huerfanas_desalojadas(
+                        &mut en_vuelo,
+                        &mut seq_por_tx,
+                        &registro.transaccion_id,
+                        asientos,
+                    );
+                    registrar_huerfana(
+                        &mut en_vuelo,
+                        &mut seq_por_tx,
+                        registro,
+                        pedido_id,
+                        *cliente_id,
+                        asientos,
+                        *expira_ts,
                     );
                 }
                 TipoOperacionWal::VentaConfirmada { .. }
@@ -208,6 +204,55 @@ impl ReconstructorWal {
         }
 
         en_vuelo.into_values().collect()
+    }
+}
+
+/// Registra o reemplaza una operación huérfana en las estructuras de seguimiento.
+fn registrar_huerfana(
+    en_vuelo: &mut BTreeMap<u64, OperacionHuerfana>,
+    seq_por_tx: &mut HashMap<String, u64>,
+    registro: &RegistroWalEvento,
+    pedido_id: PedidoId,
+    cliente_id: u32,
+    asientos: &[u32],
+    expira_ts: u64,
+) {
+    if let Some(seq_previa) = seq_por_tx.insert(registro.transaccion_id.clone(), registro.seq) {
+        en_vuelo.remove(&seq_previa);
+    }
+    en_vuelo.insert(
+        registro.seq,
+        OperacionHuerfana {
+            evento_id: registro.evento_id,
+            seq: registro.seq,
+            timestamp: registro.timestamp,
+            transaccion_id: registro.transaccion_id.clone(),
+            pedido_id,
+            cliente_id,
+            asientos: asientos.to_vec(),
+            expira_ts,
+        },
+    );
+}
+
+/// Elimina de `en_vuelo` las reservas vencidas que fueron desalojadas al tomarse alguno de sus asientos.
+fn purgar_huerfanas_desalojadas(
+    en_vuelo: &mut BTreeMap<u64, OperacionHuerfana>,
+    seq_por_tx: &mut HashMap<String, u64>,
+    tx_nueva: &str,
+    asientos_nuevos: &[u32],
+) {
+    let desalojadas: Vec<(u64, String)> = en_vuelo
+        .iter()
+        .filter(|(_, h)| {
+            h.transaccion_id != tx_nueva && h.asientos.iter().any(|a| asientos_nuevos.contains(a))
+        })
+        .map(|(&seq, h)| (seq, h.transaccion_id.clone()))
+        .collect();
+
+    for (seq, tx) in desalojadas {
+        en_vuelo.remove(&seq);
+        seq_por_tx.remove(&tx);
     }
 }
 
