@@ -13,8 +13,8 @@ tolerancia a fallos y el correcto manejo de la concurrencia en **Rust**.
 | Alumno | Mail | Padrón |
 | :--- | :--- | :--- |
 | Matias Ezequiel Dundic | mdundic@fi.uba.ar | 110773 |
-| [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
-| [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
+| Oliverio Mourier | omourier@fi.uba.ar | 106758 |
+| Gerónimo Fanti | gfanti@fiuba.ar | 109712 |
 
 ## Documentación
 
