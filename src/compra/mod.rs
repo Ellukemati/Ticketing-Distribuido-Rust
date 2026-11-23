@@ -1,5 +1,6 @@
 //! Orquestación de la compra: reserva, cobro y confirmación o liberación.
 
+pub mod conexion_lineas;
 pub mod gestor_pagos;
 pub mod gestor_pagos_sin_cobro;
 pub mod gestor_pagos_tcp;
