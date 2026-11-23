@@ -2,8 +2,9 @@
 //!
 //! # Ejemplos de uso
 //! ```text
-//! cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084
-//! cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084 --intervalo-ms 500
+//! cargo run --bin cliente_analytics -- --config config.ini
+//! cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8080,127.0.0.1:8082
+//! cargo run --bin cliente_analytics -- --config config.ini --intervalo-ms 500
 //! cargo run --bin cliente_analytics -- --direccion 127.0.0.1:8084 --una-vez
 //! ```
 
@@ -12,7 +13,7 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tp_besteffort::constantes::{HOST_LOCAL_LOOPBACK, PUERTO_NODO_BACKEND_DEFAULT};
-use tp_besteffort::red::ClienteAnalytics;
+use tp_besteffort::red::{ClienteAnalytics, ConfigRed};
 
 /// Tiempo máximo, en milisegundos, que se espera cada paso de una consulta.
 const TIMEOUT_MS: u64 = 3_000;
@@ -22,7 +23,8 @@ const INTERVALO_MS_DEFAULT: u64 = 1_000;
 
 /// Parámetros de ejecución de la terminal de analytics.
 struct Opciones {
-    direccion: String,
+    /// Nodos a consultar: el primero es por el que se empieza y los demás son alternativas.
+    direcciones: Vec<String>,
     intervalo: Duration,
     una_vez: bool,
 }
@@ -31,7 +33,7 @@ impl Opciones {
     /// Interpreta los argumentos de línea de comandos.
     fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let mut opciones = Self {
-            direccion: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_NODO_BACKEND_DEFAULT}"),
+            direcciones: Vec::new(),
             intervalo: Duration::from_millis(INTERVALO_MS_DEFAULT),
             una_vez: false,
         };
@@ -39,7 +41,19 @@ impl Opciones {
         while indice < args.len() {
             match args[indice].as_str() {
                 "--direccion" => {
-                    opciones.direccion = valor(args, indice, "--direccion")?.to_owned();
+                    let lista = valor(args, indice, "--direccion")?;
+                    opciones.direcciones.extend(
+                        lista
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|direccion| !direccion.is_empty())
+                            .map(String::from),
+                    );
+                    indice += 2;
+                }
+                "--config" => {
+                    let ruta = valor(args, indice, "--config")?;
+                    opciones.direcciones.extend(nodos_del_archivo(ruta)?);
                     indice += 2;
                 }
                 "--intervalo-ms" => {
@@ -60,8 +74,25 @@ impl Opciones {
                 otro => return Err(format!("Argumento desconocido: {otro}\n\n{}", uso())),
             }
         }
+        if opciones.direcciones.is_empty() {
+            opciones.direcciones.push(format!(
+                "{HOST_LOCAL_LOOPBACK}:{PUERTO_NODO_BACKEND_DEFAULT}"
+            ));
+        }
         Ok(opciones)
     }
+}
+
+/// Direcciones de clientes de todos los nodos del archivo de configuración, del id mayor al menor.
+///
+/// El de mayor id va primero porque es el líder mientras esté vivo.
+fn nodos_del_archivo(ruta: &str) -> Result<Vec<String>, String> {
+    let mut nodos = ConfigRed::desde_archivo_para_nodo(ruta, 1)?.nodos_cluster;
+    if nodos.is_empty() {
+        return Err(format!("El archivo {ruta} no define nodos en [cluster]"));
+    }
+    nodos.sort_by_key(|nodo| std::cmp::Reverse(nodo.id));
+    Ok(nodos.iter().map(|nodo| nodo.direccion_clientes()).collect())
 }
 
 /// Valor que sigue a la opción en la posición `indice`.
@@ -74,8 +105,11 @@ fn valor<'a>(args: &'a [String], indice: usize, nombre: &str) -> Result<&'a str,
 /// Texto de ayuda.
 fn uso() -> String {
     String::from(
-        "Uso: cliente_analytics [--direccion HOST:PUERTO] [--intervalo-ms N] [--una-vez]\n\
-         \x20 --direccion     nodo backend a consultar (por defecto 127.0.0.1:8080)\n\
+        "Uso: cliente_analytics [--config ARCHIVO] [--direccion HOST:PUERTO[,HOST:PUERTO...]]\n\
+         \x20                       [--intervalo-ms N] [--una-vez]\n\
+         \x20 --config        archivo con los nodos del cluster (por ejemplo config.ini)\n\
+         \x20 --direccion     nodo(s) a consultar, separados por coma (por defecto 127.0.0.1:8080)\n\
+         \x20                 si uno no responde, prueba con los demás y sigue al líder\n\
          \x20 --intervalo-ms  milisegundos entre consultas (por defecto 1000)\n\
          \x20 --una-vez       consulta una sola vez y termina",
     )
@@ -106,10 +140,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let mut cliente = ClienteAnalytics::nuevo(
-        opciones.direccion.clone(),
-        Duration::from_millis(TIMEOUT_MS),
-    );
+    let mut direcciones = opciones.direcciones.clone().into_iter();
+    let primera = direcciones.next().unwrap_or_default();
+    let mut cliente = ClienteAnalytics::nuevo(primera, Duration::from_millis(TIMEOUT_MS))
+        .con_alternativas(direcciones.collect());
 
     loop {
         match cliente.consultar() {

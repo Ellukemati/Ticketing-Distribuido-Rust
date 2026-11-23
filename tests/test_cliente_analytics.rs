@@ -203,3 +203,134 @@ fn el_binario_rechaza_argumentos_invalidos() {
 
     assert_eq!(salida.status.code(), Some(2));
 }
+
+/// Un líder de juguete que atiende una sola consulta y desaparece, como un líder que cae.
+///
+/// Cierra su puerto apenas acepta la conexión, así las siguientes son rechazadas de inmediato.
+fn lider_que_responde_una_vez() -> std::net::SocketAddr {
+    let oyente = TcpListener::bind("127.0.0.1:0").expect("puerto libre");
+    let direccion = oyente.local_addr().expect("dirección local");
+    thread::spawn(move || {
+        if let Ok((conexion, _)) = oyente.accept() {
+            drop(oyente);
+            let mut escritor = conexion.try_clone().expect("clonar");
+            let mut linea = String::new();
+            let _ = BufReader::new(conexion).read_line(&mut linea);
+            let respuesta = RespuestaServidor::Analytics(analytics_de_ejemplo());
+            let json = serde_json::to_string(&respuesta).expect("serializar");
+            let _ = writeln!(escritor, "{json}");
+        }
+    });
+    direccion
+}
+
+#[test]
+fn si_el_lider_memorizado_cae_prueba_con_los_demas_nodos_y_sigue_al_nuevo_lider() {
+    let lider_viejo = lider_que_responde_una_vez();
+    let lider_nuevo = servir(SesionCliente::nuevo(motor()));
+    let replica = servir(
+        SesionCliente::nuevo(motor()).con_cluster(estado_de_replica(Some(lider_nuevo.port()))),
+    );
+    let mut cliente = ClienteAnalytics::nuevo(lider_viejo.to_string(), TIMEOUT)
+        .con_alternativas(vec![replica.to_string()]);
+
+    assert!(cliente.consultar().is_ok());
+    assert_eq!(cliente.direccion(), lider_viejo.to_string());
+    // Ahora el líder viejo ya no está: antes la terminal insistía con él para siempre.
+    let analytics = cliente.consultar().expect("tiene que pasar al nuevo líder");
+
+    assert_eq!(analytics.eventos.len(), 1);
+    assert_eq!(cliente.direccion(), lider_nuevo.to_string());
+}
+
+#[test]
+fn sin_alternativas_un_lider_caido_deja_al_cliente_sin_respuesta() {
+    let lider_viejo = lider_que_responde_una_vez();
+    let mut cliente = ClienteAnalytics::nuevo(lider_viejo.to_string(), TIMEOUT);
+    assert!(cliente.consultar().is_ok());
+
+    let error = cliente
+        .consultar()
+        .expect_err("no hay a quién más preguntar");
+
+    assert!(error.contains("No se pudo conectar"), "{error}");
+}
+
+#[test]
+fn durante_una_eleccion_el_error_explica_que_todavia_no_hay_lider() {
+    // Un nodo caído y otro vivo que todavía no conoce al líder: lo informativo es lo segundo.
+    let sin_lider = servir(SesionCliente::nuevo(motor()).con_cluster(estado_de_replica(None)));
+    let mut cliente = ClienteAnalytics::nuevo(direccion_cerrada().to_string(), TIMEOUT)
+        .con_alternativas(vec![sin_lider.to_string()]);
+
+    let error = cliente.consultar().expect_err("no hay líder");
+
+    assert!(error.contains("elección en curso"), "{error}");
+}
+
+#[test]
+fn las_alternativas_repetidas_no_se_consultan_dos_veces() {
+    let direccion = servir(SesionCliente::nuevo(motor()));
+    let mut cliente = ClienteAnalytics::nuevo(direccion.to_string(), TIMEOUT)
+        .con_alternativas(vec![direccion.to_string(), direccion.to_string()]);
+
+    assert!(cliente.consultar().is_ok());
+}
+
+/// Escribe un archivo de configuración con dos nodos y devuelve su ruta.
+fn config_con_dos_nodos(puerto_nodo_1: u16, puerto_nodo_2: u16) -> std::path::PathBuf {
+    let ruta = std::env::temp_dir().join(format!(
+        "tp_besteffort_analytics_{}_{puerto_nodo_1}_{puerto_nodo_2}.ini",
+        std::process::id()
+    ));
+    let texto = format!(
+        "[nodo_backend]\nttl_reserva_segundos = 120\n\n[cluster]\nnodos = 1, 2\n\n\
+         [nodo_1]\nhost = 127.0.0.1\npuerto_clientes = {puerto_nodo_1}\npuerto_cluster = 1\n\n\
+         [nodo_2]\nhost = 127.0.0.1\npuerto_clientes = {puerto_nodo_2}\npuerto_cluster = 1\n"
+    );
+    std::fs::write(&ruta, texto).expect("escribir la configuración");
+    ruta
+}
+
+#[test]
+fn el_binario_con_varias_direcciones_prueba_la_siguiente_si_la_primera_cae() {
+    let viva = servir(SesionCliente::nuevo(motor()));
+    let direcciones = format!("{},{viva}", direccion_cerrada());
+
+    let salida = Command::new(env!("CARGO_BIN_EXE_cliente_analytics"))
+        .args(["--direccion", &direcciones, "--una-vez"])
+        .output()
+        .expect("ejecutar el binario");
+
+    assert!(salida.status.success(), "{salida:?}");
+    assert!(String::from_utf8_lossy(&salida.stdout).contains(&format!("nodo {viva}")));
+}
+
+#[test]
+fn el_binario_lee_los_nodos_del_archivo_de_configuracion_y_prueba_con_todos() {
+    let viva = servir(SesionCliente::nuevo(motor()));
+    // El nodo de mayor id (el 2) está caído; el 1, vivo, atiende.
+    let config = config_con_dos_nodos(viva.port(), direccion_cerrada().port());
+
+    let salida = Command::new(env!("CARGO_BIN_EXE_cliente_analytics"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--una-vez")
+        .output()
+        .expect("ejecutar el binario");
+
+    assert!(salida.status.success(), "{salida:?}");
+    assert!(String::from_utf8_lossy(&salida.stdout).contains("Evento #1 - Final"));
+    let _ = std::fs::remove_file(config);
+}
+
+#[test]
+fn el_binario_rechaza_un_archivo_de_configuracion_inexistente() {
+    let salida = Command::new(env!("CARGO_BIN_EXE_cliente_analytics"))
+        .args(["--config", "/no/existe.ini", "--una-vez"])
+        .output()
+        .expect("ejecutar el binario");
+
+    assert_eq!(salida.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&salida.stderr).contains("No se pudo leer"));
+}
