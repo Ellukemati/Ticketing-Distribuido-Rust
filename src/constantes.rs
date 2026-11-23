@@ -82,6 +82,25 @@ pub const LATENCIA_MS_PAGOS_DEFAULT: u64 = 30;
 pub const LATENCIA_MS_MAIL_DEFAULT: u64 = 0;
 
 // ============================================================================
+// Cola de Mails
+// ============================================================================
+
+/// Cantidad máxima de mails que esperan en la cola antes de descartar los nuevos.
+pub const COLA_MAIL_CAPACIDAD_DEFAULT: usize = 1500;
+
+/// Hilos que envían los mails de la cola.
+pub const COLA_MAIL_HILOS_DEFAULT: usize = 4;
+
+/// Intentos de envío por mail antes de darlo por no entregado.
+pub const COLA_MAIL_INTENTOS_DEFAULT: u32 = 5;
+
+/// Espera, en milisegundos, antes del primer reintento; se duplica en cada reintento.
+pub const COLA_MAIL_ESPERA_INICIAL_MS_DEFAULT: u64 = 200;
+
+/// Ruta predeterminada del log de mails que no se pudieron entregar.
+pub const RUTA_LOG_MAILS_FALLIDOS_DEFAULT: &str = "logs/mails_fallidos.jsonl";
+
+// ============================================================================
 // Parámetros Estadísticos y de Benchmarking
 // ============================================================================
 

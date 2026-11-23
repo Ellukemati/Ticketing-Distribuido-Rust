@@ -4,4 +4,5 @@
 #![allow(dead_code)]
 
 pub mod gestor_pagos_falso;
+pub mod notificador_mail_falso;
 pub mod procesador_falso;
