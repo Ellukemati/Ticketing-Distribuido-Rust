@@ -40,3 +40,7 @@ path = "src/bin/nodo_backend.rs"
 [[bin]]
 name = "reporte_batch"
 path = "src/bin/reporte_batch.rs"
+
+[[bin]]
+name = "cliente_analytics"
+path = "src/bin/cliente_analytics.rs"
