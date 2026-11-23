@@ -8,6 +8,7 @@
 use crate::dominio::asiento::Asiento;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::estado_asiento::EstadoAsiento;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::tipo_sugerencia::TipoSugerencia;
 use crate::dominio::PedidoId;
@@ -92,6 +93,22 @@ impl Evento {
             }
         }
         (libres, reservados, vendidos)
+    }
+
+    /// Resume la disponibilidad del evento en el instante `ahora`.
+    ///
+    /// Recorre los asientos una sola vez (ver [`Evento::contar_por_estado`]), así que el
+    /// resumen es una foto consistente: `libres + reservados + vendidos == total`.
+    pub fn resumen(&self, ahora: u64) -> ResumenEvento {
+        let (libres, reservados, vendidos) = self.contar_por_estado(ahora);
+        ResumenEvento {
+            evento_id: self.id,
+            nombre: self.nombre.clone(),
+            total: self.asientos.len(),
+            libres,
+            reservados,
+            vendidos,
+        }
     }
 
     /// Sugiere `n` asientos para una compra en el instante `ahora`, sin reservar nada.

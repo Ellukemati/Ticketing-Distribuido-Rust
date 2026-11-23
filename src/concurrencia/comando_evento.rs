@@ -2,6 +2,7 @@
 
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
@@ -13,6 +14,13 @@ use std::sync::mpsc::Sender;
 /// donde el dueño devuelve el resultado al llamador que espera.
 #[derive(Debug)]
 pub enum ComandoEvento {
+    /// Pide el resumen de disponibilidad del evento.
+    Resumir {
+        /// Instante (ms) en que se hace el pedido.
+        ahora: u64,
+        /// Canal por el que se devuelve el resumen.
+        respuesta: Sender<ResumenEvento>,
+    },
     /// Pide una sugerencia de asientos sin reservar nada.
     Sugerir {
         /// Cantidad de asientos pedida.

@@ -9,6 +9,7 @@ use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::evento::Evento;
 use crate::dominio::motor_reserva::MotorReserva;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
@@ -83,6 +84,9 @@ fn atender(mut estado: EstadoEvento, buzon: Receiver<ComandoEvento>) {
         // Si el llamador abandonó la espera, el envío de la respuesta falla y no hay a
         // quién avisar: se ignora.
         match comando {
+            ComandoEvento::Resumir { ahora, respuesta } => {
+                let _ = respuesta.send(estado.resumen(ahora));
+            }
             ComandoEvento::Sugerir {
                 cantidad,
                 ahora,
@@ -149,6 +153,19 @@ impl Drop for MotorMpsc {
 }
 
 impl MotorReserva for MotorMpsc {
+    /// Le pide el resumen a cada dueño de a uno: manda el comando, espera la respuesta y
+    /// recién después pasa al siguiente. No retiene nada mientras espera.
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
+        let mut resumenes = Vec::with_capacity(self.duenos.len());
+        for dueno in self.duenos.values() {
+            resumenes.push(enviar_y_esperar(dueno, |respuesta| {
+                ComandoEvento::Resumir { ahora, respuesta }
+            })?);
+        }
+        resumenes.sort_unstable_by_key(|resumen| resumen.evento_id);
+        Ok(resumenes)
+    }
+
     fn sugerir_asientos(
         &self,
         evento_id: u32,

@@ -8,6 +8,7 @@
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::evento::Evento;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
@@ -35,6 +36,13 @@ impl EstadoEvento {
     /// Evento subyacente, de solo lectura.
     pub fn evento(&self) -> &Evento {
         &self.evento
+    }
+
+    /// Resume la disponibilidad del evento en el instante `ahora`.
+    ///
+    /// Ver [`Evento::resumen`].
+    pub fn resumen(&self, ahora: u64) -> ResumenEvento {
+        self.evento.resumen(ahora)
     }
 
     /// Propone `cantidad` asientos libres, idealmente contiguos, sin reservarlos.

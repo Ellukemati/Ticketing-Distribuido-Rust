@@ -8,6 +8,7 @@ use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::evento::Evento;
 use crate::dominio::motor_reserva::MotorReserva;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
@@ -57,6 +58,16 @@ impl MotorReservaMock {
 }
 
 impl MotorReserva for MotorReservaMock {
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
+        let eventos = self.eventos.read()?;
+        let mut resumenes: Vec<ResumenEvento> = eventos
+            .values()
+            .map(|evento| evento.resumen(ahora))
+            .collect();
+        resumenes.sort_unstable_by_key(|resumen| resumen.evento_id);
+        Ok(resumenes)
+    }
+
     fn sugerir_asientos(
         &self,
         evento_id: u32,

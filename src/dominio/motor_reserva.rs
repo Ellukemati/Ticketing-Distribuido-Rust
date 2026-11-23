@@ -2,6 +2,7 @@
 
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::resultado_reserva::ResultadoReserva;
+use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
@@ -19,6 +20,13 @@ use crate::dominio::PedidoId;
 /// El tiempo (`ahora`, en milisegundos) lo pasa quien invoca, de modo que los
 /// vencimientos pueden probarse sin esperar.
 pub trait MotorReserva: Send + Sync {
+    /// Lista los eventos del catálogo con su disponibilidad en el instante `ahora`.
+    ///
+    /// Devuelve un [`ResumenEvento`] por evento, ordenados por id. Cada resumen es una foto
+    /// consistente de su evento, pero no hay simultaneidad entre eventos distintos: los
+    /// motores lo resuelven de a un evento por vez, sin tomar nunca dos locks a la vez.
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva>;
+
     /// Propone `cantidad` asientos libres, idealmente contiguos, sin reservarlos.
     fn sugerir_asientos(
         &self,

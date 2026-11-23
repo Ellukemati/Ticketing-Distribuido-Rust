@@ -3,7 +3,8 @@
 use std::sync::{Arc, Mutex};
 use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::dominio::{
-    ErrorReserva, Evento, MotorReserva, PedidoId, ResultadoReserva, Sugerencia, Ticket,
+    ErrorReserva, Evento, MotorReserva, PedidoId, ResultadoReserva, ResumenEvento, Sugerencia,
+    Ticket,
 };
 
 /// Motor que funciona como un [`MotorMutex`] y recuerda el `ahora` de cada llamada que lo recibe.
@@ -32,6 +33,11 @@ impl MotorEspia {
 }
 
 impl MotorReserva for MotorEspia {
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
+        self.anotar(ahora);
+        self.motor.listar_eventos(ahora)
+    }
+
     fn sugerir_asientos(
         &self,
         evento_id: u32,

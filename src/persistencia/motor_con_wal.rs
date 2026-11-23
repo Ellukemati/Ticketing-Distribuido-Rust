@@ -1,6 +1,8 @@
 //! Decorador de [`MotorReserva`] que agrega persistencia Write-Ahead Log (Sharded WAL).
 
-use crate::dominio::{ErrorReserva, MotorReserva, PedidoId, ResultadoReserva, Sugerencia, Ticket};
+use crate::dominio::{
+    ErrorReserva, MotorReserva, PedidoId, ResultadoReserva, ResumenEvento, Sugerencia, Ticket,
+};
 use crate::persistencia::gestor_wal::GestorWal;
 use crate::persistencia::replicador_wal::ReplicadorWal;
 use crate::persistencia::tipo_operacion_wal::TipoOperacionWal;
@@ -94,6 +96,11 @@ impl MotorConWal {
 }
 
 impl MotorReserva for MotorConWal {
+    /// Solo lee: delega en el motor interno y no registra nada en el WAL.
+    fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
+        self.motor.listar_eventos(ahora)
+    }
+
     fn sugerir_asientos(
         &self,
         evento_id: u32,
