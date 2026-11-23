@@ -273,9 +273,13 @@ el mismo socket de clientes (`ConsultarAnalytics`), con estas precisiones:
 - **Disponibilidad:** libres, reservados y vendidos se calculan recorriendo los
   asientos, porque el vencimiento de las reservas depende del instante de la
   consulta y no se puede mantener en un contador. Su costo sobre las ventas se
-  mide en el experimento de analytics.
-- **Recaudación por evento:** precio por asiento por entradas vendidas. Los
-  montos reales de cada compra todavía no viajan al WAL.
+  midió en [`docs/experimentos/03_analytics/reporte.md`](../experimentos/03_analytics/reporte.md):
+  a ritmo de monitor el costo es despreciable, con tráfico alto sobre un evento grande
+  baja las ventas entre un 18 % y un 25 %, y sin freno las deja casi en cero. Se
+  mantiene el recorrido para analytics.
+- **Recaudación por evento:** precio por asiento por entradas vendidas. El monto
+  real de cada compra ya se guarda en el WAL (en la reserva), pero la recaudación
+  todavía no se reconstruye a partir de él.
 - **Cobros y ventas del nodo:** contadores atómicos (`EstadisticasCompras`) que
   alimenta el orquestador a través de `RegistroCompras`. Viven en memoria y
   arrancan en cero con cada nodo.
