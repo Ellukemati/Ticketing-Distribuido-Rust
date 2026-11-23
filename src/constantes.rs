@@ -238,3 +238,28 @@ pub const BENCH_SEMILLA_DEFAULT: u64 = 1;
 
 /// Máximo de fallas que se detallan en el mensaje de invariantes rotos.
 pub const BENCH_MAX_FALLAS_DETALLADAS: usize = 10;
+
+// ============================================================================
+// Benchmark de Analytics
+// ============================================================================
+
+/// Asientos por fila de los eventos del benchmark de analytics.
+pub const ANALYTICS_ASIENTOS_POR_FILA: u32 = 20;
+
+/// Identificador del único evento del benchmark de analytics.
+pub const ANALYTICS_EVENTO_ID: u32 = 1;
+
+/// Cantidad máxima de latencias que guarda cada hilo (las demás solo se cuentan).
+///
+/// Un lector sin pausa puede hacer millones de consultas por segundo: guardar todas las
+/// latencias gastaría memoria y falsearía la medición de memoria.
+pub const ANALYTICS_MAX_MUESTRAS_POR_HILO: usize = 1_000_000;
+
+/// Hilos que venden en cada corrida del benchmark de analytics, si no se indica otra cosa.
+pub const ANALYTICS_HILOS_DEFAULT: usize = 4;
+
+/// Duración de la ventana medida de cada corrida, en milisegundos, si no se indica otra.
+pub const ANALYTICS_DURACION_MS_DEFAULT: u64 = 1_000;
+
+/// Repeticiones de cada combinación, si no se indica otra cantidad.
+pub const ANALYTICS_REPETICIONES_DEFAULT: usize = 5;

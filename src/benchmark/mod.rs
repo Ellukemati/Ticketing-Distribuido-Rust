@@ -1,5 +1,6 @@
 //! Módulo de benchmarking versátil y desacoplado para evaluación formal de rendimiento.
 
+pub mod analytics;
 pub mod concurrencia;
 pub mod configuracion_benchmark;
 pub mod reporte_comparativo;
