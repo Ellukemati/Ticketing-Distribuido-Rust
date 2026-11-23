@@ -84,6 +84,12 @@ segundo (1 µs = 1.000 ns). La memoria se lee de `/proc` en KiB y se divide por
 1.024, así que está en MiB (1 MiB = 1.048.576 bytes) aunque las tablas del
 resumen automático digan "MB".
 
+Esas tablas incluyen además la columna "Memoria proceso": el pico de todo el
+proceso según `/usr/bin/time -v`, con la preparación y la verificación
+posterior incluidas. Se guarda solo como contraste de la memoria pico de la
+ventana. El CSV también conserva el p95 y el máximo de la latencia
+(`lat_p95_ns` y `lat_max_ns`) y la CPU del proceso entero (`cpu_proceso_s`).
+
 ## 4. Entorno de medición
 
 | | |
@@ -106,8 +112,9 @@ el comportamiento bajo sobresuscripción.
 Las corridas de 100 y 1.000 llamadas tienen una ventana de menos de un
 milisegundo y son demasiado ruidosas para comparar: sirven solo para ver la
 tendencia. Las conclusiones se apoyan en las de 100.000. Cada celda es el
-promedio de 5 corridas. Los datos completos (media, mediana, mínimo, máximo y
-desviación) están en
+promedio de 5 corridas. Conviene mirar la mediana junto con el promedio, porque
+un valor atípico mueve el promedio pero no la mediana. Los datos completos
+(media, mediana, mínimo, máximo y desviación) están en
 [`benchmark_concurrencia_20261123_033031_resumen.md`](benchmark_concurrencia_20261123_033031_resumen.md).
 
 ### 5.1 Evento caliente (E1)
