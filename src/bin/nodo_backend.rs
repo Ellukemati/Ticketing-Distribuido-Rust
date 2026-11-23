@@ -12,9 +12,10 @@ use tp_besteffort::constantes::{
     EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
     EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO,
 };
-use tp_besteffort::dominio::{Evento, MotorReserva};
+use tp_besteffort::dominio::{Evento, MotorReserva, PedidoId};
+use tp_besteffort::persistencia::GestorWal;
 use tp_besteffort::red::{
-    ConfigRed, ModoServidor, ServidorTcpAsync, ServidorTcpPool, SesionCliente,
+    ConfigRed, ModoServidor, MotorRecuperado, ServidorTcpAsync, ServidorTcpPool, SesionCliente,
 };
 
 /// Inicia el nodo backend en modo Pool bloqueante o Tokio asíncrono.
@@ -82,8 +83,8 @@ fn con_mails(sesion: SesionCliente, config: &ConfigRed) -> Result<(SesionCliente
     Ok((sesion.con_notificador(Arc::new(cola)), descripcion))
 }
 
-/// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
-fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
+/// Eventos que ofrece el nodo al arrancar.
+fn catalogo_eventos() -> Result<Vec<Evento>, String> {
     let evento = Evento::nuevo(
         EVENTO_DEFAULT_ID,
         EVENTO_DEFAULT_NOMBRE,
@@ -91,21 +92,52 @@ fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), Stri
         EVENTO_DEFAULT_ASIENTOS_POR_FILA,
     )
     .map_err(|error| error.to_string())?;
-    let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+    Ok(vec![evento])
+}
+
+/// Arma el motor de reservas del nodo y devuelve también el último pedido ya usado y una
+/// descripción del arranque.
+///
+/// Con WAL (lo normal), el estado se recupera de `{dir_datos}/nodo_{id}/` y cada operación se
+/// escribe en disco antes de confirmarse. Con `--sin-wal` el estado vive solo en memoria.
+fn crear_motor(config: &ConfigRed) -> Result<(Arc<dyn MotorReserva>, PedidoId, String), String> {
+    let eventos = catalogo_eventos()?;
+    if !config.usar_wal {
+        let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(eventos));
+        return Ok((motor, 0, String::from("sin WAL")));
+    }
+
+    let wal = GestorWal::para_nodo(&config.dir_datos, config.id_nodo)
+        .map_err(|error| format!("No se pudo abrir el WAL en '{}': {error}", config.dir_datos))?;
+    let directorio = wal.directorio().display().to_string();
+    let recuperado = MotorRecuperado::desde_wal(Arc::new(wal), eventos)?;
+    let descripcion = format!(
+        "WAL en {directorio} ({} registros recuperados, {} reservas en vuelo)",
+        recuperado.registros_aplicados,
+        recuperado.huerfanas.len()
+    );
+    Ok((recuperado.motor, recuperado.ultimo_pedido, descripcion))
+}
+
+/// Construye una sesión de instancia única o una sesión vinculada a un cluster estático.
+fn crear_sesion_base(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
+    let (motor, ultimo_pedido, wal) = crear_motor(config)?;
 
     if config.nodos_cluster.is_empty() {
-        return Ok((SesionCliente::nuevo(motor), String::from("instancia única")));
+        let sesion = SesionCliente::nuevo(motor).con_ultimo_pedido(ultimo_pedido);
+        return Ok((sesion, format!("instancia única; {wal}")));
     }
 
     let estado = EstadoCluster::nuevo_estatico(config.id_nodo, &config.nodos_cluster)?;
     let descripcion = format!(
-        "nodo #{} {:?}; líder #{} en {}",
+        "nodo #{} {:?}; líder #{} en {}; {wal}",
         estado.id_propio,
         estado.rol,
         estado.lider.id,
         estado.lider.direccion_clientes()
     );
-    let sesion = SesionCliente::con_cluster(motor, Arc::new(RwLock::new(estado)));
+    let sesion = SesionCliente::con_cluster(motor, Arc::new(RwLock::new(estado)))
+        .con_ultimo_pedido(ultimo_pedido);
 
     Ok((sesion, descripcion))
 }
