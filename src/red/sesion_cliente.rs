@@ -11,12 +11,14 @@ use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
 use crate::dominio::{PedidoId, ResumenEvento};
 use crate::protocolo::{
-    AnalyticsResponseJson, ComprasAnalyticsJson, EventoAnalyticsJson, EventoResumenJson,
-    IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson, ReservarResponseJson,
-    RespuestaServidor, SolicitudCliente, SugerirResponseJson,
+    AnalyticsResponseJson, ComprasAnalyticsJson, EstadoNodoJson, EventoAnalyticsJson,
+    EventoResumenJson, IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson,
+    ReservarResponseJson, RespuestaServidor, SolicitudCliente, SugerirResponseJson,
 };
+use crate::red::resumen_peticion::{resumir_respuesta, resumir_solicitud};
+use crate::red::traza_peticiones::TrazaPeticiones;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
 ///
@@ -38,6 +40,7 @@ pub struct SesionCliente {
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
     ultimo_pedido: Mutex<PedidoId>,
+    traza: Option<Arc<TrazaPeticiones>>,
 }
 
 impl SesionCliente {
@@ -67,6 +70,7 @@ impl SesionCliente {
             estadisticas,
             estado_cluster: None,
             ultimo_pedido: Mutex::new(0),
+            traza: None,
         }
     }
 
@@ -93,6 +97,14 @@ impl SesionCliente {
     pub fn con_registro(mut self, registro: Arc<dyn RegistroCompras>) -> Self {
         self.registro = registro;
         self.orquestador = self.rearmar_orquestador();
+        self
+    }
+
+    /// Hace que cada petición que atiende la sesión se muestre en la traza indicada.
+    ///
+    /// Sin traza (lo normal) la sesión no hace ningún trabajo extra por esto.
+    pub fn con_traza(mut self, traza: Arc<TrazaPeticiones>) -> Self {
+        self.traza = Some(traza);
         self
     }
 
@@ -199,6 +211,25 @@ impl SesionCliente {
         }
     }
 
+    /// Estado de este nodo: quién es y a quién reconoce como líder.
+    ///
+    /// Fuera de un cluster, el nodo es una instancia única y su propio líder.
+    fn estado_nodo(&self) -> RespuestaServidor {
+        let estado = match &self.estado_cluster {
+            Some(estado) => {
+                let estado = estado.read().unwrap_or_else(PoisonError::into_inner);
+                EstadoNodoJson::nuevo(
+                    Some(estado.id_propio),
+                    estado.es_lider(),
+                    estado.lider,
+                    estado.direccion_clientes_lider(),
+                )
+            }
+            None => EstadoNodoJson::nuevo(None, true, None, None),
+        };
+        RespuestaServidor::EstadoNodo(estado)
+    }
+
     /// Arma la respuesta de analytics: las métricas de cada evento y los contadores del nodo.
     ///
     /// La recaudación de un evento es el precio por asiento por las entradas vendidas, igual
@@ -219,10 +250,26 @@ impl SesionCliente {
     /// en una respuesta `Error`, por lo que el servidor puede conservar abierta la
     /// conexión para recibir la siguiente petición.
     pub fn procesar_linea(&self, linea: &str) -> String {
-        let respuesta = match serde_json::from_str::<SolicitudCliente>(linea) {
-            Ok(solicitud) => self.procesar_solicitud(solicitud),
-            Err(error) => RespuestaServidor::error(format!("Solicitud inválida: {error}")),
+        let inicio = Instant::now();
+        let (resumen, respuesta) = match serde_json::from_str::<SolicitudCliente>(linea) {
+            Ok(solicitud) => {
+                // El resumen se arma solo si hay traza, y antes de consumir la solicitud.
+                let resumen = self
+                    .traza
+                    .as_ref()
+                    .and_then(|_| resumir_solicitud(&solicitud));
+                (resumen, self.procesar_solicitud(solicitud))
+            }
+            Err(error) => (
+                self.traza
+                    .as_ref()
+                    .map(|_| String::from("(solicitud inválida)")),
+                RespuestaServidor::error(format!("Solicitud inválida: {error}")),
+            ),
         };
+        if let (Some(traza), Some(resumen)) = (&self.traza, resumen) {
+            traza.registrar(&resumen, &resumir_respuesta(&respuesta), inicio.elapsed());
+        }
 
         match serde_json::to_string(&respuesta) {
             Ok(linea_respuesta) => linea_respuesta,
@@ -237,11 +284,16 @@ impl SesionCliente {
     /// Ejecuta una solicitud ya deserializada contra el motor de reservas, o responde
     /// la redirección al líder si el nodo pertenece a un cluster y no es líder.
     pub fn procesar_solicitud(&self, solicitud: SolicitudCliente) -> RespuestaServidor {
+        // El estado lo contesta cualquier nodo, sea o no el líder: no se redirige.
+        if matches!(solicitud, SolicitudCliente::ConsultarEstado) {
+            return self.estado_nodo();
+        }
         if let Some(redireccion) = self.redireccion() {
             return redireccion;
         }
 
         match solicitud {
+            SolicitudCliente::ConsultarEstado => self.estado_nodo(),
             SolicitudCliente::ConsultarAnalytics => self.analytics(),
             SolicitudCliente::ListarEventos => self
                 .motor

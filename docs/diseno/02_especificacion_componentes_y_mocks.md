@@ -173,7 +173,13 @@ Para la entrega y los check-ins, mediremos 10.000 operaciones con ambos modos:
    - Response:
      `{"tipo": "ResultadoIngreso", "permitido": true}` (o `false` si ya fue
      usado o no existe).
-5. **`ConsultarAnalytics`**:
+5. **`ConsultarEstado`**:
+   - Request: `{"tipo": "ConsultarEstado"}` (sin campos).
+   - Response: quién es el nodo y a quién reconoce como líder. Lo contesta
+     cualquier nodo, sin redirigir:
+     `{"tipo": "EstadoNodo", "nodo_id": 3, "es_lider": true, "lider_id": 3, "direccion_lider": "127.0.0.1:8084"}`.
+     No aparece en la traza de peticiones.
+6. **`ConsultarAnalytics`**:
    - Request: `{"tipo": "ConsultarAnalytics"}` (sin campos: responde todos los
      eventos).
    - Response: métricas de cada evento (asientos libres y reservados, entradas

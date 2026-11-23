@@ -8,6 +8,7 @@
 
 pub mod analytics_response_json;
 pub mod compras_analytics_json;
+pub mod estado_nodo_json;
 pub mod estado_pago;
 pub mod evento_analytics_json;
 pub mod evento_resumen_json;
@@ -29,6 +30,7 @@ pub mod sugerir_response_json;
 
 pub use analytics_response_json::AnalyticsResponseJson;
 pub use compras_analytics_json::ComprasAnalyticsJson;
+pub use estado_nodo_json::EstadoNodoJson;
 pub use estado_pago::EstadoPago;
 pub use evento_analytics_json::EventoAnalyticsJson;
 pub use evento_resumen_json::EventoResumenJson;

@@ -15,7 +15,9 @@ use tp_besteffort::constantes::{
 };
 use tp_besteffort::dominio::{Evento, MotorReserva, PedidoId};
 use tp_besteffort::persistencia::{GestorWal, LoggerBatch, RegistroComprasBatch};
-use tp_besteffort::red::{ConfigRed, MotorRecuperado, ServidorTcpAsync, SesionCliente};
+use tp_besteffort::red::{
+    ConfigRed, MotorRecuperado, ServidorTcpAsync, SesionCliente, TrazaPeticiones,
+};
 
 /// Inicia el nodo backend: con cluster, el plano de control y el puerto de clientes;
 /// sin cluster, solo el puerto de clientes como instancia única.
@@ -81,7 +83,28 @@ fn crear_sesion(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
     let (sesion, cobros) = con_cobros(sesion, config);
     let (sesion, mails) = con_mails(sesion, config)?;
     let (sesion, batch) = con_batch(sesion, config)?;
-    Ok((sesion, format!("{wal}; {cobros}; {mails}; {batch}")))
+    let (sesion, traza) = con_traza(sesion, config);
+    Ok((
+        sesion,
+        format!("{wal}; {cobros}; {mails}; {batch}; {traza}"),
+    ))
+}
+
+/// Configura la traza por consola de las peticiones que atiende el nodo.
+///
+/// Con `--trazar`, las peticiones se muestran con su respuesta y lo que tardó, sin frenar a quien
+/// las atiende, y las ráfagas se pliegan en un resumen. Con `--trazar-todo` se muestra una línea
+/// por cada petición (ver [`TrazaPeticiones`]).
+fn con_traza(sesion: SesionCliente, config: &ConfigRed) -> (SesionCliente, String) {
+    if !config.trazar_peticiones {
+        return (sesion, String::from("sin traza de peticiones"));
+    }
+    let traza =
+        TrazaPeticiones::sobre_stdout(format!("nodo {}", config.id_nodo), !config.trazar_todo);
+    (
+        sesion.con_traza(Arc::new(traza)),
+        String::from("con traza de peticiones"),
+    )
 }
 
 /// Configura el cobro de las compras y devuelve su descripción para el arranque.

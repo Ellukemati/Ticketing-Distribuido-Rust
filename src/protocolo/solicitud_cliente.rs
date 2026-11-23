@@ -16,6 +16,10 @@ pub enum SolicitudCliente {
     ///
     /// No lleva campos: `{"tipo":"ListarEventos"}`.
     ListarEventos,
+    /// Pedido del estado del nodo: quién es y a quién reconoce como líder.
+    ///
+    /// Lo contesta cualquier nodo, sin redirigir. No lleva campos: `{"tipo":"ConsultarEstado"}`.
+    ConsultarEstado,
     /// Pedido de las métricas en vivo de ventas e ingresos de todos los eventos.
     ///
     /// No lleva campos: `{"tipo":"ConsultarAnalytics"}`.

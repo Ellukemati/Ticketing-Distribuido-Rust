@@ -280,3 +280,30 @@ pub const ANALYTICS_DURACION_MS_DEFAULT: u64 = 1_000;
 
 /// Repeticiones de cada combinación, si no se indica otra cantidad.
 pub const ANALYTICS_REPETICIONES_DEFAULT: usize = 5;
+
+// ============================================================================
+// Traza de peticiones
+// ============================================================================
+
+/// Líneas que puede tener esperando la traza de peticiones antes de empezar a descartar.
+///
+/// La cola es acotada a propósito: si el terminal no da abasto, se descartan líneas (y se
+/// cuentan) en vez de hacer esperar a quien atiende las peticiones.
+pub const TRAZA_CAPACIDAD_COLA: usize = 10_000;
+
+/// Cuánto espera el hilo escritor de la traza, sin que llegue ninguna petición nueva, antes de dar
+/// por terminada una tanda y mostrarla, en milisegundos.
+///
+/// Una petición aislada sale después de esta espera; una ráfaga, en la que las peticiones llegan
+/// pegadas, se sigue juntando mientras no haya una pausa.
+pub const TRAZA_INACTIVIDAD_PLEGADO_MS: u64 = 10;
+
+/// Tiempo máximo que una tanda puede seguir juntando peticiones, aunque no paren de llegar, en
+/// milisegundos. Acota cuánto se demora en mostrarse la primera línea de una ráfaga larga.
+pub const TRAZA_TOPE_TANDA_MS: u64 = 100;
+
+/// Una tanda de hasta esta cantidad de peticiones se muestra entera; con más, se pliega.
+pub const TRAZA_UMBRAL_PLEGADO: usize = 8;
+
+/// Máximo de peticiones que junta el hilo escritor en una tanda antes de mostrarla.
+pub const TRAZA_MAX_TANDA: usize = 10_000;

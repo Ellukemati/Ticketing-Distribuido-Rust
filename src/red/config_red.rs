@@ -38,6 +38,10 @@ pub struct ConfigRed {
     pub dir_datos: String,
     /// Si es `false`, las compras no se anotan en los logs de los reportes impositivos.
     pub registrar_batch: bool,
+    /// Si es `true`, el nodo muestra por consola las peticiones que atiende.
+    pub trazar_peticiones: bool,
+    /// Si es `true`, la traza muestra una línea por cada petición, sin plegar las ráfagas.
+    pub trazar_todo: bool,
 }
 
 impl Default for ConfigRed {
@@ -56,6 +60,8 @@ impl Default for ConfigRed {
             usar_wal: true,
             dir_datos: String::from(DIR_DATOS_DEFAULT),
             registrar_batch: true,
+            trazar_peticiones: false,
+            trazar_todo: false,
         }
     }
 }
@@ -144,7 +150,7 @@ impl ConfigRed {
     ///
     /// Los argumentos `--id`, `--puerto`, `--ttl-reserva-segundos`, `--pagos`,
     /// `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms`, `--sin-mail`,
-    /// `--dir-datos`, `--sin-wal` y `--sin-batch` tienen prioridad sobre el archivo INI.
+    /// `--dir-datos`, `--sin-wal`, `--sin-batch`, `--trazar` y `--trazar-todo` tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let ruta = Self::ruta_configuracion(args)?;
         let id_nodo = Self::id_nodo_argumentos(args)?;
@@ -338,6 +344,15 @@ impl ConfigRed {
                 }
                 "--sin-batch" => {
                     self.registrar_batch = false;
+                    indice += 1;
+                }
+                "--trazar" => {
+                    self.trazar_peticiones = true;
+                    indice += 1;
+                }
+                "--trazar-todo" => {
+                    self.trazar_peticiones = true;
+                    self.trazar_todo = true;
                     indice += 1;
                 }
                 argumento if argumento.starts_with("--") => {
