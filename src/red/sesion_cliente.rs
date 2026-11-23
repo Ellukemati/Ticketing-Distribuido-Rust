@@ -68,6 +68,19 @@ impl SesionCliente {
         self
     }
 
+    /// Hace que el próximo pedido de la sesión sea `ultimo + 1`.
+    ///
+    /// Sirve al arrancar con un estado recuperado (por ejemplo, de un WAL): los pedidos que ya
+    /// existen no se pueden repetir, porque el motor identifica cada reserva por su pedido y
+    /// un número ya usado se tomaría por un reintento del pedido anterior. Con cero (o sin
+    /// llamarlo) el primer pedido es el 1.
+    pub fn con_ultimo_pedido(self, ultimo: PedidoId) -> Self {
+        Self {
+            ultimo_pedido: Mutex::new(ultimo),
+            ..self
+        }
+    }
+
     /// Arma el orquestador de compra con el motor, el gestor de pagos y el notificador dados.
     fn armar_orquestador(
         motor: &Arc<dyn MotorReserva>,
