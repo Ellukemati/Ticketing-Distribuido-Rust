@@ -161,6 +161,10 @@ materia:
 
 #### Alternativa A: Líder-Seguidor con Elección de Líder (Bully o Ring)
 
+> [!NOTE]
+> La concurrencia interna del plano de control (elección en anillo, heartbeat y
+> cambio de rol) está decidida en `docs/10_diseno_plano_control_cluster.md`.
+
 - **Funcionamiento normal**:
   - Existe un nodo **Líder** (ej. el de mayor ID vivo) y $K-1$ nodos
     **Réplicas**.
