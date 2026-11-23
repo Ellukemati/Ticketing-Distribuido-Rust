@@ -9,7 +9,7 @@
 
 ## 1. Contexto y Objetivo de la Consulta
 
-Tras definir en equipo la versión final de la arquitectura distribuida en [`docs/08_plan_trabajo_distribuido_en_pasos.md`](../08_plan_trabajo_distribuido_en_pasos.md), correspondía implementar de forma autónoma la parte del **Integrante B** en la rama `wal`, sin romper ni modificar los módulos ya desarrollados por otros compañeros (`src/dominio/`, `src/concurrencia/`, `src/compra/`, `src/red/`, `src/cluster/` y `src/bin/nodo_backend.rs`).
+Tras definir en equipo la versión final de la arquitectura distribuida en [`docs/diseno/03_plan_trabajo_distribuido_en_pasos.md`](../diseno/03_plan_trabajo_distribuido_en_pasos.md), correspondía implementar de forma autónoma la parte del **Integrante B** en la rama `wal`, sin romper ni modificar los módulos ya desarrollados por otros compañeros (`src/dominio/`, `src/concurrencia/`, `src/compra/`, `src/red/`, `src/cluster/` y `src/bin/nodo_backend.rs`).
 
 Los objetivos concretos fueron:
 
@@ -110,5 +110,5 @@ Antes de escribir código, la IA leyó la documentación y el código existente 
   - `src/mocks/servidor_mock_mail.rs`, `src/mocks/servidor_mock_pagos.rs`
   - `src/benchmark/runner_benchmark.rs`
   - `tests/test_persistencia_wal.rs`, `tests/test_reporte_batch.rs`
-  - `docs/11_guia_integracion_wal_backend.md`
+  - `docs/diseno/06_guia_integracion_wal_backend.md`
   - `docs/prompts/07_motor_persistencia_wal_y_batch.md`

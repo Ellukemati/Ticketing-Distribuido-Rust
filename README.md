@@ -41,7 +41,7 @@ cargo run --bin mock_mail
 ### 3. Benchmark de Concurrencia (`MotorMutex` vs `MotorMpsc`)
 
 Compara las dos variantes del motor de reservas contra una referencia de un solo hilo (el
-diseño está en [`docs/09_diseno_variantes_concurrencia.md`](docs/09_diseno_variantes_concurrencia.md)).
+diseño está en [`docs/diseno/05_diseno_variantes_concurrencia.md`](docs/diseno/05_diseno_variantes_concurrencia.md)).
 Requiere Linux, `cargo` y `/usr/bin/time` (en Ubuntu: `sudo apt install time`). El script
 compila en modo release, corre cada combinación en un proceso aparte y resume los resultados.
 

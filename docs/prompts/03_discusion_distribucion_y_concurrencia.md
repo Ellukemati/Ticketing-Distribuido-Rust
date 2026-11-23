@@ -127,7 +127,7 @@ La IA aportó el análisis teórico y las recomendaciones arquitectónicas para 
 - **Decisión adoptada**: Arquitectura Líder-Seguidor para estado, Anillo para elección (Chang-Roberts) y heartbeats, Concurrencia interna con 1 Hilo/Actor por Evento, Persistencia con Sharded WAL replicado por transacción, y división de tareas en 3 pasos temporales.
 - **Documentos generados**:
   - Transcripción completa de la discusión: [`docs/charla_distribucion_y_concurrencia.md`](../charla_distribucion_y_concurrencia.md)
-  - Plan de trabajo estructurado en pasos: [`docs/08_plan_trabajo_distribuido_en_pasos.md`](../08_plan_trabajo_distribuido_en_pasos.md)
+  - Plan de trabajo estructurado en pasos: [`docs/diseno/03_plan_trabajo_distribuido_en_pasos.md`](../diseno/03_plan_trabajo_distribuido_en_pasos.md)
 - **Archivos de código vinculados**:
   - [`src/cluster/rol_nodo.rs`](../../src/cluster/rol_nodo.rs)
   - [`src/cluster/nodo_par.rs`](../../src/cluster/nodo_par.rs)
