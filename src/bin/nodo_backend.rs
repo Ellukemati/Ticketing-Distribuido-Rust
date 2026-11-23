@@ -4,7 +4,10 @@ use std::env;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tp_besteffort::cluster::{EstadoCluster, MonitorHeartbeat, NodoControl, ServidorControl};
+use tp_besteffort::cluster::{
+    AplicadorWal, EstadoCluster, MonitorHeartbeat, NodoControl, ReplicadorCluster, RolNodo,
+    ServidorControl, SincronizadorWal,
+};
 use tp_besteffort::compra::{
     ConfiguracionColaMail, GestorPagosTcp, NotificadorMailEnCola, NotificadorMailTcp,
 };
@@ -12,11 +15,14 @@ use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::constantes::{
     EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
     EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO,
+    TIMEOUT_REPLICACION_MS_DEFAULT,
 };
 use tp_besteffort::dominio::{Evento, MotorReserva, PedidoId};
-use tp_besteffort::persistencia::{GestorWal, LoggerBatch, RegistroComprasBatch};
+use tp_besteffort::persistencia::{
+    GestorWal, LoggerBatch, MotorConWal, RegistroComprasBatch, ReplicadorWal,
+};
 use tp_besteffort::red::{
-    ConfigRed, MotorRecuperado, ServidorTcpAsync, SesionCliente, TrazaPeticiones,
+    AplicadorWalNodo, ConfigRed, MotorRecuperado, ServidorTcpAsync, SesionCliente, TrazaPeticiones,
 };
 
 /// Inicia el nodo backend: con cluster, el plano de control y el puerto de clientes;
@@ -24,7 +30,7 @@ use tp_besteffort::red::{
 fn main() -> Result<(), String> {
     let argumentos: Vec<String> = env::args().collect();
     let config = ConfigRed::desde_argumentos(&argumentos)?;
-    let (sesion, descripcion) = crear_sesion(&config)?;
+    let (sesion, motor_wal, descripcion) = crear_sesion(&config)?;
 
     if config.nodos_cluster.is_empty() {
         let direccion = format!("{}:{}", HOST_LOCAL_ESCUCHA, config.puerto_clientes);
@@ -32,7 +38,7 @@ fn main() -> Result<(), String> {
         return servir_clientes(Arc::new(sesion), direccion, descripcion);
     }
 
-    iniciar_cluster(&config, sesion, &descripcion)
+    iniciar_cluster(&config, sesion, motor_wal, &descripcion)
 }
 
 /// Eventos que ofrece el nodo al arrancar.
@@ -47,28 +53,53 @@ fn catalogo_eventos() -> Result<Vec<Evento>, String> {
     Ok(vec![evento])
 }
 
-/// Arma el motor de reservas del nodo y devuelve también el último pedido ya usado y una
-/// descripción del arranque.
+/// Resultado de armar el motor del nodo al arrancar: motor, referencia WAL opcional,
+/// último pedido usado y descripción para consola.
+type MotorInicial = (
+    Arc<dyn MotorReserva>,
+    Option<Arc<MotorConWal>>,
+    PedidoId,
+    String,
+);
+
+/// Arma el motor de reservas del nodo y devuelve también el `MotorConWal` (si está activo),
+/// el último pedido ya usado y una descripción del arranque.
 ///
 /// Con WAL (lo normal), el estado se recupera de `{dir_datos}/nodo_{id}/` y cada operación se
-/// escribe en disco antes de confirmarse. Con `--sin-wal` el estado vive solo en memoria.
-fn crear_motor(config: &ConfigRed) -> Result<(Arc<dyn MotorReserva>, PedidoId, String), String> {
+/// escribe en disco (y se replica con quórum de mayoría si hay cluster) antes de confirmarse.
+/// Con `--sin-wal` el estado vive solo en memoria.
+fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
     let eventos = catalogo_eventos()?;
     if !config.usar_wal {
         let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(eventos));
-        return Ok((motor, 0, String::from("sin WAL")));
+        return Ok((motor, None, 0, String::from("sin WAL")));
     }
 
     let wal = GestorWal::para_nodo(&config.dir_datos, config.id_nodo)
         .map_err(|error| format!("No se pudo abrir el WAL en '{}': {error}", config.dir_datos))?;
     let directorio = wal.directorio().display().to_string();
-    let recuperado = MotorRecuperado::desde_wal(Arc::new(wal), eventos)?;
+
+    let (replicador, desc_quorum): (Option<Arc<dyn ReplicadorWal>>, String) =
+        if config.nodos_cluster.is_empty() {
+            (None, String::new())
+        } else {
+            let rep = ReplicadorCluster::desde_nodos(config.id_nodo, &config.nodos_cluster);
+            let acks = rep.acks_requeridos();
+            (Some(Arc::new(rep)), format!(", quórum {acks} ACK(s)"))
+        };
+
+    let recuperado = MotorRecuperado::desde_wal_con_replicador(Arc::new(wal), eventos, replicador)?;
     let descripcion = format!(
-        "WAL en {directorio} ({} registros recuperados, {} reservas en vuelo)",
+        "WAL en {directorio} ({} registros recuperados, {} reservas en vuelo{desc_quorum})",
         recuperado.registros_aplicados,
         recuperado.huerfanas.len()
     );
-    Ok((recuperado.motor, recuperado.ultimo_pedido, descripcion))
+    Ok((
+        recuperado.motor,
+        Some(recuperado.motor_wal),
+        recuperado.ultimo_pedido,
+        descripcion,
+    ))
 }
 
 /// Construye la sesión del nodo con su motor, sus cobros, sus avisos por mail y su registro
@@ -77,8 +108,10 @@ fn crear_motor(config: &ConfigRed) -> Result<(Arc<dyn MotorReserva>, PedidoId, S
 /// Con `--sin-pagos` las compras no se cobran y se confirman en el acto. Con `--sin-mail`
 /// las compras confirmadas no mandan ningún mail. Con `--sin-batch` no se anotan para los
 /// reportes impositivos.
-fn crear_sesion(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
-    let (motor, ultimo_pedido, wal) = crear_motor(config)?;
+fn crear_sesion(
+    config: &ConfigRed,
+) -> Result<(SesionCliente, Option<Arc<MotorConWal>>, String), String> {
+    let (motor, motor_wal, ultimo_pedido, wal) = crear_motor(config)?;
     let sesion = SesionCliente::nuevo(motor).con_ultimo_pedido(ultimo_pedido);
     let (sesion, cobros) = con_cobros(sesion, config);
     let (sesion, mails) = con_mails(sesion, config)?;
@@ -86,6 +119,7 @@ fn crear_sesion(config: &ConfigRed) -> Result<(SesionCliente, String), String> {
     let (sesion, traza) = con_traza(sesion, config);
     Ok((
         sesion,
+        motor_wal,
         format!("{wal}; {cobros}; {mails}; {batch}; {traza}"),
     ))
 }
@@ -180,6 +214,7 @@ fn con_batch(sesion: SesionCliente, config: &ConfigRed) -> Result<(SesionCliente
 fn iniciar_cluster(
     config: &ConfigRed,
     sesion: SesionCliente,
+    motor_wal: Option<Arc<MotorConWal>>,
     descripcion_sesion: &str,
 ) -> Result<(), String> {
     let estado = EstadoCluster::nuevo(config.id_nodo, &config.nodos_cluster)?;
@@ -196,11 +231,70 @@ fn iniciar_cluster(
         estado.id_propio, estado.rol, direccion_control, direccion_clientes
     );
 
+    let id_propio = estado.id_propio;
+    let miembros_sync = estado.miembros.clone();
     let estado_monitor = estado.clone();
-    let (nodo, eventos) = NodoControl::sobre_tcp(estado);
+    let (mut nodo, eventos) = NodoControl::sobre_tcp(estado);
     let publicado = nodo.estado_publicado();
 
-    let servidor_control = ServidorControl::nuevo(&direccion_control, eventos.clone())?;
+    let mut servidor_control = ServidorControl::nuevo(&direccion_control, eventos.clone())?;
+    if let Some(motor_wal) = motor_wal {
+        let wal_seq = Arc::clone(motor_wal.wal());
+        let aplicador: Arc<dyn AplicadorWal> = Arc::new(AplicadorWalNodo::nuevo(
+            motor_wal,
+            sesion.contador_pedidos(),
+        ));
+        servidor_control = servidor_control.con_aplicador_wal(Arc::clone(&aplicador));
+        nodo = nodo
+            .con_proveedor_seq(Arc::new(move || wal_seq.total_seq()))
+            .con_observador_lider(move |lider_id, rol| {
+                let aplicador_clon = Arc::clone(&aplicador);
+                let timeout = Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT);
+                if rol == RolNodo::Lider {
+                    let direcciones_pares: Vec<String> = miembros_sync
+                        .values()
+                        .filter(|par| par.id != id_propio)
+                        .map(|par| par.direccion_cluster())
+                        .collect();
+                    thread::spawn(move || {
+                        let n = SincronizadorWal::sincronizar_con_pares(
+                            &direcciones_pares,
+                            aplicador_clon.as_ref(),
+                            timeout,
+                        );
+                        if n > 0 {
+                            println!(
+                                "[SYNC] Nuevo líder #{id_propio} absorbió {n} registros faltantes de los pares"
+                            );
+                        }
+                    });
+                    return;
+                }
+                let Some(id_lider) = lider_id else {
+                    return;
+                };
+                let Some(par_lider) = miembros_sync.get(&id_lider) else {
+                    return;
+                };
+                let direccion_lider = par_lider.direccion_cluster();
+                thread::spawn(move || {
+                    match SincronizadorWal::sincronizar_con_lider(
+                        &direccion_lider,
+                        aplicador_clon.as_ref(),
+                        timeout,
+                    ) {
+                        Ok(n) if n > 0 => {
+                            println!("[SYNC] Catch-up completado desde líder #{id_lider}: {n} registros aplicados");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!("[SYNC] No se pudo sincronizar con líder #{id_lider}: {err}");
+                        }
+                    }
+                });
+            });
+    }
+
     println!("[CONTROL] escuchando en {direccion_control}");
     thread::spawn(move || servidor_control.servir());
 

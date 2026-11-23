@@ -101,6 +101,57 @@ impl GestorWal {
         WalEvento::leer_registros_desde_ruta(ruta)
     }
 
+    /// Devuelve todos los registros del WAL de `evento_id` con `seq > desde_seq`.
+    pub fn leer_desde_seq(
+        &self,
+        evento_id: u32,
+        desde_seq: u64,
+    ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
+        let registros = self.leer_evento(evento_id)?;
+        Ok(registros
+            .into_iter()
+            .filter(|registro| registro.seq > desde_seq)
+            .collect())
+    }
+
+    /// Devuelve el mapa `{ evento_id -> ultimo_seq }` de todos los eventos presentes en disco.
+    pub fn progreso_local(&self) -> Result<HashMap<u32, u64>, ErrorPersistencia> {
+        let eventos = self.listar_eventos_en_disco()?;
+        let mut progreso = HashMap::with_capacity(eventos.len());
+        for evento_id in eventos {
+            let seq = self.ultimo_seq(evento_id)?;
+            progreso.insert(evento_id, seq);
+        }
+        Ok(progreso)
+    }
+
+    /// Suma de `ultimo_seq` de todos los eventos locales, usada para comparar frescura en elecciones.
+    pub fn total_seq(&self) -> u64 {
+        self.progreso_local()
+            .map(|mapa| mapa.values().copied().fold(0u64, u64::saturating_add))
+            .unwrap_or(0)
+    }
+
+    /// Recolecta hasta `max_registros` registros faltantes respecto a `progreso_remoto`.
+    pub fn registros_faltantes(
+        &self,
+        progreso_remoto: &HashMap<u32, u64>,
+        max_registros: usize,
+    ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
+        let eventos = self.listar_eventos_en_disco()?;
+        let mut faltantes = Vec::new();
+        for evento_id in eventos {
+            if faltantes.len() >= max_registros {
+                break;
+            }
+            let desde = progreso_remoto.get(&evento_id).copied().unwrap_or(0);
+            let del_evento = self.leer_desde_seq(evento_id, desde)?;
+            let restantes = max_registros.saturating_sub(faltantes.len());
+            faltantes.extend(del_evento.into_iter().take(restantes));
+        }
+        Ok(faltantes)
+    }
+
     /// Escanea el directorio y devuelve ordenados los IDs de eventos que poseen archivo WAL.
     pub fn listar_eventos_en_disco(&self) -> Result<Vec<u32>, ErrorPersistencia> {
         let mut eventos = Vec::new();

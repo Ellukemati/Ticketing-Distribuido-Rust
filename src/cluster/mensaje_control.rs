@@ -1,20 +1,27 @@
 //! Sobre NDJSON intercambiado entre nodos por el puerto de control del cluster.
 
+use crate::persistencia::RegistroWalEvento;
 use serde::{Deserialize, Serialize};
 
 /// Mensaje que un nodo envía a otro por el puerto de control, discriminado por `control`.
 ///
-/// Solo circulan mensajes del plano de control: elección, anuncio del líder y heartbeat.
+/// Circulan mensajes del plano de control (elección Chang-Roberts por `(mejor_seq, mejor_id)`,
+/// anuncio del líder y heartbeat) y de replicación/sincronización del WAL (`SyncWal`, `PedirSync`).
 /// Las peticiones de los clientes viajan por el puerto de clientes, no por este canal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "control")]
 pub enum MensajeControl {
     /// Token de elección Chang-Roberts que circula por el anillo.
+    ///
+    /// Compara primero `mejor_seq` (frescura del WAL) y usa `mejor_id` como desempate.
     Eleccion {
         /// Ronda de elección a la que pertenece el token.
         ronda: u64,
-        /// Mayor identificador visto hasta el momento en esta ronda.
+        /// Identificador del mejor candidato visto hasta el momento en esta ronda.
         mejor_id: u32,
+        /// Suma de secuencias WAL (`total_seq`) del mejor candidato visto en esta ronda.
+        #[serde(default)]
+        mejor_seq: u64,
     },
     /// Anuncio del líder electo que recorre el anillo una vez.
     Coordinador {
@@ -25,6 +32,16 @@ pub enum MensajeControl {
     },
     /// Señal periódica de vida enviada al sucesor en el anillo.
     Heartbeat,
+    /// Replicación de un registro del WAL desde el Líder hacia los Followers.
+    SyncWal {
+        /// Registro WAL a persistir en disco y aplicar en RAM.
+        registro: RegistroWalEvento,
+    },
+    /// Solicitud de catch-up enviada por un Follower (al arrancar o cambiar de Líder).
+    PedirSync {
+        /// Progreso actual del Follower como pares `(evento_id, ultimo_seq)`.
+        progreso: Vec<(u32, u64)>,
+    },
 }
 
 impl MensajeControl {
@@ -57,6 +74,7 @@ mod tests {
         let eleccion = MensajeControl::Eleccion {
             ronda: 7,
             mejor_id: 3,
+            mejor_seq: 42,
         };
         let coordinador = MensajeControl::Coordinador {
             ronda: 7,

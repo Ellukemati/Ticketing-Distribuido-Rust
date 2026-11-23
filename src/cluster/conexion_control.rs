@@ -16,7 +16,24 @@ pub fn enviar_esperando_ack(
     timeout_conexion: Duration,
     timeout_respuesta: Duration,
 ) -> io::Result<()> {
+    match enviar_y_leer_respuesta(direccion, linea, timeout_conexion, timeout_respuesta)? {
+        RespuestaControl::Ack => Ok(()),
+        otra => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Se esperaba Ack y se recibió {otra:?}"),
+        )),
+    }
+}
+
+/// Envía una línea NDJSON al puerto de control `direccion` y devuelve la [`RespuestaControl`].
+pub fn enviar_y_leer_respuesta(
+    direccion: &str,
+    linea: &str,
+    timeout_conexion: Duration,
+    timeout_respuesta: Duration,
+) -> io::Result<RespuestaControl> {
     let mut conexion = conectar(direccion, timeout_conexion)?;
+    let _ = conexion.set_nodelay(true);
     conexion.set_read_timeout(Some(timeout_respuesta))?;
     conexion.set_write_timeout(Some(timeout_respuesta))?;
     conexion.write_all(linea.as_bytes())?;
@@ -24,10 +41,10 @@ pub fn enviar_esperando_ack(
 
     let respuesta = leer_linea(&mut BufReader::new(&conexion))?;
     match respuesta.map(|linea| RespuestaControl::desde_linea_ndjson(&linea)) {
-        Some(Ok(RespuestaControl::Ack)) => Ok(()),
+        Some(Ok(resp)) => Ok(resp),
         otra => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Se esperaba Ack y se recibió {otra:?}"),
+            format!("Respuesta de control inválida: {otra:?}"),
         )),
     }
 }

@@ -2,7 +2,9 @@
 
 use crate::concurrencia::MotorMutex;
 use crate::dominio::{Evento, MotorReserva, PedidoId};
-use crate::persistencia::{GestorWal, MotorConWal, OperacionHuerfana, ReconstructorWal};
+use crate::persistencia::{
+    GestorWal, MotorConWal, OperacionHuerfana, ReconstructorWal, ReplicadorWal,
+};
 use std::sync::Arc;
 
 /// Motor de reservas con WAL, ya reconstruido con lo que había en disco.
@@ -13,6 +15,8 @@ use std::sync::Arc;
 pub struct MotorRecuperado {
     /// Motor de reservas listo para servir: un `MotorMutex` envuelto en un [`MotorConWal`].
     pub motor: Arc<dyn MotorReserva>,
+    /// Referencia concreta al [`MotorConWal`] para aplicar registros replicados en Followers.
+    pub motor_wal: Arc<MotorConWal>,
     /// Mayor número de pedido que aparece en el WAL, para numerar los pedidos siguientes.
     pub ultimo_pedido: PedidoId,
     /// Reservas que quedaron en vuelo, sin venta ni cancelación, cuando cayó el nodo.
@@ -22,15 +26,21 @@ pub struct MotorRecuperado {
 }
 
 impl MotorRecuperado {
-    /// Reconstruye el estado de cada evento de `eventos` desde `wal` y arma el motor con WAL.
+    /// Reconstruye el estado de cada evento de `eventos` desde `wal` y arma el motor con WAL local.
+    pub fn desde_wal(wal: Arc<GestorWal>, eventos: Vec<Evento>) -> Result<Self, String> {
+        Self::desde_wal_con_replicador(wal, eventos, None)
+    }
+
+    /// Reconstruye el estado de `eventos` desde `wal` y arma el motor con WAL y replicador opcional.
     ///
     /// Las reservas en vuelo **no se resuelven** contra el procesador de pagos: se vuelven a
     /// registrar en el motor y siguen retenidas hasta que venza su TTL, o hasta que se
-    /// confirmen o se liberen. Consultar un pago puede cobrarlo si nunca llegó a cobrarse,
-    /// por lo que esa decisión se toma aparte.
-    ///
-    /// Falla, con un mensaje, si algún WAL no se puede leer o pertenece a otro evento.
-    pub fn desde_wal(wal: Arc<GestorWal>, eventos: Vec<Evento>) -> Result<Self, String> {
+    /// confirmen o se liberen.
+    pub fn desde_wal_con_replicador(
+        wal: Arc<GestorWal>,
+        eventos: Vec<Evento>,
+        replicador: Option<Arc<dyn ReplicadorWal>>,
+    ) -> Result<Self, String> {
         let mut estados = Vec::with_capacity(eventos.len());
         let mut ultimo_pedido: PedidoId = 0;
         let mut huerfanas = Vec::new();
@@ -47,13 +57,18 @@ impl MotorRecuperado {
         }
 
         let motor_en_memoria = Arc::new(MotorMutex::desde_estados(estados));
-        let motor = Arc::new(MotorConWal::nuevo(motor_en_memoria, wal));
-        motor
+        let motor_wal = Arc::new(match replicador {
+            Some(rep) => MotorConWal::con_replicador(motor_en_memoria, wal, rep),
+            None => MotorConWal::nuevo(motor_en_memoria, wal),
+        });
+        motor_wal
             .registrar_reservas_recuperadas(&huerfanas)
             .map_err(|error| format!("No se pudieron registrar las reservas en vuelo: {error}"))?;
+        let motor: Arc<dyn MotorReserva> = Arc::clone(&motor_wal) as Arc<dyn MotorReserva>;
 
         Ok(Self {
             motor,
+            motor_wal,
             ultimo_pedido,
             huerfanas,
             registros_aplicados,

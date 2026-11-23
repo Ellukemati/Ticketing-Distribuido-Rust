@@ -5,6 +5,7 @@ use crate::dominio::{
 };
 use crate::persistencia::gestor_wal::GestorWal;
 use crate::persistencia::operacion_huerfana::OperacionHuerfana;
+use crate::persistencia::registro_wal_evento::RegistroWalEvento;
 use crate::persistencia::replicador_wal::ReplicadorWal;
 use crate::persistencia::tipo_operacion_wal::TipoOperacionWal;
 use std::collections::HashMap;
@@ -83,6 +84,68 @@ impl MotorConWal {
     /// Devuelve una referencia al [`GestorWal`] subyacente.
     pub fn wal(&self) -> &Arc<GestorWal> {
         &self.wal
+    }
+
+    /// Aplica en disco y RAM un registro replicado recibido desde el Líder en un nodo Follower.
+    ///
+    /// Es idempotente por `seq`: si el registro ya existía en el WAL local, retorna `Ok(false)`
+    /// sin volver a aplicarlo en memoria ni re-replicarlo. Si es nuevo, persiste primero en el
+    /// WAL local (`sync_data`) y luego aplica la mutación en el motor en memoria bajo el mismo
+    /// lock del evento, devolviendo `Ok(true)`.
+    pub fn aplicar_registro_replicado(
+        &self,
+        registro: &RegistroWalEvento,
+    ) -> Result<bool, ErrorReserva> {
+        let estado_ev = self.estado_de_evento(registro.evento_id)?;
+        let mut activas = estado_ev.lock()?;
+
+        let aplicado = self
+            .wal
+            .aplicar_replicado(registro)
+            .map_err(|_| ErrorReserva::CanalCerrado)?;
+        if !aplicado {
+            return Ok(false);
+        }
+
+        match &registro.tipo {
+            TipoOperacionWal::ReservaTemporal { asientos, .. } => {
+                let pedido = registro
+                    .pedido_id()
+                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                let resultado = self.motor.reservar_asientos(
+                    registro.evento_id,
+                    asientos,
+                    pedido,
+                    registro.timestamp,
+                )?;
+                Self::purgar_desalojados(&mut activas, pedido, &resultado.asientos);
+                activas.insert(pedido, resultado.asientos);
+            }
+            TipoOperacionWal::VentaConfirmada { .. } => {
+                let pedido = registro
+                    .pedido_id()
+                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                let _ = self.motor.confirmar_reserva(registro.evento_id, pedido)?;
+                activas.remove(&pedido);
+            }
+            TipoOperacionWal::ReservaCancelada { .. } => {
+                let pedido = registro
+                    .pedido_id()
+                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                self.motor.liberar_reserva(registro.evento_id, pedido)?;
+                activas.remove(&pedido);
+            }
+            TipoOperacionWal::MolineteIngreso {
+                ticket_id,
+                molinete_id,
+            } => {
+                let _ = self
+                    .motor
+                    .validar_ingreso(registro.evento_id, ticket_id, *molinete_id)?;
+            }
+        }
+
+        Ok(true)
     }
 
     /// Obtiene (o crea) el `Mutex` dedicado de `evento_id`, soltando el `RwLock` antes de retornar.

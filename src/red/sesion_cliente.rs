@@ -39,7 +39,7 @@ pub struct SesionCliente {
     estadisticas: Arc<EstadisticasCompras>,
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
-    ultimo_pedido: Mutex<PedidoId>,
+    ultimo_pedido: Arc<Mutex<PedidoId>>,
     traza: Option<Arc<TrazaPeticiones>>,
 }
 
@@ -69,7 +69,7 @@ impl SesionCliente {
             registro,
             estadisticas,
             estado_cluster: None,
-            ultimo_pedido: Mutex::new(0),
+            ultimo_pedido: Arc::new(Mutex::new(0)),
             traza: None,
         }
     }
@@ -116,9 +116,14 @@ impl SesionCliente {
     /// llamarlo) el primer pedido es el 1.
     pub fn con_ultimo_pedido(self, ultimo: PedidoId) -> Self {
         Self {
-            ultimo_pedido: Mutex::new(ultimo),
+            ultimo_pedido: Arc::new(Mutex::new(ultimo)),
             ..self
         }
+    }
+
+    /// Devuelve el contador compartido de pedidos para avanzarlo al aplicar registros replicados.
+    pub fn contador_pedidos(&self) -> Arc<Mutex<PedidoId>> {
+        Arc::clone(&self.ultimo_pedido)
     }
 
     /// Arma el orquestador de compra con el motor, el gestor de pagos y el notificador dados.
