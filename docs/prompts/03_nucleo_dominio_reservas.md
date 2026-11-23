@@ -145,6 +145,7 @@ Después, las alternativas de diseño de las variantes.
 ---
 
 ## 4. Análisis Crítico, Errores Detectados y Correcciones del Equipo
+
 - **¿Qué problemas o limitaciones tenía la propuesta inicial de la IA?**
   - `Evento::reservar` rompía el "todo o nada": cuando el pedido tenía una
     reserva propia vencida, la liberaba antes de validar la disponibilidad. Si
