@@ -52,6 +52,12 @@ quiero dejar bien completo esta parte autonoma del wal asi mergeo a main y mi co
 bien, implementá esos agregados que me comentaste y dejá en un doc 11 en docs lo que pueda servirle a mi compañero para implementar esto con el backend. luego generá el documento de prompt, sin exagerar nada ni gold plating. mantenelo simple y segui la template y los primeros 2 docs de prompt son mios. pone en integrante "Matias Ezequiel Dundic"
 ```
 
+### Prompt 4 (correcciones tras revisión del equipo y optimizaciones)
+
+```text
+Un compañero revisó el PR y señaló que MotorConWal aplicaba en memoria y escribía al WAL sin un lock común (pudiendo invertir el orden entre liberar y reservar el mismo asiento) y que un fallo de disco en confirmar dejaba la memoria en Vendido. Arreglá ambos puntos, revisá todo nuestro código (persistencia, mocks y benchmark) buscando mejoras u optimizaciones reales y corregí todo lo encontrado.
+```
+
 ---
 
 ## 3. Resumen de la Respuesta / Propuesta de la IA
@@ -82,14 +88,18 @@ Antes de escribir código, la IA leyó la documentación y el código existente 
 - **Lints y reglas de la cátedra:**
   - Al ejecutar `cargo clippy --all-targets -- -D warnings` aparecieron 3 advertencias en `procesador_batch.rs` (`unwrap_or_else` innecesario, `or_insert_with(Default::default)` e import sin usar), que se corrigieron de inmediato.
   - Se verificó con `scripts/auditar_reglas.py`, `cargo fmt --check`, `cargo doc --no-deps` y `cargo test` que se cumplieran 1 `struct`/`enum` por archivo, cero `unsafe` y cero warnings.
+- **Correcciones tras revisión del equipo y auto-auditoría posterior:**
+  - La primera versión de `MotorConWal` mutaba memoria y escribía al WAL sin un lock común por evento: bajo contención sobre el mismo asiento, `ReservaTemporal(P2)` podía quedar antes de `ReservaCancelada(P1)` rompiendo el replay, y un fallo al confirmar dejaba la RAM en `Vendido`. Se corrigió usando un único `Arc<Mutex<HashMap<PedidoId, Vec<u32>>>>` por evento que serializa RAM + WAL y ejecuta verdadero Write-Ahead en `confirmar_reserva` y `liberar_reserva` (más `registrar_reservas_recuperadas` tras reinicio).
+  - En `WalEvento::abrir_con_opciones` faltaba truncar físicamente (`set_len`) la cola truncada tras `kill -9` antes de abrir en `append`, y la lectura cargaba todas las líneas en un `Vec<String>`. Se pasó a lectura en streaming con buffer reutilizable y truncado físico al reabrir.
+  - En `ReconstructorWal` se purgaron de `operaciones_huerfanas` las reservas vencidas ya desalojadas por otro pedido; en `ProcesadorBatch` se acotaron los workers a `available_parallelism()` con lectura en streaming; en `ServidorMockMail` y `ServidorMockPagos` se separó el `Mutex` del log fuera del lock de caché; y en `RunnerBenchmark` se agregó `Barrier` y reparto exacto de iteraciones.
 
 ---
 
 ## 5. Conclusión y Archivos Relacionados
 
-- **Decisión tomada**: Se adoptó `GestorWal` con `RwLock<HashMap<u32, Arc<Mutex<WalEvento>>>>`, `MotorConWal` con hook opcional `ReplicadorWal`, `ResolutorHuerfanas` para failover, y `ProcesadorBatch` con `std::thread::scope`, dejando la rama `wal` autónoma y lista para mergear a `main` junto con la guía de integración para `nodo_backend`.
+- **Decisión tomada**: Se adoptó `GestorWal` con `RwLock<HashMap<u32, Arc<Mutex<WalEvento>>>>`, `MotorConWal` con lock por evento + verdadero Write-Ahead y hook opcional `ReplicadorWal`, `ResolutorHuerfanas` para failover, y `ProcesadorBatch` acotado con `std::thread::scope`, dejando la rama `wal` lista para integrar en `nodo_backend`.
 - **Archivos creados/modificados**:
-  - `Cargo.toml`, `src/lib.rs`, `src/constantes.rs`
+  - `.gitignore`, `Cargo.toml`, `src/lib.rs`, `src/constantes.rs`
   - `src/persistencia/mod.rs`
   - `src/persistencia/error_persistencia.rs`, `tipo_operacion_wal.rs`, `registro_wal_evento.rs`
   - `src/persistencia/wal_evento.rs`, `gestor_wal.rs`, `replicador_wal.rs`, `motor_con_wal.rs`
@@ -97,6 +107,8 @@ Antes de escribir código, la IA leyó la documentación y el código existente 
   - `src/persistencia/registro_venta_diaria.rs`, `registro_pago_batch.rs`, `logger_batch.rs`
   - `src/persistencia/resumen_evento_diario.rs`, `reporte_diario.rs`, `resumen_estado_pago.rs`, `reporte_mensual.rs`, `procesador_batch.rs`
   - `src/bin/reporte_batch.rs`
+  - `src/mocks/servidor_mock_mail.rs`, `src/mocks/servidor_mock_pagos.rs`
+  - `src/benchmark/runner_benchmark.rs`
   - `tests/test_persistencia_wal.rs`, `tests/test_reporte_batch.rs`
   - `docs/11_guia_integracion_wal_backend.md`
   - `docs/prompts/07_motor_persistencia_wal_y_batch.md`
