@@ -12,7 +12,7 @@ tolerancia a fallos y el correcto manejo de la concurrencia en **Rust**.
 
 | Alumno | Mail | Padrón |
 | :--- | :--- | :--- |
-| [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
+| Matias Ezequiel Dundic | mdundic@fi.uba.ar | 110773 |
 | [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
 | [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
 
@@ -41,7 +41,7 @@ cargo run --bin mock_mail
 ### 3. Benchmark de Concurrencia (`MotorMutex` vs `MotorMpsc`)
 
 Compara las dos variantes del motor de reservas contra una referencia de un solo hilo (el
-diseño está en [`docs/10_diseno_variantes_concurrencia.md`](docs/10_diseno_variantes_concurrencia.md)).
+diseño está en [`docs/diseno/05_diseno_variantes_concurrencia.md`](docs/diseno/05_diseno_variantes_concurrencia.md)).
 Requiere Linux, `cargo` y `/usr/bin/time` (en Ubuntu: `sudo apt install time`). El script
 compila en modo release, corre cada combinación en un proceso aparte y resume los resultados.
 
@@ -53,11 +53,11 @@ compila en modo release, corre cada combinación en un proceso aparte y resume l
 ./scripts/correr_benchmark_concurrencia.sh una mutex e1 16 100000
 
 # Corrida completa (unos 80 s, 270 corridas): guarda el CSV y el resumen en
-# docs/experimentos/datos/, que son la evidencia de las ejecuciones.
+# docs/experimentos/02_concurrencia/, que son la evidencia de las ejecuciones.
 ./scripts/correr_benchmark_concurrencia.sh todo
 
 # Volver a resumir un CSV que ya existe.
-./scripts/correr_benchmark_concurrencia.sh resumir docs/experimentos/datos/ARCHIVO.csv
+./scripts/correr_benchmark_concurrencia.sh resumir docs/experimentos/02_concurrencia/datos_crudos.csv
 ```
 
 | Parámetro | Valores |

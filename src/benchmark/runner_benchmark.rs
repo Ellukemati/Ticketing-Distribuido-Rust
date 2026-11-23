@@ -3,7 +3,7 @@
 use crate::benchmark::configuracion_benchmark::ConfiguracionBenchmark;
 use crate::benchmark::resultado_benchmark::ResultadoBenchmark;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
@@ -44,6 +44,10 @@ impl RunnerBenchmark {
     }
 
     /// Ejecuta una función distribuida concurrentemente entre `config.concurrencia_hilos` hilos del SO.
+    ///
+    /// Usa una [`Barrier`] para iniciar el cronómetro una vez que todos los hilos están creados
+    /// (evitando medir overhead de `thread::spawn`) y reparte el resto de iteraciones para ejecutar
+    /// exactamente `config.iteraciones`.
     pub fn ejecutar_concurrente<F>(
         config: &ConfiguracionBenchmark,
         operacion: F,
@@ -55,22 +59,27 @@ impl RunnerBenchmark {
             let _ = operacion();
         }
 
+        let hilos = config.concurrencia_hilos.max(1);
+        let base = config.iteraciones / hilos;
+        let resto = config.iteraciones % hilos;
+
         let op = Arc::new(operacion);
-        let iter_por_hilo = config.iteraciones / config.concurrencia_hilos;
         let bytes_acumulados = Arc::new(AtomicUsize::new(0));
+        let barrera_inicio = Arc::new(Barrier::new(hilos + 1));
+        let mut handlers = Vec::with_capacity(hilos);
 
-        let inicio_total = Instant::now();
-        let mut handlers = Vec::with_capacity(config.concurrencia_hilos);
-
-        for _ in 0..config.concurrencia_hilos {
+        for indice in 0..hilos {
             let op_clone = Arc::clone(&op);
             let bytes_clone = Arc::clone(&bytes_acumulados);
+            let barrera_clone = Arc::clone(&barrera_inicio);
+            let iter_hilo = base + usize::from(indice < resto);
 
             let handle = thread::spawn(move || {
-                let mut latencias_locales = Vec::with_capacity(iter_por_hilo);
+                let mut latencias_locales = Vec::with_capacity(iter_hilo);
                 let mut bytes_locales = 0;
 
-                for _ in 0..iter_por_hilo {
+                barrera_clone.wait();
+                for _ in 0..iter_hilo {
                     let inicio = Instant::now();
                     bytes_locales += op_clone();
                     latencias_locales.push(inicio.elapsed());
@@ -82,6 +91,9 @@ impl RunnerBenchmark {
 
             handlers.push(handle);
         }
+
+        barrera_inicio.wait();
+        let inicio_total = Instant::now();
 
         let mut latencias_totales = Vec::with_capacity(config.iteraciones);
         for h in handlers {

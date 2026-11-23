@@ -114,7 +114,7 @@ Para evitar que el Líder se cuelgue si una réplica muere en plena venta:
 
 Se encarga de la comunicación **inter-nodos** a través del puerto privado del cluster (`puerto_cluster`).
 
-- **Módulos asignados**: [`src/cluster/`](../src/cluster/)
+- **Módulos asignados**: [`src/cluster/`](../../src/cluster/)
 - **Entregables concretos**:
   1. **Topología en Anillo**: Conexión TCP saliente hacia el nodo sucesor según la configuración del cluster (`NodoPar`).
   2. **Heartbeats Periódicos**: Hilo emisor de pings con timeout. Si el sucesor no responde, salta al siguiente nodo del anillo y declara la caída.
@@ -140,7 +140,7 @@ Se encarga de la persistencia atómica en disco, de reconstruir la memoria RAM t
 
 Se encarga de la lógica de asientos en memoria y de orquestar el cobro sin frenar el servidor.
 
-- **Módulos asignados**: [`src/dominio/`](../src/dominio/), `src/concurrencia/` y [`src/red/`](../src/red/)
+- **Módulos asignados**: [`src/dominio/`](../../src/dominio/), `src/concurrencia/` y [`src/red/`](../../src/red/)
 - **Entregables concretos**:
   1. **Actor / Worker por Evento**: Tarea/hilo dedicado por `evento_id` con canal `mpsc` que posee el `Vec<Asiento>` en RAM (cero locks de memoria compartida).
   2. **Lógica de Asientos**: Algoritmo de ventana deslizante para "Sugerir $N$" contiguos en la misma fila y reserva temporal con timestamp de expiración (TTL).
@@ -149,7 +149,7 @@ Se encarga de la lógica de asientos en memoria y de orquestar el cobro sin fren
      - Llama por TCP al Mock de Pagos (puerto 9001).
      - Si aprueba: confirma la venta en el evento y notifica al Mock de Mails (puerto 9002).
      - Si rechaza o da timeout: solicita la liberación de asientos al hilo del evento.
-  4. **Integración con Clientes**: Exposición de endpoints en [`nodo_backend.rs`](../src/bin/nodo_backend.rs), permitiendo que los followers sirvan lecturas y redireccionen compras hacia el Líder.
+  4. **Integración con Clientes**: Exposición de endpoints en [`nodo_backend.rs`](../../src/bin/nodo_backend.rs), permitiendo que los followers sirvan lecturas y redireccionen compras hacia el Líder.
 
 ---
 

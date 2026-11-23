@@ -15,11 +15,12 @@ use std::thread;
 
 /// Procesa archivos de logs NDJSON en paralelo (fase Map) y consolida resultados (fase Reduce).
 ///
-/// # Modelo de Concurrencia
-/// - Cuando hay múltiples archivos de entrada, lanza un hilo por archivo dentro de
-///   `std::thread::scope` (sin estado compartido mutable ni locks).
-/// - Cada hilo produce su agregado parcial y el hilo coordinador combina todos los parciales al
-///   finalizar, garantizando ausencia total de *race conditions* y *deadlocks*.
+/// # Modelo de Concurrencia y Memoria
+/// - Acota los hilos de trabajo a `std::thread::available_parallelism()` repartiendo los archivos
+///   en bloques (*chunks*) dentro de `std::thread::scope`, evitando crear cientos de hilos si
+///   hay muchos archivos de entrada.
+/// - Cada archivo se lee en streaming reutilizando un único `String` (`read_line`), sin estado
+///   compartido mutable ni locks.
 pub struct ProcesadorBatch;
 
 impl ProcesadorBatch {
@@ -54,11 +55,18 @@ impl ProcesadorBatch {
             return Self::map_archivo_ventas(&archivos[0], &fecha);
         }
 
+        let tam_bloque = Self::tamano_bloque(archivos.len());
         let parciales: Vec<Result<ReporteDiario, ErrorPersistencia>> = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(archivos.len());
-            for ruta in archivos {
+            let mut handles = Vec::new();
+            for bloque in archivos.chunks(tam_bloque) {
                 let fecha_ref = fecha.as_str();
-                handles.push(scope.spawn(move || Self::map_archivo_ventas(ruta, fecha_ref)));
+                handles.push(scope.spawn(move || {
+                    let mut parcial = ReporteDiario::vacio(fecha_ref);
+                    for ruta in bloque {
+                        parcial.combinar(Self::map_archivo_ventas(ruta, fecha_ref)?);
+                    }
+                    Ok(parcial)
+                }));
             }
             handles
                 .into_iter()
@@ -90,11 +98,18 @@ impl ProcesadorBatch {
             return Self::map_archivo_pagos(&archivos[0], &periodo);
         }
 
+        let tam_bloque = Self::tamano_bloque(archivos.len());
         let parciales: Vec<Result<ReporteMensual, ErrorPersistencia>> = thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(archivos.len());
-            for ruta in archivos {
+            let mut handles = Vec::new();
+            for bloque in archivos.chunks(tam_bloque) {
                 let periodo_ref = periodo.as_str();
-                handles.push(scope.spawn(move || Self::map_archivo_pagos(ruta, periodo_ref)));
+                handles.push(scope.spawn(move || {
+                    let mut parcial = ReporteMensual::vacio(periodo_ref);
+                    for ruta in bloque {
+                        parcial.combinar(Self::map_archivo_pagos(ruta, periodo_ref)?);
+                    }
+                    Ok(parcial)
+                }));
             }
             handles
                 .into_iter()
@@ -113,22 +128,38 @@ impl ProcesadorBatch {
         Ok(total)
     }
 
-    /// Fase Map de un archivo de ventas diario.
+    /// Calcula cuántos archivos procesa cada worker para acotar hilos a los núcleos disponibles.
+    fn tamano_bloque(total_archivos: usize) -> usize {
+        let workers = thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(total_archivos)
+            .max(1);
+        total_archivos.div_ceil(workers)
+    }
+
+    /// Fase Map en streaming de un archivo de ventas diario.
     fn map_archivo_ventas(ruta: &Path, fecha: &str) -> Result<ReporteDiario, ErrorPersistencia> {
         let archivo = File::open(ruta)?;
-        let lector = BufReader::new(archivo);
+        let mut lector = BufReader::new(archivo);
         let mut reporte = ReporteDiario::vacio(fecha);
         reporte.archivos_procesados = 1;
 
-        for (indice, linea) in lector.lines().enumerate() {
-            let linea = linea?;
+        let mut linea = String::new();
+        let mut num_linea: usize = 0;
+        loop {
+            linea.clear();
+            if lector.read_line(&mut linea)? == 0 {
+                break;
+            }
+            num_linea += 1;
             let texto = linea.trim();
             if texto.is_empty() {
                 continue;
             }
             let venta: RegistroVentaDiaria = serde_json::from_str(texto).map_err(|error| {
                 ErrorPersistencia::Deserializacion {
-                    linea: indice + 1,
+                    linea: num_linea,
                     detalle: error.to_string(),
                 }
             })?;
@@ -153,22 +184,28 @@ impl ProcesadorBatch {
         Ok(reporte)
     }
 
-    /// Fase Map de un archivo de pagos mensual.
+    /// Fase Map en streaming de un archivo de pagos mensual.
     fn map_archivo_pagos(ruta: &Path, periodo: &str) -> Result<ReporteMensual, ErrorPersistencia> {
         let archivo = File::open(ruta)?;
-        let lector = BufReader::new(archivo);
+        let mut lector = BufReader::new(archivo);
         let mut reporte = ReporteMensual::vacio(periodo);
         reporte.archivos_procesados = 1;
 
-        for (indice, linea) in lector.lines().enumerate() {
-            let linea = linea?;
+        let mut linea = String::new();
+        let mut num_linea: usize = 0;
+        loop {
+            linea.clear();
+            if lector.read_line(&mut linea)? == 0 {
+                break;
+            }
+            num_linea += 1;
             let texto = linea.trim();
             if texto.is_empty() {
                 continue;
             }
             let pago: RegistroPagoBatch = serde_json::from_str(texto).map_err(|error| {
                 ErrorPersistencia::Deserializacion {
-                    linea: indice + 1,
+                    linea: num_linea,
                     detalle: error.to_string(),
                 }
             })?;

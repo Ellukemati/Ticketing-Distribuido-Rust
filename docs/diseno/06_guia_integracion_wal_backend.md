@@ -51,8 +51,9 @@ let recuperado = ReconstructorWal::reconstruir_evento(&wal, evento_base)?;
 1. **Envolver el motor con `MotorConWal`:**
 
 ```rust
-let motor_persistente: Arc<dyn MotorReserva> =
-    Arc::new(MotorConWal::nuevo(motor_en_memoria, Arc::clone(&wal)));
+let motor_persistente = Arc::new(MotorConWal::nuevo(motor_en_memoria, Arc::clone(&wal)));
+motor_persistente.registrar_reservas_recuperadas(&recuperado.operaciones_huerfanas)?;
+let motor_persistente: Arc<dyn MotorReserva> = motor_persistente;
 ```
 
 Con esto, toda llamada a `reservar_asientos`, `confirmar_reserva`, `liberar_reserva` y `validar_ingreso` pasa a escribirse en disco con `sync_data` antes de retornar.

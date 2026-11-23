@@ -123,7 +123,7 @@ Es mucho más abordable de lo que parece si mantienen los componentes simples:
 ### Bloque 1: Alinear visión y entender el flujo (15 min)
 
 - Repasar juntos el diagrama de arquitectura en
-  [`02_arquitectura_y_decisiones_diseno.md`][arq].
+  [`01_arquitectura_y_decisiones_diseno.md`][arq].
 - Entender el ciclo de vida de una compra:
   `Cliente` $\rightarrow$ `Listar Eventos / Sugerir N` $\rightarrow$
   `Reservar Asientos (Lock/TTL)` $\rightarrow$ `Mock Pagos` $\rightarrow$
@@ -217,4 +217,4 @@ Si en esos 30 minutos ustedes muestran:
 
 Van a estar muy por encima de la media desde la primera semana.
 
-[arq]: ./02_arquitectura_y_decisiones_diseno.md
+[arq]: ../diseno/01_arquitectura_y_decisiones_diseno.md
