@@ -141,16 +141,18 @@ cargo run --release --example equidad_mutex
 # Un cluster de 3 nodos, uno por terminal (config.ini). El líder se elige solo, por
 # Chang-Roberts: es el de mayor id vivo, el 3. Cada nodo guarda su WAL en data/nodo_N/ y se
 # recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch
-# y --trazar, que muestra por consola cada petición que atiende (con su respuesta y su duración).
+# y --trazar, que muestra por consola las peticiones que atiende (con su respuesta y su duración,
+# resumiendo las ráfagas) o --trazar-todo, que muestra una línea por petición.
 cargo run --release --bin nodo_backend -- --id 1
 cargo run --release --bin nodo_backend -- --id 2
 cargo run --release --bin nodo_backend -- --id 3
 
-# Terminal de analytics: consulta cada segundo y muestra ventas e ingresos de cada evento.
-# Se la puede apuntar a cualquier nodo: si no es el líder, sigue sola la redirección.
-cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084
-cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084 --intervalo-ms 500
-cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084 --una-vez
+# Terminal de analytics, en otra terminal: consulta cada segundo y muestra ventas e ingresos de
+# cada evento. Con --config conoce todos los nodos del cluster: si no es el líder, sigue la
+# redirección, y si el nodo que tenía cae, prueba con los demás y pasa al nuevo líder.
+cargo run --release --bin cliente_analytics -- --config config.ini
+cargo run --release --bin cliente_analytics -- --config config.ini --intervalo-ms 500
+cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084,127.0.0.1:8082 --una-vez
 ```
 
 Puertos de clientes: 8080 (nodo 1), 8082 (nodo 2) y 8084 (nodo 3). Un nodo que no es líder
@@ -162,7 +164,8 @@ Los reportes impositivos que salen de las compras se generan con `reporte_batch`
 
 ### 6. Demo en vivo
 
-`scripts/demo.sh` levanta los servicios simulados y un cluster de 3 nodos, y recorre las
+`scripts/demo.sh` está pensado para dos terminales: en una corre el guion y en la otra, los
+analytics en vivo (al preparar, imprime el comando exacto). Levanta los servicios simulados y un cluster de 3 nodos, y recorre las
 situaciones relevantes con una verificación en cada una: el camino feliz, todos queriendo comprar
 la misma entrada, una entrada usada varias veces, carga con 150 clientes simultáneos, fallas de
 pagos y de mail, la caída del líder, la recuperación del nodo caído desde su WAL y los reportes
@@ -177,12 +180,18 @@ de 2 y de 5 nodos en [`configs/`](configs/). El script solo levanta nodos en est
 ./scripts/demo.sh                 # espera ENTER entre pasos, para comentar en vivo
 ./scripts/demo.sh --auto          # sin pausas, para ensayar (unos 40 s)
 ./scripts/demo.sh --sin-compilar  # reutiliza target/release
+./scripts/demo.sh --analytics-en-linea  # sin segunda terminal: muestra los analytics dentro del guion
 ./scripts/demo.sh --config configs/cluster_5_nodos.ini   # otra topología
 ./scripts/demo.sh --config configs/cluster_5_nodos.ini --topologia   # solo muestra el cluster
 ```
 
 Mientras corre, cada petición que atiende cualquier nodo aparece en la consola, en gris y con el
-prefijo `▸`: qué se pidió, qué se respondió y cuánto tardó. Se apaga con `--sin-peticiones`.
+prefijo `▸`: qué se pidió, qué se respondió y cuánto tardó. Cuando llegan muchas juntas, como en
+una ráfaga de 100 clientes, se resumen: sale la primera de cada tipo de resultado y cuántas más
+hubo. Con `--peticiones-todas` se muestra una línea por petición y con `--sin-peticiones` se
+apaga. Las
+consultas de monitoreo (estado del nodo y analytics) no se muestran, para que la terminal de
+analytics, que consulta cada segundo, no tape las operaciones de los clientes.
 
 Los escenarios de muchos clientes simultáneos los dispara `cliente_carga`, que también se usa solo:
 

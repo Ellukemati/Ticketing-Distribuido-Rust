@@ -13,18 +13,27 @@
 #   7. El nodo caído se reinicia y se recupera desde su WAL.
 #   8. Reportes impositivos (diario y mensual).
 #
-# Uso:  ./scripts/demo.sh [--auto] [--sin-compilar] [--sin-peticiones] [--config ARCHIVO]
-#                         [--topologia] [--ayuda]
+# Uso:  ./scripts/demo.sh [--auto] [--sin-compilar] [--sin-peticiones] [--peticiones-todas]
+#                         [--analytics-en-linea] [--config ARCHIVO] [--topologia] [--ayuda]
 #   (sin opciones)    espera ENTER entre pasos, para ir comentando en vivo
 #   --auto            corre todo seguido, sin pausas (sirve para ensayar)
 #   --sin-compilar    no recompila los binarios (usa target/release)
 #   --sin-peticiones  no muestra en vivo cada petición que atienden los nodos
+#   --peticiones-todas  muestra una línea por petición, sin resumir las ráfagas
+#   --analytics-en-linea  muestra los analytics dentro de este mismo guion, en cada paso
 #   --config ARCHIVO  topología del cluster y puertos de los servicios (por defecto config.ini)
 #   --topologia       muestra el cluster que se levantaría y termina, sin arrancar nada
 #
-# Mientras corre, cada petición que atiende cualquier nodo aparece en la consola (en gris, con
-# el prefijo "▸"): qué se pidió, qué se respondió y cuánto tardó. La traza no frena a los nodos:
-# si llegan más peticiones de las que se pueden mostrar, se descartan y se avisa cuántas.
+# Mientras corre, las peticiones que atiende cualquier nodo aparecen en la consola (en gris, con
+# el prefijo "▸"): qué se pidió, qué se respondió y cuánto tardó. Cuando llegan muchas juntas,
+# como en una ráfaga de 100 clientes, se resumen: se muestra la primera de cada tipo de
+# resultado y cuántas más hubo. La traza no frena a los nodos: si llegan más peticiones de las
+# que se pueden mostrar, se descartan y se avisa cuántas.
+#
+# Pensada para dos terminales: en esta corre el guion y en otra, abierta aparte, la terminal de
+# analytics, que se actualiza sola y sigue al nuevo líder si cae el actual. Al preparar, el
+# guion imprime el comando exacto para abrirla. Sin una segunda terminal, usar
+# --analytics-en-linea.
 #
 # La cantidad de nodos y sus puertos salen del archivo de configuración: la lista de [cluster]
 # y, por cada nodo, su sección [nodo_N] con host, puerto_clientes y puerto_cluster. Todos los
@@ -43,6 +52,8 @@ CONFIG="$RAIZ/config.ini"
 AUTO=0
 COMPILAR=1
 PETICIONES=1
+TRAZA_COMPLETA=0
+ANALYTICS_EN_LINEA=0
 SOLO_TOPOLOGIA=0
 cd "$RAIZ" || exit 1
 
@@ -51,6 +62,8 @@ while [ $# -gt 0 ]; do
         --auto) AUTO=1 ;;
         --sin-compilar) COMPILAR=0 ;;
         --sin-peticiones) PETICIONES=0 ;;
+        --peticiones-todas) TRAZA_COMPLETA=1 ;;
+        --analytics-en-linea) ANALYTICS_EN_LINEA=1 ;;
         --topologia) SOLO_TOPOLOGIA=1 ;;
         --config)
             if [ $# -lt 2 ]; then echo "Falta el archivo luego de --config" >&2; exit 2; fi
@@ -101,7 +114,7 @@ cmd() { echo "${AMARILLO}\$ $*${RESET}"; }
 # Espera ENTER (salvo en modo --auto o si no hay terminal).
 pausa() {
     if [ "$AUTO" -eq 0 ] && [ -t 0 ]; then
-        read -r -p "${GRIS}   [ENTER para continuar]${RESET} " _
+        read -r -p "${NEGRITA}${AMARILLO}   ▶ [ENTER para continuar]${RESET} " _
     fi
 }
 
@@ -243,7 +256,9 @@ trap 'echo; echo "Interrumpido."; exit 130' INT TERM
 
 iniciar_nodo() {
     local id="$1"
-    "$BIN/nodo_backend" --config "$CONFIG" --id "$id" --dir-datos "$DEMO/datos" --trazar >"$DEMO/logs/nodo_$id.log" 2>&1 &
+    local traza="--trazar"
+    [ "$TRAZA_COMPLETA" -eq 1 ] && traza="--trazar-todo"
+    "$BIN/nodo_backend" --config "$CONFIG" --id "$id" --dir-datos "$DEMO/datos" "$traza" >"$DEMO/logs/nodo_$id.log" 2>&1 &
     PID[nodo$id]=$!
 }
 
@@ -305,6 +320,17 @@ mostrar_pedido() {
     cmd "echo '$2' | nc -q1 127.0.0.1 $1"
     RESPUESTA="$(pedir "$1" "$2")"
     echo "$RESPUESTA"
+}
+
+# Muestra una foto de los analytics dentro del guion, si se pidió con --analytics-en-linea.
+# Con dos terminales (lo normal) los analytics ya están a la vista en la otra.
+mostrar_analytics() {
+    [ "$ANALYTICS_EN_LINEA" -eq 1 ] || return 0
+    local puertos=() id
+    for id in "${IDS[@]}"; do puertos+=("127.0.0.1:${PUERTO_CLIENTES[$id]}"); done
+    nota "$1"
+    cmd "cliente_analytics --direccion $(IFS=,; echo "${puertos[*]}") --una-vez"
+    "$BIN/cliente_analytics" --direccion "$(IFS=,; echo "${puertos[*]}")" --una-vez
 }
 
 # Corre el cliente de carga y evalúa su veredicto (código de salida 0 = consistente).
@@ -369,8 +395,12 @@ preparar() {
         echo "  nodo $id, clientes en 127.0.0.1:$puerto: $rol"
     done
     ok "cluster de ${#IDS[@]} nodo(s) levantado, líder en el puerto $lider (nodo $(nodo_del_puerto "$lider"))"
-    nota "Para mostrar los analytics en vivo en otra terminal:"
-    nota "  cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:$lider"
+    if [ "$ANALYTICS_EN_LINEA" -eq 0 ]; then
+        echo
+        echo "${NEGRITA}Abrí AHORA otra terminal, en este directorio, con los analytics en vivo:${RESET}"
+        echo "${AMARILLO}  cargo run --release --bin cliente_analytics -- --config ${CONFIG#"$RAIZ"/}${RESET}"
+        nota "Se actualiza sola cada segundo y, si cae el líder, pasa al nuevo."
+    fi
 }
 
 camino_feliz() {
@@ -409,9 +439,7 @@ camino_feliz() {
     if grep -q '"permitido":false' <<<"$RESPUESTA"; then ok "segundo ingreso denegado"; else mal "el ticket entró dos veces"; fi
     pausa
 
-    nota "Analytics en vivo: ventas e ingresos por evento, y contadores de cobros del nodo."
-    cmd "cliente_analytics --direccion 127.0.0.1:$lider --una-vez"
-    "$BIN/cliente_analytics" --direccion "127.0.0.1:$lider" --una-vez
+    mostrar_analytics "Analytics: ventas e ingresos por evento, y contadores de cobros del nodo."
     pausa
 }
 
@@ -426,6 +454,7 @@ misma_entrada() {
         --escenario misma-entrada --clientes 100 --asientos 10,11,12 \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
     despues="$(vendidas "$lider")"
+    mostrar_analytics "Analytics después de la ráfaga:"
     nota "El inventario coincide: se vendieron exactamente 3 entradas más (no 300)."
     if [ "$((despues - antes))" -eq 3 ]; then ok "entradas vendidas: $antes → $despues (+3)"; else mal "las entradas vendidas pasaron de $antes a $despues"; fi
     pausa
@@ -454,6 +483,7 @@ carga() {
     correr_carga "150 compras simultáneas, todas confirmadas" \
         --escenario compras-distintas --clientes 150 --asiento-inicial 30 \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
+    mostrar_analytics "Analytics después de las 150 compras:"
     despues="$(vendidas "$lider")"
     if [ "$((despues - antes))" -eq 150 ]; then ok "entradas vendidas: $antes → $despues (+150)"; else mal "las entradas vendidas pasaron de $antes a $despues"; fi
     pausa
@@ -525,6 +555,7 @@ lider_caido() {
         pausa
     fi
 
+    mostrar_analytics "Analytics apuntando al nuevo líder:"
     nota "¿El nuevo líder tiene las ventas del anterior?"
     local ahora
     ahora="$(vendidas "$nuevo")"
