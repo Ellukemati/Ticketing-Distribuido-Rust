@@ -74,13 +74,14 @@ flowchart LR
 
 ---
 
-## 3. Política de Replicación: Semi-Sincrónica con Quórum (Espera 1 ACK)
+## 3. Política de Replicación: Semi-Sincrónica con Quórum de Mayoría ($\lfloor N/2 \rfloor + 1$)
 
-La sincronización entre nodos se realiza bajo un esquema **Semi-Sincrónico con Quórum**:
+La sincronización entre nodos se realiza bajo un esquema **Semi-Sincrónico con Quórum de Mayoría**:
 
 1. El Líder persiste la mutación en su propio archivo WAL local.
-2. Hace broadcast del mensaje `SyncWal` a todas las réplicas por el socket de cluster.
-3. **Espera el ACK de AL MENOS 1 réplica** (la más rápida) antes de confirmar la compra al cliente.
+2. Hace broadcast del mensaje `SyncWal` a todas las réplicas por el socket de control del cluster.
+3. **Espera el ACK de al menos $\lfloor N/2 \rfloor$ réplicas** (con $N = 3$ nodos, Líder + 1 réplica = 2/3; con $N = 5$, Líder + 2 réplicas = 3/5) antes de confirmar la operación al cliente.
+4. En las elecciones Chang-Roberts, los candidatos se comparan por **`(total_seq, id_nodo)`** para asegurar que el nodo con el WAL más al día sea elegido Líder, y los nodos que se reincorporan ejecutan catch-up (`PedirSync`) contra el Líder actual.
 
 ### ¿Por qué NO Asincrónica? (El Peor Caso Posible)
 
