@@ -12,7 +12,7 @@ tolerancia a fallos y el correcto manejo de la concurrencia en **Rust**.
 
 | Alumno | Mail | Padrón |
 | :--- | :--- | :--- |
-| [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
+| Matias Ezequiel Dundic | mdundic@fi.uba.ar | 110773 |
 | [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
 | [Nombre y Apellido] | [mail@fiuba.ar] | [000000] |
 
@@ -41,7 +41,7 @@ cargo run --bin mock_mail
 ### 3. Benchmark de Concurrencia (`MotorMutex` vs `MotorMpsc`)
 
 Compara las dos variantes del motor de reservas contra una referencia de un solo hilo. El
-diseño está en [`docs/10_diseno_variantes_concurrencia.md`](docs/10_diseno_variantes_concurrencia.md),
+diseño está en [`docs/diseno/05_diseno_variantes_concurrencia.md`](docs/diseno/05_diseno_variantes_concurrencia.md),
 y la metodología, los resultados y la decisión en
 [`docs/experimentos/02_concurrencia/reporte.md`](docs/experimentos/02_concurrencia/reporte.md).
 Esta sección explica cómo correrlo.

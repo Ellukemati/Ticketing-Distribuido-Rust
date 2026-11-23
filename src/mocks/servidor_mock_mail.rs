@@ -29,6 +29,8 @@ pub struct ServidorMockMail {
     config: ConfiguracionMockMail,
     /// Solicitudes de mail recibidas hasta ahora, compartido por todas las conexiones.
     recibidas: Arc<Mutex<u64>>,
+    /// Lock exclusivo para serializar escrituras al archivo de log entre conexiones concurrentes.
+    lock_log: Arc<Mutex<()>>,
 }
 
 impl ServidorMockMail {
@@ -37,6 +39,7 @@ impl ServidorMockMail {
         Self {
             config,
             recibidas: Arc::new(Mutex::new(0)),
+            lock_log: Arc::new(Mutex::new(())),
         }
     }
 
@@ -64,8 +67,9 @@ impl ServidorMockMail {
                 Ok(stream) => {
                     let config = self.config.clone();
                     let recibidas = Arc::clone(&self.recibidas);
+                    let lock_log = Arc::clone(&self.lock_log);
                     thread::spawn(move || {
-                        if let Err(e) = Self::atender_cliente(stream, config, recibidas) {
+                        if let Err(e) = Self::atender_cliente(stream, config, recibidas, lock_log) {
                             eprintln!("[MOCK MAIL] Error atendiendo conexión: {}", e);
                         }
                     });
@@ -84,7 +88,9 @@ impl ServidorMockMail {
         mut stream: TcpStream,
         config: ConfiguracionMockMail,
         recibidas: Arc<Mutex<u64>>,
+        lock_log: Arc<Mutex<()>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let _ = stream.set_nodelay(true);
         let stream_clone = stream.try_clone()?;
         let mut lector = BufReader::new(stream_clone);
         let mut linea = String::new();
@@ -130,7 +136,7 @@ impl ServidorMockMail {
             );
 
             // El log se escribe antes de responder: quien recibe la respuesta ya puede leerlo.
-            Self::registrar_log(&config.ruta_log, &solicitud, estado);
+            Self::registrar_log(&config.ruta_log, &solicitud, estado, &lock_log);
 
             let respuesta = if falla {
                 RespuestaMailJson::fallido(MENSAJE_FALLA_SIMULADA)
@@ -150,8 +156,8 @@ impl ServidorMockMail {
     /// Protege el contador de solicitudes recibidas, que comparten todas las conexiones.
     /// Incrementar y comparar ocurren bajo el mismo lock: si fueran dos pasos, dos
     /// conexiones podrían leer el mismo valor y hacer fallar más (o menos) de
-    /// `fallar_primeros` solicitudes. El lock se suelta al volver, antes de dormir o
-    /// escribir en el socket, y es el único que se toma: no hay deadlock posible.
+    /// `fallar_primeros` solicitudes. El lock se suelta al volver, antes de dormir, escribir
+    /// en el log o escribir en el socket: nunca se sostiene junto con `lock_log`.
     ///
     /// Si el lock está envenenado el contador ya no es confiable y se responde con error.
     fn debe_fallar(config: &ConfiguracionMockMail, recibidas: &Mutex<u64>) -> bool {
@@ -176,18 +182,26 @@ impl ServidorMockMail {
         Ok(())
     }
 
-    /// Agrega al log una línea con el mail y su estado (`ENVIADO` o `ERROR`).
-    fn registrar_log(ruta_log: &str, solicitud: &SolicitudMailJson, estado: &str) {
-        if let Ok(mut archivo) = OpenOptions::new().create(true).append(true).open(ruta_log) {
-            let _ = writeln!(
-                archivo,
-                "DESTINO: {} | EVENTO: {} | ASIENTOS: {:?} | TICKETS: {:?} | ESTADO: {}",
-                solicitud.email_destino,
-                solicitud.evento_id,
-                solicitud.asientos,
-                solicitud.tickets_ids,
-                estado
-            );
+    /// Agrega al log una línea con el mail y su estado (`ENVIADO` o `ERROR`) bajo `lock_log`.
+    fn registrar_log(
+        ruta_log: &str,
+        solicitud: &SolicitudMailJson,
+        estado: &str,
+        lock_log: &Mutex<()>,
+    ) {
+        let linea = format!(
+            "DESTINO: {} | EVENTO: {} | ASIENTOS: {:?} | TICKETS: {:?} | ESTADO: {}\n",
+            solicitud.email_destino,
+            solicitud.evento_id,
+            solicitud.asientos,
+            solicitud.tickets_ids,
+            estado
+        );
+        if let Ok(_guard) = lock_log.lock() {
+            if let Ok(mut archivo) = OpenOptions::new().create(true).append(true).open(ruta_log) {
+                let _ = archivo.write_all(linea.as_bytes());
+                let _ = archivo.flush();
+            }
         }
     }
 }

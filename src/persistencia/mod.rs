@@ -1,7 +1,7 @@
 //! Motor de persistencia en disco (Sharded WAL), recuperación tras caídas y procesos batch.
 //!
 //! Implementa los entregables del **Integrante B** definidos en
-//! `docs/08_plan_trabajo_distribuido_en_pasos.md`:
+//! `docs/diseno/03_plan_trabajo_distribuido_en_pasos.md`:
 //! - **Sharded WAL** ([`GestorWal`] / [`WalEvento`]): archivos append-only
 //!   `data/wal_evento_{id}.jsonl` en NDJSON con sincronización en disco (`sync_data`).
 //! - **Crash Recovery y Failover** ([`ReconstructorWal`], [`EstadoRecuperado`],
