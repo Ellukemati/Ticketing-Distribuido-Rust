@@ -2,6 +2,10 @@
 
 Índice de la documentación del TP.
 
+## Informe Final
+
+- [informe_final.md](informe_final.md): Informe final consolidado para la entrega (arquitectura, decisiones con métricas, tolerancia a fallos, demos y limitaciones).
+
 ## Diseño y Arquitectura (`docs/diseno/`)
 
 - [01_arquitectura_y_decisiones_diseno.md](diseno/01_arquitectura_y_decisiones_diseno.md): Arquitectura general y decisiones de diseño.
@@ -23,6 +27,7 @@
 - [06_guia_concurrencia_benchmarks_integrante2.md](desarrollo/06_guia_concurrencia_benchmarks_integrante2.md): Guía inicial de concurrencia y benchmarks.
 - [07_guia_red_y_clientes_integrante3.md](desarrollo/07_guia_red_y_clientes_integrante3.md): Guía inicial de red y clientes.
 - [08_guia_demo_presentacion.md](desarrollo/08_guia_demo_presentacion.md): Guía operativa para las demos en vivo y la presentación final.
+- [09_mapa_tecnico_del_sistema.md](desarrollo/09_mapa_tecnico_del_sistema.md): Mapa técnico de todos los módulos, flujo de ejecución, primitivas de sincronización y prevención de deadlocks.
 
 ## Experimentos y Prompts
 

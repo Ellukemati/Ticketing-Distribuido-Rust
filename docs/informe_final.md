@@ -1,0 +1,120 @@
+# Informe Final — Sistema Distribuido de Ticketing (Grupo BestEffort)
+
+- **Materia:** Programación Concurrente — FIUBA (2026 2C)
+- **Grupo:** BestEffort (Matias Ezequiel Dundic, Gerónimo Fanti, Oliverio Mourier)
+- **Lenguaje y restricciones:** Rust `stable`, cero bloques `unsafe`, un `struct`/`enum` por archivo en `src/`, cero warnings de `cargo clippy` y `cargo doc`.
+
+---
+
+## 1. Resumen del Sistema
+
+Implementamos un sistema distribuido de venta de entradas para múltiples eventos con tolerancia a fallos, validación en molinetes, analíticas en vivo, notificaciones por mail y reportes impositivos batch.
+
+Cada componente corre en su **propio proceso independiente** por CLI y se comunica exclusivamente por **sockets TCP (NDJSON)** y archivos de texto (`.ini`, `.jsonl`, `.log`, `.csv`):
+
+- **`nodo_backend`**: nodo del cluster (Líder o Follower). Atiende clientes por TCP asíncrono (`Tokio`), ejecuta el motor de reservas con Write-Ahead Log (`WAL`) en disco, replica escrituras con quórum de mayoría, corre el plano de control en anillo (heartbeats y elección Chang-Roberts) y reconcilia compras huérfanas tras un failover.
+- **`mock_pagos`**: simulador TCP del procesador de pagos con latencia configurable, flags deterministas de rechazo/error, caché de idempotencia acotado (FIFO) y modo `solo_consulta` para reconciliar compras en vuelo sin cobrar doble.
+- **`mock_mail`**: simulador TCP del servicio de correos con latencia y fallas configurables.
+- **`cliente_analytics`**: terminal CLI que consulta métricas en vivo del cluster siguiendo automáticamente al Líder (con modo tablero `--limpiar`).
+- **`cliente_carga`**: generador de carga concurrente con pool acotado de workers (`256` hilos) para probar contención sobre el mismo asiento, molinetes repetidos, ráfagas multi-evento y sobrecarga aleatoria.
+- **`reporte_batch`**: proceso batch CLI que genera los reportes impositivos diario (ventas concretadas por evento) y mensual (operaciones con el procesador de pagos agrupadas por estado) en CSV o JSON.
+
+---
+
+## 2. Arquitectura y Flujo de una Compra
+
+```mermaid
+flowchart LR
+    C["Clientes / Molinetes / Analytics"] <-->|"TCP NDJSON"| L["Nodo Líder\n(Tokio + MotorConWal)"]
+    L <-->|"SyncWal (Quórum)\nHeartbeats + Elección"| F["Nodos Followers\n(Lecturas locales)"]
+    L <-->|"TCP NDJSON\n(sin locks)"| P["Mock Pagos\n(Idempotente)"]
+    L -->|"Cola async\n(retries + backoff)"| M["Mock Mail"]
+    L -.->|"WAL + Logs Batch"| D[("Disco local")]
+    D -.-> B["reporte_batch\n(Diario / Mensual)"]
+```
+
+Para no bloquear el servidor mientras se espera la red externa, toda compra usa un **protocolo de reserva en dos fases con TTL**:
+
+1. **Fase 1 (Reserva atómica, microsegundos + WAL + quórum):** se validan todos los asientos solicitados (todo o nada), se marcan como `Reservado { pedido, vence }`, se persiste `Reservar` en el WAL local con `sync_data`, se envía la actualización a todos los Followers esperando confirmación de una mayoría (quórum) y **se suelta el lock**.
+2. **Fase 2 (Cobro externo, lento, sin locks):** `OrquestadorCompra` envía la solicitud a `mock_pagos` con un `transaccion_id` determinista (`TX-{evento}-P{pedido}`). Durante los 50–80 ms del cobro, otros clientes siguen comprando otros asientos sin bloqueo.
+3. **Fase 3 (Confirmación o liberación):**
+   - **Pago aprobado:** se escribe y replica `Confirmar` en WAL/quórum, se pasan los asientos a `Vendido`, se generan los tickets y se encola el envío de mail en segundo plano (`NotificadorMailEnCola`).
+   - **Pago rechazado:** se escribe y replica `Liberar` y los asientos vuelven a `Libre`.
+   - **Pago incierto (timeout o caída):** la reserva queda retenida hasta reconciliarse o vencer por TTL, evitando vender dos veces un asiento que pudo haberse cobrado.
+
+---
+
+## 3. Decisiones de Diseño y Evidencia Empírica
+
+Todas las decisiones centrales se evaluaron con prototipos y benchmarks reproducibles:
+
+### 3.1 Protocolo de red: NDJSON vs Protobuf
+
+- **Evidencia:** [`docs/experimentos/01_protocolos/reporte.md`](experimentos/01_protocolos/reporte.md) y [`datos_crudos.csv`](experimentos/01_protocolos/datos_crudos.csv) (`benchmark_protocolo`).
+- **Resultados:** en loopback con tramas típicas (~60 B JSON vs ~10 B Protobuf, ambas debajo del MTU de 1.500 B), los dos empatan en **~16–17 µs (>57.000 ops/s)**. Protobuf solo saca ventaja al superar el MTU (450 asientos en un mensaje: 25.800 vs 10.500 ops/s); con 10 ms de latencia de red emulada, ambos rinden idéntico (~98,6 ops/s).
+- **Decisión:** **NDJSON sobre TCP crudo** como protocolo canónico por su rendimiento sobrado y auditabilidad directa desde consola (`nc`, logs `.jsonl`).
+
+### 3.2 Sincronización en memoria: `MotorMutex` vs `MotorMpsc`
+
+- **Evidencia:** [`docs/experimentos/02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md) (270 corridas, 100.000 llamadas por corrida en Ryzen 5 5600 / Ubuntu 24.04).
+- **Resultados:**
+  - En un evento caliente (E1) con 64 hilos: `MotorMutex` alcanza **2,15 M ops/s** (p50 `2,7 µs`, p99 `264 µs`) frente a **536 k ops/s** de `MotorMpsc` (p50 `114 µs`, p99 `181 µs`).
+  - En 50 eventos repartidos (E2) con 64 hilos: `MotorMutex` escala hasta **20,6 M ops/s** (p50 `0,21 µs`) frente a **724 k ops/s** de `MotorMpsc`.
+  - `MotorMutex` requiere ~3 veces menos código (73 vs 219 líneas) y sin overhead de cambio de contexto por mensaje.
+- **Decisión:** **`MotorMutex`** (un `Mutex` por evento, sin locks anidados) como motor de producción en `nodo_backend`. `MotorMpsc` se conserva en el repositorio como prototipo comparado y validado por la misma suite diferencial.
+
+### 3.3 Analytics y lecturas de cartelera
+
+- **Evidencia:** [`docs/experimentos/03_analytics/reporte.md`](experimentos/03_analytics/reporte.md).
+- **Hallazgo clave:** recorrer 50.000 asientos bajo el `Mutex` del evento generaba inanición de escritores bajo lectores sin pausa (caída de 3,3 M a decenas de ventas/s).
+- **Solución adoptada:** se optimizó `Evento::contar_por_estado` a $O(|\text{pedidos}|)$ manteniendo un contador `vendidos` en $O(1)$ (evitando recorrer la grilla entera), y se habilitaron **lecturas locales en Followers** (`ConsultarEstado`, `ListarEventos`, `SugerirAsientos`) para descargar al Líder.
+
+### 3.4 Persistencia, WAL shardeado y consistencia
+
+- **Diseño:** [`docs/diseno/06_guia_integracion_wal_backend.md`](diseno/06_guia_integracion_wal_backend.md).
+- **WAL shardeado por evento:** cada nodo mantiene `evento_{id}.wal` independiente dentro de `{dir_datos}/nodo_{id}/`, con secuencia estrictamente consecutiva (`seq = ultimo_seq + 1`), lectura en streaming $O(1)$ de memoria y saneamiento automático de líneas truncadas por `kill -9`.
+- **Orden estricto RAM ↔ WAL:** `MotorConWal` serializa cada evento con un `Mutex` por `evento_id` que cubre persistencia, replicación y aplicación en RAM. Todas las operaciones mutantes (`reservar`, `confirmar`, `liberar`, `validar_ingreso`) siguen orden Write-Ahead y truncan el WAL local (`truncar_hasta` + `sync_data`) si falla el quórum o la aplicación en RAM.
+
+### 3.5 Cluster, quórum de mayoría y tolerancia a fallos
+
+- **Diseño:** [`docs/diseno/07_diseno_plano_control_cluster.md`](diseno/07_diseno_plano_control_cluster.md) y [`docs/diseno/08_mejoras_y_limitaciones_conocidas.md`](diseno/08_mejoras_y_limitaciones_conocidas.md).
+- **Plano de control en anillo:** heartbeats periódicos (`1 s`, timeout `3 s`) y elección **Chang-Roberts por frescura**, comparando `(seq_ronda, id_nodo)` con `seq_ronda` congelado al adoptar cada ronda para que siempre gane el nodo con el WAL más avanzado.
+- **Replicación semi-sincrónica con quórum de mayoría:** `ReplicadorCluster` envía cada registro `SyncWal` a **todos** los Followers mediante **conexiones TCP persistentes** con un worker acotado (`sync_channel(64)`) por Follower, y el Líder retorna `Ok(())` apenas recibe la confirmación de una mayoría ($\lfloor N/2 \rfloor$ ACKs remotos, que sumados al Líder forman mayoría), sin esperar a Followers lentos o caídos. Si un Follower pierde un mensaje y devuelve `SecuenciaInvalida`, dispara catch-up reactivo (`SincronizadorWal`) en segundo plano.
+- **Barrera de promoción y reconciliación de huérfanas:** al asumir un nuevo Líder, la barrera `promoviendo` (`AtomicUsize`) rechaza escrituras transitoriamente mientras absorbe registros faltantes de sus pares y ejecuta `ResolutorHuerfanas` contra `mock_pagos` en modo `solo_consulta = true`: si el cobro se aprobó antes de la caída, confirma la venta sin volver a cobrar; si no llegó a cobrarse, libera los asientos.
+
+### 3.6 Notificaciones por mail y reportes impositivos
+
+- **Mails asíncronos no bloqueantes:** `NotificadorMailEnCola` desacopla el envío de la venta mediante una cola acotada y workers en segundo plano con reintentos y *backoff* exponencial acotado. Si el servicio de mail está caído, la compra igual se confirma y los fallos definitivos se persisten en `mails_fallidos_nodo_{id}.jsonl`.
+- **Reportes batch (`reporte_batch`):** cada venta confirmada y cada cobro resuelto se registran en archivos JSONL rotados por fecha/mes (`LoggerBatch`), tolerando líneas truncadas al cierre. `ProcesadorBatch` consolida totales e impuestos por evento (con precios configurables por evento en el `.ini`) y por estado de pago.
+
+### 3.7 Concurrencia de red y estabilidad bajo carga
+
+- **`ServidorTcpAsync` (`Tokio`):** aplica *backpressure* real adquiriendo el `Semaphore(1024)` antes de `accept()` (encolando excedentes en el backlog TCP sin descartar clientes), timeouts de I/O de `60 s` y apagado ordenado ante `SIGINT`/`SIGTERM`.
+- **`ClienteCarga`:** usa un pool acotado de `256` workers con cursor atómico para despachar ráfagas de miles de clientes sin agotar `RLIMIT_NPROC`.
+
+---
+
+## 4. Verificación, Demos y Uso de IA
+
+- **Suite automatizada y CI:** todas las ramas se validan con `pre-commit` y GitHub Actions ejecutando auditoría de reglas de cátedra (`0 unsafe`, 1 tipo por archivo), `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo doc --no-deps`, `markdownlint-cli2` y tests unitarios y de integración (incluyendo pruebas diferenciales `MotorMutex` vs `MotorMpsc`, failover, WAL, quórum, mocks y scripts).
+- **Demos reproducibles en 4 terminales:** [`scripts/demo.sh`](../scripts/demo.sh) (8 pasos: camino feliz multi-evento con precios distintos, 100 clientes por la misma entrada, 100 molinetes con el mismo ticket, ráfaga de 150 compras, fallas de pagos y mail, caída del líder con `kill -9` en medio de un cobro + reconciliación de huérfanas, reinicio con WAL y reportes impositivos) y [`scripts/demoMultiplesEventos.sh`](../scripts/demoMultiplesEventos.sh) (cluster de 5 nodos, compras en paralelo y sobrecarga aleatoria). Guía operativa en [`docs/desarrollo/08_guia_demo_presentacion.md`](desarrollo/08_guia_demo_presentacion.md).
+- **Uso documentado de IA:** todas las sesiones relevantes de diseño, implementación, auditoría y correcciones del equipo están registradas en [`docs/prompts/`](prompts/) (registros `#01` a `#12`).
+
+---
+
+## 5. Limitación Conocida y Trabajo Futuro
+
+Tal como se detalla en [`docs/diseno/08_mejoras_y_limitaciones_conocidas.md`](diseno/08_mejoras_y_limitaciones_conocidas.md), la principal limitación estructural asumida por alcance es que la replicación no implementa **Raft completo con `term` persistente y `commit_index`**. En clusters de 3 nodos (quórum = 1 ACK remoto), un fallo de quórum garantiza que ningún Follower confirmó y el truncado del WAL local del Líder mantiene coherencia total; en clusters de $N \ge 5$ nodos (quórum $\ge 2$), si exactamente un Follower aplicara un registro antes de perder mayoría, conservaría esa entrada no comprometida hasta una resincronización manual. Incorporar `term`, `prev_log_index` y truncado de sufijos divergentes es el camino natural de evolución.
+
+---
+
+## 6. Índice de Artefactos de Referencia
+
+- Arquitectura y decisiones iniciales: [`docs/diseno/01_arquitectura_y_decisiones_diseno.md`](diseno/01_arquitectura_y_decisiones_diseno.md)
+- Integración WAL y batch: [`docs/diseno/06_guia_integracion_wal_backend.md`](diseno/06_guia_integracion_wal_backend.md)
+- Plano de control del cluster: [`docs/diseno/07_diseno_plano_control_cluster.md`](diseno/07_diseno_plano_control_cluster.md)
+- Mejoras aplicadas y limitaciones: [`docs/diseno/08_mejoras_y_limitaciones_conocidas.md`](diseno/08_mejoras_y_limitaciones_conocidas.md)
+- Mapa técnico y sincronización del sistema: [`docs/desarrollo/09_mapa_tecnico_del_sistema.md`](desarrollo/09_mapa_tecnico_del_sistema.md)
+- Guía de demos en vivo: [`docs/desarrollo/08_guia_demo_presentacion.md`](desarrollo/08_guia_demo_presentacion.md)
+- Experimentos: [`01_protocolos`](experimentos/01_protocolos/reporte.md), [`02_concurrencia`](experimentos/02_concurrencia/reporte.md), [`03_analytics`](experimentos/03_analytics/reporte.md)
+- Registros de IA: [`docs/prompts/`](prompts/)
