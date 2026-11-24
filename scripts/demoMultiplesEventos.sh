@@ -12,7 +12,7 @@
 #   --escenario NOMBRE  escenario a ejecutar (ver --listar)
 #   --config ARCHIVO    topología y cartelera (por defecto configs/cluster_5_nodos.ini)
 #   --clientes N        clientes por evento (default 40; en sobrecarga-aleatoria, si
-#                       N ≤ capacidad se usa capacidad+10 para forzar exceso)
+#                       N ≤ capacidad se usa capacidad+40 para forzar exceso)
 #   --auto              sin pausas entre pasos
 #   --sin-compilar      no recompila (usa target/release)
 #   --sin-peticiones    no muestra en vivo las peticiones de los nodos
@@ -25,7 +25,8 @@
 #       No debe haber colisiones entre eventos (ni sobreventa dentro de cada uno).
 #   sobrecarga-aleatoria
 #       Más clientes que butacas en cada evento. Cada cliente elige un asiento al
-#       azar dentro de la capacidad. Un evento tras otro; sin sobreventa.
+#       azar dentro de la capacidad. Ráfagas en paralelo (tormenta apilada entre
+#       eventos); sin sobreventa.
 #
 # Compatible con Bash 3.2 (macOS). Los datos quedan en target/demo_multiples_eventos/
 # (no toca data/ ni target/demo/). Al terminar (o con Ctrl+C) apaga lo que levantó.
@@ -123,7 +124,7 @@ listar_escenarios() {
     echo "  sobrecarga-aleatoria"
     echo "      Más clientes que butacas en cada evento de la cartelera."
     echo "      Cada cliente compra un asiento al azar dentro de la capacidad del evento."
-    echo "      Un evento tras otro; no debe haber sobreventa (éxitos ≤ capacidad)."
+    echo "      Ráfagas en paralelo (cientos de clientes apilados); sin sobreventa."
 }
 
 if [ "$SOLO_LISTAR" -eq 1 ]; then
@@ -240,9 +241,10 @@ capacidad_evento() {
 }
 
 # Cantidad de clientes para sobrecargar el evento de capacidad `$1` (> butacas).
+# Con cluster_5_nodos.ini: evento 1 → 240, evento 2 → 160 (~400 en paralelo).
 clientes_sobrecarga() {
     local cap="$1" pedidos tope
-    tope=$((cap + 10))
+    tope=$((cap + 40))
     pedidos="$CLIENTES_POR_EVENTO"
     if [ "$pedidos" -le "$cap" ]; then
         pedidos="$tope"
@@ -580,7 +582,7 @@ escenario_sobrecarga_aleatoria() {
         return
     fi
 
-    local lider evento capacidad clientes antes despues salida delta
+    local lider evento capacidad clientes antes despues salida pid_carga delta total_clientes
     lider="$(puerto_lider)"
     if [ -z "$lider" ]; then
         mal "no hay líder para correr la carga"
@@ -588,22 +590,33 @@ escenario_sobrecarga_aleatoria() {
     fi
 
     nota "Por cada evento: más clientes que asientos; cada uno elige butaca al azar (1..capacidad)."
-    nota "Los eventos se prueban de a uno. Tope de éxitos = capacidad (sin sobreventa)."
+    nota "Las ráfagas corren en paralelo (tormenta apilada entre eventos)."
+    nota "Tope de éxitos por evento = capacidad (sin sobreventa)."
     mostrar_pedido "$lider" '{"tipo":"ListarEventos"}'
     pausa
 
+    total_clientes=0
     for evento in "${EVENTOS[@]}"; do
         capacidad="$(capacidad_evento "$evento")"
         clientes="$(clientes_sobrecarga "$capacidad")"
         antes="$(vendidas_evento "$lider" "$evento")"
         antes="${antes:-0}"
+        eval "ANTES_EVENTO_${evento}=\$antes"
+        eval "CLIENTES_EVENTO_${evento}=\$clientes"
+        eval "CAP_EVENTO_${evento}=\$capacidad"
+        total_clientes=$((total_clientes + clientes))
         echo "Evento $evento: capacidad=$capacidad, clientes=$clientes (> butacas), vendidas antes=$antes"
         if [ "$clientes" -le "$capacidad" ]; then
             mal "evento $evento: se esperaban más clientes que butacas ($clientes ≤ $capacidad)"
             return
         fi
+    done
+    nota "Clientes concurrentes apilados (suma de ráfagas): $total_clientes"
 
-        cmd "cliente_carga --escenario compras-aleatorias --evento $evento --clientes $clientes --capacidad $capacidad --timeout-ms 120000 --direccion 127.0.0.1:$lider"
+    for evento in "${EVENTOS[@]}"; do
+        eval "clientes=\${CLIENTES_EVENTO_${evento}}"
+        eval "capacidad=\${CAP_EVENTO_${evento}}"
+        cmd "cliente_carga --escenario compras-aleatorias --evento $evento --clientes $clientes --capacidad $capacidad --timeout-ms 120000 --direccion 127.0.0.1:$lider &"
         "$BIN/cliente_carga" \
             --escenario compras-aleatorias \
             --evento "$evento" \
@@ -611,7 +624,13 @@ escenario_sobrecarga_aleatoria() {
             --capacidad "$capacidad" \
             --timeout-ms 120000 \
             --direccion "127.0.0.1:$lider" \
-            >"$DEMO/logs/carga_aleatoria_evento_$evento.out" 2>&1
+            >"$DEMO/logs/carga_aleatoria_evento_$evento.out" 2>&1 &
+        pid_set "carga$evento" $!
+    done
+
+    for evento in "${EVENTOS[@]}"; do
+        pid_carga="$(pid_get "carga$evento")"
+        wait "$pid_carga"
         salida=$?
         echo
         echo "${NEGRITA}--- Resultado evento $evento ---${RESET}"
@@ -621,12 +640,20 @@ escenario_sobrecarga_aleatoria() {
         else
             mal "evento $evento: sobrecarga inconsistente (código $salida)"
         fi
+        pid_clear "carga$evento"
+    done
 
-        sleep 1
+    # Deja asentar réplicas/analytics antes de leer inventario.
+    sleep 1
+    echo
+    nota "Verificación de inventario: vendidas nuevas ≤ capacidad de cada evento:"
+    for evento in "${EVENTOS[@]}"; do
+        eval "antes=\${ANTES_EVENTO_${evento}-0}"
+        eval "capacidad=\${CAP_EVENTO_${evento}}"
         despues="$(vendidas_evento "$lider" "$evento")"
         despues="${despues:-0}"
         delta=$((despues - antes))
-        echo "  inventario evento $evento: $antes → $despues (Δ=$delta, capacidad=$capacidad)"
+        echo "  evento $evento: $antes → $despues (Δ=$delta, capacidad=$capacidad)"
         if [ "$delta" -ge 0 ] && [ "$delta" -le "$capacidad" ]; then
             ok "evento $evento: Δ vendidas=$delta ≤ capacidad=$capacidad (sin sobreventa)"
         else
@@ -635,7 +662,6 @@ escenario_sobrecarga_aleatoria() {
         if [ "$delta" -eq 0 ]; then
             aviso "evento $evento: no se vendió ninguna entrada (azar extremo o fallo previo)"
         fi
-        pausa
     done
     mostrar_pedido "$lider" '{"tipo":"ListarEventos"}'
     pausa
