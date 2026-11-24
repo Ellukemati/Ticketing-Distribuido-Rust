@@ -40,7 +40,7 @@ Para no bloquear el servidor mientras se espera la red externa, toda compra usa 
 3. **Fase 3 (Confirmación o liberación):**
    - **Pago aprobado:** se escribe y replica `Confirmar` en WAL/quórum, se pasan los asientos a `Vendido`, se generan los tickets y se encola el envío de mail en segundo plano (`NotificadorMailEnCola`).
    - **Pago rechazado:** se escribe y replica `Liberar` y los asientos vuelven a `Libre`.
-   - **Pago incierto (timeout o caída):** la reserva queda retenida hasta reconciliarse o vencer por TTL, evitando vender dos veces un asiento que pudo haberse cobrado.
+   - **Pago incierto (timeout o caída):** no se sabe si el cobro se hizo. El cliente recibe un error al instante y la reserva queda con su vencimiento (TTL). Solo se reconcilia con `mock_pagos` si cae el líder (ver la sección 5); si no, al vencer el TTL el asiento puede revenderse.
 
 ---
 
@@ -105,6 +105,13 @@ Todas las decisiones centrales se evaluaron con prototipos y benchmarks reproduc
 ## 5. Limitación Conocida y Trabajo Futuro
 
 Tal como se detalla en [`docs/diseno/08_mejoras_y_limitaciones_conocidas.md`](diseno/08_mejoras_y_limitaciones_conocidas.md), la principal limitación estructural asumida por alcance es que la replicación no implementa **Raft completo con `term` persistente y `commit_index`**. En clusters de 3 nodos (quórum = 1 ACK remoto), un fallo de quórum garantiza que ningún Follower confirmó y el truncado del WAL local del Líder mantiene coherencia total; en clusters de $N \ge 5$ nodos (quórum $\ge 2$), si exactamente un Follower aplicara un registro antes de perder mayoría, conservaría esa entrada no comprometida hasta una resincronización manual. Incorporar `term`, `prev_log_index` y truncado de sufijos divergentes es el camino natural de evolución.
+
+**Cobros inciertos.** Si el servicio de pagos no responde (timeout o caída), el sistema no puede saber si el cobro se hizo. El cliente recibe un error y la reserva queda con su TTL (120 s por defecto). La única reconciliación existente es `ResolutorHuerfanas`, que consulta a `mock_pagos` con `solo_consulta` y confirma o libera cada reserva en vuelo, pero **solo corre cuando un nodo es promovido a líder**. De ahí salen dos limitaciones:
+
+1. **Sin failover, el cobro incierto nunca se reconcilia.** No hay un reintento periódico ni uno al vencer el TTL: nadie vuelve a consultar el pago. Si el cobro se hizo, el cliente queda cobrado sin entrada y, pasado el TTL, el asiento puede venderse a otro (el vencimiento es perezoso y no se registra en el WAL).
+2. **Con failover, la reconciliación puede no alcanzar y no hay reembolso.** El protocolo de pagos solo tiene cobrar y consultar. Si la consulta dice "aprobado" pero el asiento ya fue tomado, la reserva queda sin resolver (`pendientes`) y no se puede devolver el dinero. Además, `solo_consulta` supone que el servicio de pagos recuerda sus transacciones, como uno real, pero `mock_pagos` guarda su caché de idempotencia solo en memoria (aunque anota cada cobro en su log): si se reinicia responde "no registrada" y el resolutor libera la reserva aunque el cobro se haya hecho.
+
+El camino de evolución es un estado explícito de "cobro pendiente de resolver" en el WAL, un reintento periódico de la consulta que no libere el asiento hasta tener una respuesta firme, y una operación de reembolso. En el mock bastaría con cargar su log al arrancar.
 
 ---
 
