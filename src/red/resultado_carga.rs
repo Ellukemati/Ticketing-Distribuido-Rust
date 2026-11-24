@@ -24,17 +24,27 @@ pub struct ResultadoCarga {
     pub latencia_p99: Duration,
     /// Descripción del primer error, si hubo alguno.
     pub primer_error: Option<String>,
+    /// Tope de éxitos para esta corrida (p. ej. capacidad del evento en compras aleatorias).
+    ///
+    /// Si está presente, reemplaza a [`EscenarioCarga::maximo_de_exitos`] al juzgar consistencia.
+    pub tope_exitos: Option<usize>,
 }
 
 impl ResultadoCarga {
+    /// Tope efectivo de éxitos: el de la corrida, o el del escenario si no hubo uno.
+    fn tope_efectivo(&self) -> Option<usize> {
+        self.tope_exitos
+            .or_else(|| self.escenario.maximo_de_exitos())
+    }
+
     /// Indica si el sistema se comportó de forma consistente.
     ///
-    /// Si los clientes compiten por un mismo recurso, no puede haber más de un éxito. En todos
-    /// los casos, no puede haber clientes sin respuesta válida.
+    /// Si los clientes compiten por un mismo recurso, no puede haber más éxitos que el tope
+    /// (un asiento, un ticket, o la capacidad del evento). En todos los casos, no puede haber
+    /// clientes sin respuesta válida.
     pub fn consistente(&self) -> bool {
         let dentro_del_tope = self
-            .escenario
-            .maximo_de_exitos()
+            .tope_efectivo()
             .is_none_or(|maximo| self.exitosos <= maximo);
         dentro_del_tope && self.errores == 0
     }
@@ -61,7 +71,7 @@ impl ResultadoCarga {
         if let Some(error) = &self.primer_error {
             texto.push_str(&format!("  Primer error: {error}\n"));
         }
-        let veredicto = match (self.escenario.maximo_de_exitos(), self.consistente()) {
+        let veredicto = match (self.tope_efectivo(), self.consistente()) {
             (Some(_), true) => format!(
                 "CONSISTENTE: {} de {} lo logró; el resto fue rechazado, {}.",
                 self.exitosos,

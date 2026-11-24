@@ -2,10 +2,12 @@
 
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
-    DIR_DATOS_DEFAULT, HOST_LOCAL_LOOPBACK, PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT,
-    PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT,
-    TIMEOUT_MAIL_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
+    DIR_DATOS_DEFAULT, EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
+    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_LOOPBACK, PUERTO_MOCK_MAIL_DEFAULT,
+    PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT,
+    TIMEOUT_COBRO_MS_DEFAULT, TIMEOUT_MAIL_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
 };
+use crate::dominio::Evento;
 use ini::Ini;
 use std::path::Path;
 
@@ -20,6 +22,8 @@ pub struct ConfigRed {
     pub ttl_reserva_segundos: u64,
     /// Nodos configurados para formar parte del cluster, incluido el nodo local.
     pub nodos_cluster: Vec<NodoPar>,
+    /// Eventos de la cartelera que el nodo ofrece al arrancar.
+    pub eventos: Vec<Evento>,
     /// Si es `false`, las compras no se cobran: se confirman en el acto.
     pub cobrar: bool,
     /// Dirección `host:puerto` del procesador de pagos.
@@ -51,6 +55,7 @@ impl Default for ConfigRed {
             puerto_clientes: PUERTO_NODO_BACKEND_DEFAULT,
             ttl_reserva_segundos: TTL_RESERVA_SEGUNDOS_DEFAULT,
             nodos_cluster: Vec::new(),
+            eventos: vec![Self::evento_default()],
             cobrar: true,
             direccion_pagos: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_MOCK_PAGOS_DEFAULT}"),
             timeout_cobro_ms: TIMEOUT_COBRO_MS_DEFAULT,
@@ -142,8 +147,20 @@ impl ConfigRed {
                 .ok_or_else(|| format!("El nodo #{id_nodo} no figura en la sección [cluster]"))?;
             config.puerto_clientes = nodo_local.puerto_clientes;
         }
+        config.eventos = Self::leer_eventos_cartelera(&ini, ruta)?;
 
         Ok(config)
+    }
+
+    /// Evento precargado cuando el INI no define `[cartelera]`.
+    fn evento_default() -> Evento {
+        Evento::nuevo(
+            EVENTO_DEFAULT_ID,
+            EVENTO_DEFAULT_NOMBRE,
+            EVENTO_DEFAULT_FILAS,
+            EVENTO_DEFAULT_ASIENTOS_POR_FILA,
+        )
+        .expect("El evento default de las constantes es válido")
     }
 
     /// Lee solo los nodos de la sección `[cluster]` de un archivo INI sin asumir un ID de nodo fijo.
@@ -265,6 +282,96 @@ impl ConfigRed {
         if resultado.is_empty() {
             return Err(format!(
                 "La clave nodos en [cluster] de '{}' no contiene nodos válidos",
+                ruta.display()
+            ));
+        }
+
+        Ok(resultado)
+    }
+
+    /// Lee la cartelera desde `[cartelera]` / `[evento_N]`. Sin sección, usa el evento default.
+    fn leer_eventos_cartelera(ini: &Ini, ruta: &Path) -> Result<Vec<Evento>, String> {
+        let Some(cartelera) = ini.section(Some("cartelera")) else {
+            return Ok(vec![Self::evento_default()]);
+        };
+        let eventos = cartelera.get("eventos").ok_or_else(|| {
+            format!(
+                "Falta la clave eventos en [cartelera] de '{}'",
+                ruta.display()
+            )
+        })?;
+        let mut resultado = Vec::new();
+
+        for id_texto in eventos
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let id: u32 = id_texto.parse().map_err(|error| {
+                format!(
+                    "Identificador de evento inválido '{id_texto}' en '{}': {error}",
+                    ruta.display()
+                )
+            })?;
+            let nombre_seccion = format!("evento_{id}");
+            let seccion = ini.section(Some(&nombre_seccion)).ok_or_else(|| {
+                format!(
+                    "Falta la sección [{nombre_seccion}] en '{}'",
+                    ruta.display()
+                )
+            })?;
+            let nombre = seccion.get("nombre").ok_or_else(|| {
+                format!("Falta nombre en [{nombre_seccion}] de '{}'", ruta.display())
+            })?;
+            let filas: u32 = seccion
+                .get("filas")
+                .ok_or_else(|| {
+                    format!("Falta filas en [{nombre_seccion}] de '{}'", ruta.display())
+                })?
+                .parse()
+                .map_err(|error| {
+                    format!(
+                        "filas inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+            let asientos_por_fila: u32 = seccion
+                .get("asientos_por_fila")
+                .ok_or_else(|| {
+                    format!(
+                        "Falta asientos_por_fila en [{nombre_seccion}] de '{}'",
+                        ruta.display()
+                    )
+                })?
+                .parse()
+                .map_err(|error| {
+                    format!(
+                        "asientos_por_fila inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+            let mut evento =
+                Evento::nuevo(id, nombre, filas, asientos_por_fila).map_err(|error| {
+                    format!(
+                        "Evento inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+            if let Some(precio_texto) = seccion.get("precio") {
+                let precio: u64 = precio_texto.parse().map_err(|error| {
+                    format!(
+                        "precio inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+                evento = evento.con_precio(precio);
+            }
+            resultado.push(evento);
+        }
+
+        if resultado.is_empty() {
+            return Err(format!(
+                "La clave eventos en [cartelera] de '{}' no contiene eventos válidos",
                 ruta.display()
             ));
         }

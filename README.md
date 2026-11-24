@@ -139,10 +139,11 @@ cargo run --release --example equidad_mutex
 
 ```bash
 # Un cluster de 3 nodos, uno por terminal (config.ini). El líder se elige solo, por
-# Chang-Roberts: es el de mayor id vivo, el 3. Cada nodo guarda su WAL en data/nodo_N/ y se
-# recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal, --sin-batch
-# y --trazar, que muestra por consola las peticiones que atiende (con su respuesta y su duración,
-# resumiendo las ráfagas) o --trazar-todo, que muestra una línea por petición.
+# Chang-Roberts: es el de mayor id vivo, el 3. La cartelera sale de [cartelera] / [evento_N]
+# en el INI (cada evento tiene su propio WAL: data/nodo_N/wal_evento_{id}.jsonl). Cada nodo
+# se recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal,
+# --sin-batch y --trazar, que muestra por consola las peticiones que atiende (con su respuesta
+# y su duración, resumiendo las ráfagas) o --trazar-todo, que muestra una línea por petición.
 cargo run --release --bin nodo_backend -- --id 1
 cargo run --release --bin nodo_backend -- --id 2
 cargo run --release --bin nodo_backend -- --id 3
@@ -173,7 +174,10 @@ impositivos. Necesita `nc`, `bc` y `ss`, y libres los puertos del cluster y de l
 
 La cantidad de nodos y sus puertos salen del archivo de configuración (`config.ini` por defecto):
 la lista `nodos` de `[cluster]` y, por cada nodo, su sección `[nodo_N]` con `host`,
-`puerto_clientes` y `puerto_cluster`. Para otra topología alcanza con otro archivo; hay ejemplos
+`puerto_clientes` y `puerto_cluster`. Los eventos de la cartelera salen de `[cartelera]`
+(`eventos = 1, 2, …`) y de cada `[evento_N]` (`nombre`, `filas`, `asientos_por_fila`). No
+cambiés las dimensiones de un id que ya tenga WAL, ni saques un id del catálogo si querés
+seguir recuperándolo. Para otra topología o cartelera alcanza con otro archivo; hay ejemplos
 de 2 y de 5 nodos en [`configs/`](configs/). El script solo levanta nodos en esta máquina.
 
 ```bash

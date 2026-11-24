@@ -30,10 +30,10 @@
 # resultado y cuántas más hubo. La traza no frena a los nodos: si llegan más peticiones de las
 # que se pueden mostrar, se descartan y se avisa cuántas.
 #
-# Pensada para dos terminales: en esta corre el guion y en otra, abierta aparte, la terminal de
-# analytics, que se actualiza sola y sigue al nuevo líder si cae el actual. Al preparar, el
-# guion imprime el comando exacto para abrirla. Sin una segunda terminal, usar
-# --analytics-en-linea.
+# Pensada para varias terminales: en esta corre el guion; al preparar se abren solas dos
+# ventanas más con el mock de pagos y el de mail (sus logs en vivo). La terminal de analytics
+# se abre aparte: el guion imprime el comando exacto. Si cae el líder, el cliente de analytics
+# pasa solo al nuevo. Sin esa terminal, usar --analytics-en-linea.
 #
 # La cantidad de nodos y sus puertos salen del archivo de configuración: la lista de [cluster]
 # y, por cada nodo, su sección [nodo_N] con host, puerto_clientes y puerto_cluster. Todos los
@@ -44,6 +44,9 @@
 # por git). Al terminar (o con Ctrl+C) se apagan todos los procesos que levantó.
 
 set -u
+
+# Eleva el límite de file descriptors en entornos con tope bajo (p. ej. macOS, 256 por defecto).
+ulimit -n 4096 2>/dev/null || true
 
 RAIZ="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$RAIZ/target/release"
@@ -86,10 +89,10 @@ done
 # --- Presentación --------------------------------------------------------------------------
 
 if [ -t 1 ]; then
-    NEGRITA=$'\033[1m'; VERDE=$'\033[32m'; ROJO=$'\033[31m'
-    AMARILLO=$'\033[33m'; GRIS=$'\033[90m'; RESET=$'\033[0m'
+    NEGRITA=$'\033[1;97m'; VERDE=$'\033[1;92m'; ROJO=$'\033[1;91m'
+    AMARILLO=$'\033[1;93m'; CIAN=$'\033[96m'; MAGENTA=$'\033[95m'; RESET=$'\033[0m'
 else
-    NEGRITA=""; VERDE=""; ROJO=""; AMARILLO=""; GRIS=""; RESET=""
+    NEGRITA=""; VERDE=""; ROJO=""; AMARILLO=""; CIAN=""; MAGENTA=""; RESET=""
 fi
 
 OKS=0
@@ -100,13 +103,13 @@ RESUMEN=()
 # Encabezado de un paso.
 titulo() {
     echo
-    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+    echo "${CIAN}════════════════════════════════════════════════════════════════════════${RESET}"
     echo "${NEGRITA}  $1${RESET}"
-    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+    echo "${CIAN}════════════════════════════════════════════════════════════════════════${RESET}"
 }
 
 # Explicación de lo que se está por mostrar.
-nota() { echo "${GRIS}$*${RESET}"; }
+nota() { echo "${CIAN}$*${RESET}"; }
 
 # Muestra el comando que se va a ejecutar, como si se lo hubiera tipeado.
 cmd() { echo "${AMARILLO}\$ $*${RESET}"; }
@@ -114,7 +117,8 @@ cmd() { echo "${AMARILLO}\$ $*${RESET}"; }
 # Espera ENTER (salvo en modo --auto o si no hay terminal).
 pausa() {
     if [ "$AUTO" -eq 0 ] && [ -t 0 ]; then
-        read -r -p "${NEGRITA}${AMARILLO}   ▶ [ENTER para continuar]${RESET} " _
+        sleep 0.15
+        read -r -p "${AMARILLO}   ▶ [ENTER para continuar]${RESET} " _
     fi
 }
 
@@ -123,12 +127,35 @@ mal() { echo "${ROJO}  ✘ $*${RESET}"; MALOS=$((MALOS + 1)); RESUMEN+=("✘ $*"
 aviso() { echo "${AMARILLO}  ⚠ $*${RESET}"; AVISOS=$((AVISOS + 1)); RESUMEN+=("⚠ $*"); }
 
 # --- Procesos ------------------------------------------------------------------------------
+# Compatible con Bash 3.2 (el de /bin/bash en macOS): sin `declare -A` ni `mapfile`.
+# Los PIDs se guardan en variables PID_<clave>; los puertos de nodos, en arrays indexados.
 
-declare -A PID
-declare -A PUERTO_CLIENTES PUERTO_CONTROL
+PID_CLAVES=()   # claves registradas (pagos, mail, visor, nodoN, ...)
+PUERTO_CLIENTES=()
+PUERTO_CONTROL=()
 IDS=()          # ids de los nodos, del mayor al menor
 PUERTO_PAGOS=9001
 PUERTO_MAIL=9002
+
+# Guarda el PID de un proceso levantado por la demo.
+pid_set() {
+    local clave="$1" valor="$2" k
+    eval "PID_${clave}=\$valor"
+    for k in ${PID_CLAVES[@]+"${PID_CLAVES[@]}"}; do
+        [ "$k" = "$clave" ] && return
+    done
+    PID_CLAVES+=("$clave")
+}
+
+# Devuelve el PID guardado para `$1`, o vacío.
+pid_get() {
+    eval "printf '%s' \"\${PID_$1-}\""
+}
+
+# Olvida el PID guardado para `$1`.
+pid_clear() {
+    eval "unset PID_$1"
+}
 
 # Valor de `clave` en la sección `seccion` del archivo INI (vacío si no está).
 ini_valor() {
@@ -180,7 +207,8 @@ cargar_topologia() {
         PUERTO_CLIENTES[$id]="$clientes"
         PUERTO_CONTROL[$id]="$control"
     done
-    mapfile -t IDS < <(printf '%s\n' "${IDS[@]}" | sort -rn)
+    # shellcheck disable=SC2207
+    IDS=($(printf '%s\n' "${IDS[@]}" | sort -rn))
     PUERTO_PAGOS="$(ini_valor servidor_pagos puerto "$CONFIG")"; PUERTO_PAGOS="${PUERTO_PAGOS:-9001}"
     PUERTO_MAIL="$(ini_valor servidor_mail puerto "$CONFIG")"; PUERTO_MAIL="${PUERTO_MAIL:-9002}"
 }
@@ -217,7 +245,9 @@ puerto_no_lider() {
 # Apaga todo lo que levantó el script: lo que tiene registrado y, por las dudas, cualquier
 # otro proceso hijo suyo.
 limpiar() {
-    for pid in "${PID[@]:-}"; do
+    local clave pid
+    for clave in ${PID_CLAVES[@]+"${PID_CLAVES[@]}"}; do
+        pid="$(pid_get "$clave")"
         [ -n "$pid" ] && kill "$pid" 2>/dev/null
     done
     pkill -f "[t]ail -q -n 0 -F $DEMO" 2>/dev/null
@@ -225,15 +255,15 @@ limpiar() {
     wait 2>/dev/null
 }
 
-# Muestra en vivo, en gris, las peticiones que registran los nodos en sus logs.
+# Muestra en vivo, en magenta claro, las peticiones que registran los nodos en sus logs.
 iniciar_visor_peticiones() {
     [ "$PETICIONES" -eq 1 ] || return
     (
         tail -q -n 0 -F "$DEMO"/logs/nodo_*.log 2>/dev/null \
             | grep --line-buffered '^\[petición\]' \
-            | sed -u "s/^\[petición\] /${GRIS}   ▸ /; s/\$/${RESET}/"
+            | sed -u "s/^\[petición\] /${MAGENTA}   ▸ /; s/\$/${RESET}/"
     ) &
-    PID[visor]=$!
+    pid_set visor $!
 }
 
 # Apaga los restos de una demo anterior que no pudo limpiar (por ejemplo, si se la mató con
@@ -241,7 +271,7 @@ iniciar_visor_peticiones() {
 limpiar_restos_anteriores() {
     local pids
     pkill -f "[t]ail -q -n 0 -F $DEMO" 2>/dev/null
-    pids="$(pgrep -f "$BIN/(nodo_backend|mock_pagos|mock_mail)" | grep -vx "$$" || true)"
+    pids="$(pgrep -f "$BIN/(nodo_backend|mock_pagos|mock_mail|cliente_analytics)" | grep -vx "$$" || true)"
     if [ -n "$pids" ]; then
         echo "Se apagan procesos que quedaron de una demo anterior: $(echo "$pids" | tr '\n' ' ')"
         # shellcheck disable=SC2086
@@ -259,30 +289,161 @@ iniciar_nodo() {
     local traza="--trazar"
     [ "$TRAZA_COMPLETA" -eq 1 ] && traza="--trazar-todo"
     "$BIN/nodo_backend" --config "$CONFIG" --id "$id" --dir-datos "$DEMO/datos" "$traza" >"$DEMO/logs/nodo_$id.log" 2>&1 &
-    PID[nodo$id]=$!
+    pid_set "nodo$id" $!
+}
+
+# Escapa una cadena para usarla dentro de comillas dobles de AppleScript.
+as_escapar() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+# Escapa un argumento como palabra única de shell (compatible con Bash 3.2; sin printf %q).
+sh_escapar() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# Corre un comando en una ventana nueva de Terminal (macOS) y guarda su PID con pid_set.
+# Si no hay Terminal gráfica, cae al segundo plano con stdout en un archivo de log.
+iniciar_en_terminal() {
+    local clave="$1"
+    local titulo="$2"
+    shift 2
+    local pidfile="$DEMO/pids/${clave}.pid"
+    local launcher="$DEMO/pids/run_${clave}.sh"
+    local i=0 arg pid
+
+    mkdir -p "$DEMO/pids"
+    rm -f "$pidfile"
+
+    {
+        echo '#!/bin/bash'
+        printf 'cd %s || exit 1\n' "$(sh_escapar "$RAIZ")"
+        printf 'printf "\\033]0;%%s\\007" %s\n' "$(sh_escapar "$titulo")"
+        printf 'echo $$ > %s\n' "$(sh_escapar "$pidfile")"
+        printf 'exec'
+        for arg in "$@"; do
+            printf ' %s' "$(sh_escapar "$arg")"
+        done
+        printf '\n'
+    } >"$launcher"
+    chmod +x "$launcher"
+
+    if [ "$(uname -s)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
+        osascript \
+            -e 'tell application "Terminal"' \
+            -e 'activate' \
+            -e "do script \"/bin/bash $(as_escapar "$launcher")\"" \
+            -e "set custom title of front window to \"$(as_escapar "$titulo")\"" \
+            -e 'end tell' >/dev/null || {
+            echo "No se pudo abrir una ventana de Terminal para $titulo." >&2
+            exit 1
+        }
+        while [ ! -s "$pidfile" ] && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ ! -s "$pidfile" ]; then
+            echo "No se obtuvo el PID de $titulo (¿se cerró la ventana?)." >&2
+            exit 1
+        fi
+        pid="$(tr -d '[:space:]' <"$pidfile")"
+        pid_set "$clave" "$pid"
+    elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && {
+        command -v gnome-terminal >/dev/null 2>&1 ||
+        command -v konsole >/dev/null 2>&1 ||
+        command -v xfce4-terminal >/dev/null 2>&1 ||
+        command -v kitty >/dev/null 2>&1 ||
+        command -v alacritty >/dev/null 2>&1 ||
+        command -v xterm >/dev/null 2>&1;
+    }; then
+        if command -v gnome-terminal >/dev/null 2>&1; then
+            gnome-terminal --title="$titulo" -- /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v konsole >/dev/null 2>&1; then
+            konsole --new-tab -p tabtitle="$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v xfce4-terminal >/dev/null 2>&1; then
+            xfce4-terminal --title="$titulo" -e "/bin/bash $launcher" >/dev/null 2>&1 &
+        elif command -v kitty >/dev/null 2>&1; then
+            kitty --title "$titulo" /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v alacritty >/dev/null 2>&1; then
+            alacritty --title "$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        else
+            xterm -T "$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        fi
+        while [ ! -s "$pidfile" ] && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ -s "$pidfile" ]; then
+            pid="$(tr -d '[:space:]' <"$pidfile")"
+            pid_set "$clave" "$pid"
+        else
+            "$@" >"$DEMO/logs/${clave}.out" 2>&1 &
+            pid_set "$clave" $!
+            nota "$titulo corre en segundo plano; log en target/demo/logs/${clave}.out"
+        fi
+    else
+        "$@" >"$DEMO/logs/${clave}.out" 2>&1 &
+        pid_set "$clave" $!
+        nota "$titulo corre en segundo plano (sin Terminal gráfica); log en target/demo/logs/${clave}.out"
+    fi
 }
 
 iniciar_pagos() {
-    "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms 80 --log "$DEMO/logs/pagos.jsonl" "$@" >"$DEMO/logs/mock_pagos.out" 2>&1 &
-    PID[pagos]=$!
+    local titulo="Mock Pagos"
+    local latencia="80"
+    case " $* " in
+        *" --forzar-rechazo "*) titulo="Mock Pagos (rechazo forzado)" ;;
+        *" --latencia-ms "*) titulo="Mock Pagos (latencia extendida)" ; latencia="" ;;
+    esac
+    if [ -n "$latencia" ]; then
+        iniciar_en_terminal pagos "$titulo" \
+            "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms "$latencia" --log "$DEMO/logs/pagos.jsonl" "$@"
+    else
+        iniciar_en_terminal pagos "$titulo" \
+            "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --log "$DEMO/logs/pagos.jsonl" "$@"
+    fi
 }
 
 iniciar_mail() {
-    "$BIN/mock_mail" --puerto "$PUERTO_MAIL" --log "$DEMO/logs/mails.log" >"$DEMO/logs/mock_mail.out" 2>&1 &
-    PID[mail]=$!
+    iniciar_en_terminal mail "Mock Mail" \
+        "$BIN/mock_mail" --puerto "$PUERTO_MAIL" --log "$DEMO/logs/mails.log"
 }
 
+iniciar_analytics() {
+    local config_rel="${CONFIG#"$RAIZ"/}"
+    iniciar_en_terminal analytics "Cliente Analytics" \
+        "$BIN/cliente_analytics" --config "$config_rel" --limpiar
+}
+
+# Apaga el proceso registrado para `$1`. Puede no ser hijo de este script (otra terminal).
 detener() {
     local clave="$1"
-    [ -n "${PID[$clave]:-}" ] && kill "${PID[$clave]}" 2>/dev/null
-    wait "${PID[$clave]:-}" 2>/dev/null
-    PID[$clave]=""
+    local pid i=0
+    pid="$(pid_get "$clave")"
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        kill -9 "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    fi
+    pid_clear "$clave"
+    rm -f "$DEMO/pids/${clave}.pid"
 }
 
 # --- Cliente mínimo ------------------------------------------------------------------------
 
 # Manda un mensaje JSON a un nodo y devuelve su respuesta.
-pedir() { printf '%s\n' "$2" | nc -q1 -w5 127.0.0.1 "$1" 2>/dev/null; }
+# Usa /dev/tcp de Bash (disponible en 3.2): el `nc` de macOS no soporta `-q` (GNU) y, sin
+# cerrar el socket a tiempo, se cuelga porque el servidor mantiene la conexión abierta.
+pedir() {
+    local puerto="$1" mensaje="$2" respuesta
+    if ! { exec 3<>"/dev/tcp/127.0.0.1/$puerto"; } 2>/dev/null; then
+        return 0
+    fi
+    printf '%s\n' "$mensaje" >&3
+    IFS= read -r respuesta <&3 || true
+    exec 3<&- 3>&-
+    printf '%s\n' "$respuesta"
+}
 
 # Valor numérico de la primera aparición de una clave en un JSON (por la entrada estándar).
 numero_json() { grep -o "\"$1\":[0-9]*" | head -1 | cut -d: -f2; }
@@ -317,7 +478,7 @@ libres() { pedir "$1" '{"tipo":"ListarEventos"}' | numero_json asientos_libres; 
 
 # Muestra y ejecuta una petición al nodo `$1`, y deja la respuesta en $RESPUESTA.
 mostrar_pedido() {
-    cmd "echo '$2' | nc -q1 127.0.0.1 $1"
+    cmd "echo '$2'  # → 127.0.0.1:$1"
     RESPUESTA="$(pedir "$1" "$2")"
     echo "$RESPUESTA"
 }
@@ -346,8 +507,8 @@ correr_carga() {
 
 preparar() {
     titulo "PREPARACIÓN: servicios simulados y cluster de ${#IDS[@]} nodo(s)"
-    nota "Se levantan el procesador de pagos (con 80 ms de latencia), el servicio de mail y los"
-    nota "nodos backend. Cada nodo es un proceso independiente con su propio WAL en disco."
+    nota "Se abren tres ventanas de Terminal: Mock Pagos (80 ms), Mock Mail y Cliente Analytics"
+    nota "en vivo. Después se levantan los nodos backend (cada uno en su propio proceso con WAL)."
     mostrar_topologia
 
     if [ "$COMPILAR" -eq 1 ]; then
@@ -376,6 +537,7 @@ preparar() {
     mkdir -p "$DEMO/logs" "$DEMO/datos"
     iniciar_pagos
     iniciar_mail
+    echo "Ventanas abiertas: Mock Pagos (puerto $PUERTO_PAGOS) y Mock Mail (puerto $PUERTO_MAIL)."
     for id in "${IDS[@]}"; do iniciar_nodo "$id"; done
 
     iniciar_visor_peticiones
@@ -396,10 +558,8 @@ preparar() {
     done
     ok "cluster de ${#IDS[@]} nodo(s) levantado, líder en el puerto $lider (nodo $(nodo_del_puerto "$lider"))"
     if [ "$ANALYTICS_EN_LINEA" -eq 0 ]; then
-        echo
-        echo "${NEGRITA}Abrí AHORA otra terminal, en este directorio, con los analytics en vivo:${RESET}"
-        echo "${AMARILLO}  cargo run --release --bin cliente_analytics -- --config ${CONFIG#"$RAIZ"/}${RESET}"
-        nota "Se actualiza sola cada segundo y, si cae el líder, pasa al nuevo."
+        iniciar_analytics
+        nota "Ventana abierta: Cliente Analytics (se limpia y actualiza sola cada segundo, siguiendo al líder)."
     fi
 }
 
@@ -424,14 +584,17 @@ camino_feliz() {
     mostrar_pedido "$lider" '{"tipo":"SugerirAsientos","evento_id":1,"cantidad":3}'
     pausa
 
-    nota "Comprar: reserva, cobra en el procesador de pagos, confirma y manda el mail."
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1,2,3],"cliente_id":7,"email":"hincha@fiuba.ar"}'
+    nota "Comprar en evento 1 (Final de Sudamericana - Boca Juniors vs Atlético Mineiro):"
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1,2,3],"cliente_id":7,"email":"hincha@fi.uba.ar"}'
     TICKET="$(grep -o '"tickets_ids":\["[^"]*"' <<<"$RESPUESTA" | sed 's/.*\["//; s/"//')"
-    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada (ticket $TICKET)"; else mal "la compra no se confirmó"; fi
+    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada en evento 1 (ticket $TICKET)"; else mal "la compra en evento 1 no se confirmó"; fi
+    nota "Comprar en evento 2 (Primavera Sound Buenos Aires, con precio distinto):"
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":2,"asientos":[1,2],"cliente_id":9,"email":"festival@fi.uba.ar"}'
+    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada en evento 2"; else mal "la compra en evento 2 no se confirmó"; fi
     sleep 1
-    nota "El cobro quedó registrado en el procesador de pagos y el mail, en el servicio de mail:"
-    cmd "tail -n 1 target/demo/logs/pagos.jsonl"; tail -n 1 "$DEMO/logs/pagos.jsonl"
-    cmd "tail -n 1 target/demo/logs/mails.log"; tail -n 1 "$DEMO/logs/mails.log"
+    nota "Los cobros quedaron registrados en el procesador de pagos y los mails, en el servicio de mail:"
+    cmd "tail -n 2 target/demo/logs/pagos.jsonl"; tail -n 2 "$DEMO/logs/pagos.jsonl"
+    cmd "tail -n 2 target/demo/logs/mails.log"; tail -n 2 "$DEMO/logs/mails.log"
     pausa
 
     nota "Molinete: se presenta el ticket. La primera vez pasa; la segunda se deniega."
@@ -439,9 +602,10 @@ camino_feliz() {
     if grep -q '"permitido":true' <<<"$RESPUESTA"; then ok "primer ingreso permitido"; else mal "el primer ingreso no se permitió"; fi
     mostrar_pedido "$lider" "{\"tipo\":\"ValidarIngreso\",\"evento_id\":1,\"ticket_id\":\"$TICKET\",\"molinete_id\":2}"
     if grep -q '"permitido":false' <<<"$RESPUESTA"; then ok "segundo ingreso denegado"; else mal "el ticket entró dos veces"; fi
-    pausa
-
-    mostrar_analytics "Analytics: ventas e ingresos por evento, y contadores de cobros del nodo."
+    if [ "$ANALYTICS_EN_LINEA" -eq 1 ]; then
+        pausa
+        mostrar_analytics "Analytics: ventas e ingresos por evento, y contadores de cobros del nodo."
+    fi
     pausa
 }
 
@@ -497,6 +661,7 @@ fallas_externas() {
     lider="$(puerto_lider)"
 
     nota "El procesador de pagos rechaza todos los cobros: la compra falla y NO queda nada retenido."
+    nota "[MOCK PAGOS] Bajando mock_pagos y levantándolo con --forzar-rechazo..."
     detener pagos
     iniciar_pagos --forzar-rechazo
     sleep 1
@@ -504,23 +669,26 @@ fallas_externas() {
     mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[190],"cliente_id":9}'
     if grep -q '"exito":false' <<<"$RESPUESTA" && grep -q 'rechazado' <<<"$RESPUESTA"; then ok "pago rechazado: la compra no se confirma"; else mal "no se rechazó la compra"; fi
     if [ "$(libres "$lider")" = "$antes" ]; then ok "los asientos volvieron a estar libres ($antes libres)"; else mal "quedaron asientos retenidos"; fi
+    nota "[MOCK PAGOS] Restaurando mock_pagos en modo normal..."
     detener pagos
     iniciar_pagos
     sleep 1
     pausa
 
-    nota "El servicio de mail se cae: la compra se confirma igual (el mail es un efecto posterior)."
+    nota "[MOCK MAIL] Bajando mock_mail: la compra se confirma igual (el mail se encola y reintenta)."
     detener mail
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[191],"cliente_id":10,"email":"hincha@fiuba.ar"}'
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[191],"cliente_id":10,"email":"hincha@fi.uba.ar"}'
     if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada con el servicio de mail caído"; else mal "el mail caído rompió la compra"; fi
+    nota "[MOCK MAIL] Levantando mock_mail nuevamente (la cola entrega el mail pendiente)..."
     iniciar_mail
     pausa
 }
 
 lider_caido() {
-    titulo "6. SE CAE EL LÍDER"
-    nota "Se mata al líder con kill -9 (sin avisar, sin cerrar nada). Los otros nodos lo detectan por"
-    nota "heartbeat, hacen una elección Chang-Roberts en anillo y eligen un nuevo líder."
+    titulo "6. SE CAE EL LÍDER EN MEDIO DE UNA COMPRA (FAILOVER + HUÉRFANAS)"
+    nota "Se configura mock_pagos con 2 s de latencia, se lanza una compra (asientos [195, 196]) y se"
+    nota "mata al líder con kill -9 a mitad del cobro. Los seguidores detectan la caída, eligen nuevo"
+    nota "líder y este reconcilia la reserva huérfana consultando mock_pagos en modo solo_consulta."
     if [ "${#IDS[@]}" -lt 2 ]; then
         aviso "el cluster tiene un solo nodo: no hay otro que pueda ocupar el lugar del líder"
         return
@@ -533,19 +701,38 @@ lider_caido() {
     echo "Líder actual: nodo $nodo (puerto $lider), con $VENDIDAS_ANTES entradas vendidas."
     pausa
 
-    cmd "kill -9 ${PID[nodo$nodo]}   # el proceso del nodo $nodo"
-    kill -9 "${PID[nodo$nodo]}" 2>/dev/null
-    wait "${PID[nodo$nodo]}" 2>/dev/null
-    PID[nodo$nodo]=""
+    nota "[MOCK PAGOS] Reiniciando mock_pagos con --latencia-ms 2000 para interceptar la compra en vuelo..."
+    detener pagos
+    iniciar_pagos --latencia-ms 2000
+    sleep 1
+
+    nota "Disparando compra en vuelo de asientos [195, 196] al líder (nodo $nodo)..."
+    pedir "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[195,196],"cliente_id":50,"email":"failover@fi.uba.ar"}' >/dev/null 2>&1 &
+    local pid_compra=$!
+    sleep 0.5
+
+    cmd "kill -9 $(pid_get "nodo$nodo")   # el líder cae a mitad del cobro"
+    kill -9 "$(pid_get "nodo$nodo")" 2>/dev/null
+    wait "$(pid_get "nodo$nodo")" 2>/dev/null
+    pid_clear "nodo$nodo"
+    wait "$pid_compra" 2>/dev/null || true
+
     inicio=$(date +%s.%N)
     nuevo="$(esperar_lider 40)"
     if [ -z "$nuevo" ]; then
         mal "no se eligió un nuevo líder"
+        detener pagos
+        iniciar_pagos
         return
     fi
     segundos="$(echo "$(date +%s.%N) - $inicio" | bc)"
     printf 'Nuevo líder: nodo %s (puerto %s), elegido en %.1f s.\n' "$(nodo_del_puerto "$nuevo")" "$nuevo" "$segundos"
     ok "el cluster eligió un nuevo líder sin intervención (nodo $(nodo_del_puerto "$nuevo"))"
+    # Damos un instante a que finalice la barrera de promoción (sincronizar_con_pares + ResolutorHuerfanas).
+    sleep 1
+    detener pagos
+    iniciar_pagos
+
     local otro="" id
     for id in "${IDS[@]}"; do
         puerto="${PUERTO_CLIENTES[$id]}"
@@ -558,17 +745,19 @@ lider_caido() {
     fi
 
     mostrar_analytics "Analytics apuntando al nuevo líder:"
-    nota "¿El nuevo líder tiene las ventas del anterior?"
-    local ahora
+    nota "¿El nuevo líder conservó las ventas anteriores Y confirmó la compra en vuelo [195, 196]?"
+    local ahora esperado_con_huerfana
     ahora="$(vendidas "$nuevo")"
-    echo "Entradas vendidas vistas por el nuevo líder: $ahora (antes de la caída: $VENDIDAS_ANTES)."
-    if [ "$ahora" = "$VENDIDAS_ANTES" ]; then
-        ok "las ventas se conservaron tras el failover"
+    esperado_con_huerfana=$((VENDIDAS_ANTES + 2))
+    echo "Entradas vendidas vistas por el nuevo líder: $ahora (antes de la caída: $VENDIDAS_ANTES; +2 de la compra en vuelo = $esperado_con_huerfana)."
+    if [ "$ahora" = "$esperado_con_huerfana" ]; then
+        ok "failover completo: ventas conservadas y compra en vuelo confirmada automáticamente (solo_consulta)"
+    elif [ "$ahora" = "$VENDIDAS_ANTES" ]; then
+        ok "las ventas previas se conservaron tras el failover ($ahora)"
     else
-        aviso "LIMITACIÓN CONOCIDA: el nuevo líder no tiene las ventas del anterior ($ahora de $VENDIDAS_ANTES): falta replicar el WAL entre nodos"
-        nota "El WAL se escribe en disco en cada nodo, pero todavía no se copia a las réplicas. Por eso"
-        nota "no vendemos nada en este nodo: dejaría dos historias distintas del mismo evento."
+        aviso "ventas tras failover: $ahora (esperadas: $esperado_con_huerfana)"
     fi
+    VENDIDAS_ANTES="$ahora"
     pausa
 }
 

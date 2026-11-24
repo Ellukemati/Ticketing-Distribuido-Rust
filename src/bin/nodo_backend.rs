@@ -15,11 +15,9 @@ use tp_besteffort::compra::{
 };
 use tp_besteffort::concurrencia::MotorMutex;
 use tp_besteffort::constantes::{
-    EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
-    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO,
-    TIMEOUT_REPLICACION_MS_DEFAULT,
+    HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO, TIMEOUT_REPLICACION_MS_DEFAULT,
 };
-use tp_besteffort::dominio::{Evento, MotorReserva, PedidoId};
+use tp_besteffort::dominio::{MotorReserva, PedidoId};
 use tp_besteffort::persistencia::{
     GestorWal, LoggerBatch, MotorConWal, RegistroComprasBatch, ReplicadorWal, ResolutorHuerfanas,
 };
@@ -43,18 +41,6 @@ fn main() -> Result<(), String> {
     iniciar_cluster(&config, sesion, motor_wal, &descripcion)
 }
 
-/// Eventos que ofrece el nodo al arrancar.
-fn catalogo_eventos() -> Result<Vec<Evento>, String> {
-    let evento = Evento::nuevo(
-        EVENTO_DEFAULT_ID,
-        EVENTO_DEFAULT_NOMBRE,
-        EVENTO_DEFAULT_FILAS,
-        EVENTO_DEFAULT_ASIENTOS_POR_FILA,
-    )
-    .map_err(|error| error.to_string())?;
-    Ok(vec![evento])
-}
-
 /// Resultado de armar el motor del nodo al arrancar: motor, referencia WAL opcional,
 /// último pedido usado y descripción para consola.
 type MotorInicial = (
@@ -70,11 +56,12 @@ type SesionInicial = (SesionCliente, Option<Arc<MotorConWal>>, String);
 /// Arma el motor de reservas del nodo y devuelve también el `MotorConWal` (si está activo),
 /// el último pedido ya usado y una descripción del arranque.
 ///
-/// Con WAL (lo normal), el estado se recupera de `{dir_datos}/nodo_{id}/` y cada operación se
-/// escribe en disco (y se replica con quórum de mayoría si hay cluster) antes de confirmarse.
-/// Con `--sin-wal` el estado vive solo en memoria.
+/// La cartelera sale de `[cartelera]` / `[evento_N]` del archivo de configuración (o del
+/// evento default si esa sección no está). Con WAL (lo normal), el estado se recupera de
+/// `{dir_datos}/nodo_{id}/` y cada operación se escribe en disco (y se replica con quórum de
+/// mayoría si hay cluster) antes de confirmarse. Con `--sin-wal` el estado vive solo en memoria.
 fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
-    let eventos = catalogo_eventos()?;
+    let eventos = config.eventos.clone();
     let ttl_ms = config.ttl_reserva_segundos.saturating_mul(1_000);
     if !config.usar_wal {
         let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(eventos).con_ttl_ms(ttl_ms));
@@ -117,7 +104,14 @@ fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
 /// reportes impositivos.
 fn crear_sesion(config: &ConfigRed) -> Result<SesionInicial, String> {
     let (motor, motor_wal, ultimo_pedido, wal) = crear_motor(config)?;
-    let sesion = SesionCliente::nuevo(motor).con_ultimo_pedido(ultimo_pedido);
+    let precios_eventos = config
+        .eventos
+        .iter()
+        .map(|evento| (evento.id(), evento.precio_asiento()))
+        .collect();
+    let sesion = SesionCliente::nuevo(motor)
+        .con_precios_eventos(precios_eventos)
+        .con_ultimo_pedido(ultimo_pedido);
     let (sesion, cobros) = con_cobros(sesion, config);
     let (sesion, mails) = con_mails(sesion, config)?;
     let (sesion, batch) = con_batch(sesion, config)?;

@@ -21,4 +21,6 @@ pub struct ResumenEvento {
     pub vendidos: usize,
     /// Entradas vendidas que ya entraron al estadio por un molinete.
     pub ingresados: usize,
+    /// Precio unitario de cada asiento del evento.
+    pub precio_asiento: u64,
 }

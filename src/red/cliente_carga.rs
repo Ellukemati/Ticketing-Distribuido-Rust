@@ -1,14 +1,18 @@
 //! Cliente de carga: muchos clientes que actúan a la vez contra un nodo backend.
 
+use crate::constantes::{
+    EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, MAX_HILOS_CLIENTE_CARGA,
+};
 use crate::protocolo::{
     IngresoRequestJson, ReservarRequestJson, RespuestaServidor, SolicitudCliente,
 };
 use crate::red::escenario_carga::EscenarioCarga;
 use crate::red::pedido_al_lider::pedir_al_lider;
 use crate::red::resultado_carga::ResultadoCarga;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Dispara `clientes` clientes a la vez, cada uno en su hilo y con su propia conexión, y cuenta
 /// qué les respondió el sistema.
@@ -30,6 +34,10 @@ pub struct ClienteCarga {
     /// Primer asiento en [`EscenarioCarga::ComprasDistintas`]: el cliente `i` compra el
     /// asiento `asiento_inicial + i`.
     pub asiento_inicial: u32,
+    /// Cantidad de asientos del evento (1..=capacidad) para [`EscenarioCarga::ComprasAleatorias`].
+    pub capacidad: u32,
+    /// Semilla del generador de asientos aleatorios (0 = usar el reloj al ejecutar).
+    pub semilla: u64,
     /// Tiempo máximo que espera cada cliente cada paso de su pedido.
     pub timeout: Duration,
 }
@@ -39,8 +47,9 @@ impl ClienteCarga {
     ///
     /// Por defecto actúan sobre el evento 1: los asientos 1, 2 y 3 en
     /// [`EscenarioCarga::MismaEntrada`], el ticket `EV1-S1-P1` en
-    /// [`EscenarioCarga::TicketRepetido`] y desde el asiento 1 en
-    /// [`EscenarioCarga::ComprasDistintas`].
+    /// [`EscenarioCarga::TicketRepetido`], desde el asiento 1 en
+    /// [`EscenarioCarga::ComprasDistintas`] y con la capacidad del evento default en
+    /// [`EscenarioCarga::ComprasAleatorias`].
     pub fn nuevo(direccion: impl Into<String>, clientes: usize) -> Self {
         Self {
             direccion: direccion.into(),
@@ -49,6 +58,10 @@ impl ClienteCarga {
             asientos: vec![1, 2, 3],
             ticket_id: String::from("EV1-S1-P1"),
             asiento_inicial: 1,
+            capacidad: EVENTO_DEFAULT_FILAS
+                .saturating_mul(EVENTO_DEFAULT_ASIENTOS_POR_FILA)
+                .max(1),
+            semilla: 0,
             timeout: Duration::from_secs(30),
         }
     }
@@ -64,15 +77,31 @@ impl ClienteCarga {
         if escenario == EscenarioCarga::MismaEntrada && self.asientos.is_empty() {
             return Err(String::from("hay que indicar al menos un asiento"));
         }
+        if escenario == EscenarioCarga::ComprasAleatorias && self.capacidad == 0 {
+            return Err(String::from("capacidad debe ser al menos 1"));
+        }
 
-        // Usamos (Mutex<Option<bool>>, Condvar) en vez de Barrier para evitar deadlock si el SO
-        // rechaza crear algún hilo: en caso de error despertamos a los ya creados para que salgan.
+        let semilla = if self.semilla == 0 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(1)
+        } else {
+            self.semilla
+        };
+
+        // Pool acotado de hilos (hasta `MAX_HILOS_CLIENTE_CARGA`) sincronizados con
+        // `(Mutex<Option<bool>>, Condvar)`: despacha miles de clientes sin agotar `RLIMIT_NPROC`
+        // ni bloquear en `Barrier` si el SO rechaza crear un hilo.
+        let cantidad_hilos = self.clientes.min(MAX_HILOS_CLIENTE_CARGA);
         let compuerta = (Mutex::new(None::<bool>), Condvar::new());
+        let siguiente = AtomicUsize::new(0);
         type SalidaCliente = (Result<bool, String>, Duration);
         let salidas: Result<Vec<SalidaCliente>, String> = thread::scope(|s| {
-            let mut hilos = Vec::with_capacity(self.clientes);
-            for indice in 0..self.clientes {
+            let mut hilos = Vec::with_capacity(cantidad_hilos);
+            for numero_hilo in 0..cantidad_hilos {
                 let compuerta = &compuerta;
+                let siguiente = &siguiente;
                 let spawned = thread::Builder::new().spawn_scoped(s, move || {
                     let (lock, cvar) = compuerta;
                     let mut estado = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -82,11 +111,19 @@ impl ClienteCarga {
                     let ejecutar = *estado == Some(true);
                     drop(estado);
                     if !ejecutar {
-                        return (Err(String::from("ejecución cancelada")), Duration::ZERO);
+                        return Vec::new();
                     }
-                    let inicio = Instant::now();
-                    let resultado = self.un_cliente(escenario, indice);
-                    (resultado, inicio.elapsed())
+                    let mut locales = Vec::new();
+                    loop {
+                        let indice = siguiente.fetch_add(1, Ordering::Relaxed);
+                        if indice >= self.clientes {
+                            break;
+                        }
+                        let inicio = Instant::now();
+                        let resultado = self.un_cliente(escenario, indice, semilla);
+                        locales.push((resultado, inicio.elapsed()));
+                    }
+                    locales
                 });
                 match spawned {
                     Ok(hilo) => hilos.push(hilo),
@@ -98,7 +135,7 @@ impl ClienteCarga {
                             let _ = hilo.join();
                         }
                         return Err(format!(
-                            "No se pudo crear el hilo cliente #{indice}: {error}"
+                            "No se pudo crear el hilo worker #{numero_hilo} (probá con menos clientes): {error}"
                         ));
                     }
                 }
@@ -108,25 +145,42 @@ impl ClienteCarga {
             *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(true);
             cvar.notify_all();
 
-            Ok(hilos
-                .into_iter()
-                .map(|hilo| {
-                    hilo.join().unwrap_or_else(|_| {
-                        (
-                            Err(String::from("un cliente entró en pánico")),
-                            Duration::ZERO,
-                        )
-                    })
-                })
-                .collect())
+            let mut todas = Vec::with_capacity(self.clientes);
+            for hilo in hilos {
+                match hilo.join() {
+                    Ok(locales) => todas.extend(locales),
+                    Err(_) => todas.push((
+                        Err(String::from("un cliente entró en pánico")),
+                        Duration::ZERO,
+                    )),
+                }
+            }
+            Ok(todas)
         });
 
         Ok(self.resumir(escenario, &salidas?))
     }
 
+    /// Asiento en `1..=capacidad` elegido de forma pseudoaleatoria para el cliente `indice`.
+    fn asiento_aleatorio(&self, indice: usize, semilla: u64) -> u32 {
+        let capacidad = u64::from(self.capacidad.max(1));
+        let mut x = semilla
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(indice as u64 + 1);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        ((x % capacidad) as u32) + 1
+    }
+
     /// Lo que hace el cliente número `indice`: `Ok(true)` si lo logró, `Ok(false)` si el
     /// sistema lo rechazó y `Err` si no obtuvo una respuesta válida.
-    fn un_cliente(&self, escenario: EscenarioCarga, indice: usize) -> Result<bool, String> {
+    fn un_cliente(
+        &self,
+        escenario: EscenarioCarga,
+        indice: usize,
+        semilla: u64,
+    ) -> Result<bool, String> {
         let numero = u32::try_from(indice).map_err(|_| String::from("demasiados clientes"))? + 1;
         let solicitud = match escenario {
             EscenarioCarga::MismaEntrada => SolicitudCliente::ReservarAsientos(
@@ -139,16 +193,27 @@ impl ClienteCarga {
                     numero,
                 ))
             }
+            EscenarioCarga::ComprasAleatorias => {
+                let asiento = self.asiento_aleatorio(indice, semilla);
+                SolicitudCliente::ReservarAsientos(ReservarRequestJson::nuevo(
+                    self.evento_id,
+                    vec![asiento],
+                    numero,
+                ))
+            }
             EscenarioCarga::TicketRepetido => SolicitudCliente::ValidarIngreso(
                 IngresoRequestJson::nuevo(self.evento_id, self.ticket_id.clone(), numero),
             ),
         };
 
-        match pedir_al_lider(&self.direccion, self.timeout, &solicitud)?.0 {
-            RespuestaServidor::ResultadoReserva(respuesta) => Ok(respuesta.exito),
-            RespuestaServidor::ResultadoIngreso(respuesta) => Ok(respuesta.permitido),
-            RespuestaServidor::Error { mensaje } => Err(format!("el nodo respondió: {mensaje}")),
-            otra => Err(format!("respuesta inesperada: {otra:?}")),
+        match pedir_al_lider(&self.direccion, self.timeout, &solicitud) {
+            Ok((RespuestaServidor::ResultadoReserva(respuesta), _)) => Ok(respuesta.exito),
+            Ok((RespuestaServidor::ResultadoIngreso(respuesta), _)) => Ok(respuesta.permitido),
+            Ok((RespuestaServidor::Error { mensaje }, _)) => {
+                Err(format!("el nodo respondió: {mensaje}"))
+            }
+            Ok((otra, _)) => Err(format!("respuesta inesperada: {otra:?}")),
+            Err(error) => Err(error),
         }
     }
 
@@ -179,6 +244,11 @@ impl ClienteCarga {
                 .unwrap_or(Duration::ZERO)
         };
 
+        let tope_exitos = match escenario {
+            EscenarioCarga::ComprasAleatorias => Some(self.capacidad as usize),
+            _ => None,
+        };
+
         ResultadoCarga {
             escenario,
             clientes: self.clientes,
@@ -189,6 +259,7 @@ impl ClienteCarga {
             latencia_p50: en(0.5),
             latencia_p99: en(0.99),
             primer_error,
+            tope_exitos,
         }
     }
 }

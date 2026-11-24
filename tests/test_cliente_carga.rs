@@ -237,6 +237,7 @@ fn resultado_de(escenario: EscenarioCarga, exitosos: usize, errores: usize) -> R
         latencia_p50: Duration::from_millis(12),
         latencia_p99: Duration::from_millis(38),
         primer_error: None,
+        tope_exitos: None,
     }
 }
 
@@ -276,6 +277,7 @@ fn los_escenarios_se_interpretan_desde_la_linea_de_comandos() {
         EscenarioCarga::MismaEntrada,
         EscenarioCarga::TicketRepetido,
         EscenarioCarga::ComprasDistintas,
+        EscenarioCarga::ComprasAleatorias,
     ] {
         assert_eq!(
             EscenarioCarga::desde_texto(escenario.nombre()),
@@ -283,6 +285,25 @@ fn los_escenarios_se_interpretan_desde_la_linea_de_comandos() {
         );
     }
     assert!(EscenarioCarga::desde_texto("otro").is_err());
+}
+
+#[test]
+fn compras_aleatorias_no_vende_mas_que_la_capacidad() {
+    let direccion = servir(SesionCliente::nuevo(motor_mutex(2, 5)));
+    let capacidad = 10_u32;
+    let mut cliente = ClienteCarga::nuevo(direccion.to_string(), 40);
+    cliente.capacidad = capacidad;
+    cliente.semilla = 42;
+
+    let resultado = cliente
+        .ejecutar(EscenarioCarga::ComprasAleatorias)
+        .expect("prueba válida");
+
+    assert_eq!(resultado.tope_exitos, Some(capacidad as usize));
+    assert!(resultado.exitosos <= capacidad as usize, "{resultado:?}");
+    assert_eq!(resultado.errores, 0, "{resultado:?}");
+    assert!(resultado.consistente(), "{resultado:?}");
+    assert!(resultado.rechazados > 0, "{resultado:?}");
 }
 
 #[test]

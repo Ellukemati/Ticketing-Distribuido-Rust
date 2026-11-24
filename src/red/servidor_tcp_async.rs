@@ -51,12 +51,21 @@ impl ServidorTcpAsync {
     /// Acepta conexiones y crea una tarea Tokio por cada una, hasta que se llame a
     /// [`ServidorTcpAsync::detener`].
     ///
-    /// Los errores transitorios en `accept()` se registran sin tumbar el servidor. Las
-    /// conexiones ya aceptadas siguen atendiéndose en sus tareas hasta que el cliente las
-    /// cierre o venza su timeout.
+    /// Aplica contrapresión real: espera un cupo en el semáforo **antes** de llamar a
+    /// `accept()`, dejando que el kernel encole en el backlog TCP las conexiones excedentes
+    /// en lugar de descartarlas. Los errores transitorios en `accept()` se registran sin
+    /// tumbar el servidor.
     pub async fn servir(&self) -> io::Result<()> {
         let mut detencion = self.detencion.subscribe();
         loop {
+            let permiso = tokio::select! {
+                biased;
+                _ = detencion.wait_for(|detenido| *detenido) => return Ok(()),
+                adquirido = Arc::clone(&self.semaforo_conexiones).acquire_owned() => match adquirido {
+                    Ok(permiso) => permiso,
+                    Err(_) => return Ok(()),
+                },
+            };
             let aceptada = tokio::select! {
                 biased;
                 _ = detencion.wait_for(|detenido| *detenido) => return Ok(()),
@@ -65,16 +74,11 @@ impl ServidorTcpAsync {
             let (conexion, _) = match aceptada {
                 Ok(par) => par,
                 Err(error) => {
+                    drop(permiso);
                     eprintln!("[RED] Error transitorio en accept(): {error}");
                     sleep(Duration::from_millis(PAUSA_ERROR_ACCEPT_MS)).await;
                     continue;
                 }
-            };
-            let Ok(permiso) = Arc::clone(&self.semaforo_conexiones).try_acquire_owned() else {
-                eprintln!(
-                    "[RED] Límite de conexiones activas ({MAX_CONEXIONES_CLIENTES}) alcanzado"
-                );
-                continue;
             };
             let sesion = Arc::clone(&self.sesion);
             tokio::spawn(async move {

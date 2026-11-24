@@ -61,6 +61,9 @@ pub const PAUSA_ERROR_ACCEPT_MS: u64 = 50;
 /// Capacidad máxima de la cola acotada de comandos por hilo dueño en `MotorMpsc`.
 pub const CAPACIDAD_BUZON_EVENTO: usize = 4_096;
 
+/// Cantidad máxima de hilos simultáneos que crea `ClienteCarga` para despachar ráfagas grandes.
+pub const MAX_HILOS_CLIENTE_CARGA: usize = 256;
+
 // ============================================================================
 // Cluster: plano de control
 // ============================================================================
@@ -226,7 +229,7 @@ pub const ANCHO_SEPARADOR_CONSOLA: usize = 95;
 pub const EVENTO_DEFAULT_ID: u32 = 1;
 
 /// Nombre del evento inicial precargado en el mock.
-pub const EVENTO_DEFAULT_NOMBRE: &str = "Final de Campeonato - BestEffort Arena";
+pub const EVENTO_DEFAULT_NOMBRE: &str = "Final de Sudamericana - Boca Juniors vs Atlético Mineiro";
 
 /// Cantidad de filas por defecto en el estadio del mock de referencia.
 pub const EVENTO_DEFAULT_FILAS: u32 = 10;

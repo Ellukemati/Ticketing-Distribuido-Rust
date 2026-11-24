@@ -198,3 +198,95 @@ fn test_config_red_registra_el_batch_salvo_que_se_pida_lo_contrario() {
     assert!(normal.registrar_batch);
     assert!(!sin_batch.registrar_batch);
 }
+
+#[test]
+fn test_config_red_lee_varios_eventos_de_la_cartelera() {
+    let ruta = crear_configuracion(
+        r#"
+[nodo_backend]
+ttl_reserva_segundos = 60
+
+[cartelera]
+eventos = 1, 2
+
+[evento_1]
+nombre = Final
+filas = 10
+asientos_por_fila = 20
+
+[evento_2]
+nombre = Recital
+filas = 8
+asientos_por_fila = 15
+"#,
+    );
+
+    let config = ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect("Leer configuración");
+    fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
+
+    assert_eq!(config.eventos.len(), 2);
+    assert_eq!(config.eventos[0].id(), 1);
+    assert_eq!(config.eventos[0].nombre(), "Final");
+    assert_eq!(config.eventos[1].id(), 2);
+    assert_eq!(config.eventos[1].nombre(), "Recital");
+}
+
+#[test]
+fn test_config_red_sin_cartelera_usa_el_evento_default() {
+    let ruta = crear_configuracion(
+        r#"
+[nodo_backend]
+puerto_clientes = 8123
+"#,
+    );
+
+    let config = ConfigRed::desde_archivo_para_nodo(&ruta, 1).expect("Leer configuración");
+    fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
+    let defaults = ConfigRed::default();
+
+    assert_eq!(config.eventos.len(), 1);
+    assert_eq!(config.eventos[0].id(), defaults.eventos[0].id());
+    assert_eq!(config.eventos[0].nombre(), defaults.eventos[0].nombre());
+}
+
+#[test]
+fn test_config_red_rechaza_evento_sin_seccion_o_dimension_invalida() {
+    let sin_seccion = crear_configuracion(
+        r#"
+[nodo_backend]
+ttl_reserva_segundos = 60
+
+[cartelera]
+eventos = 1, 9
+
+[evento_1]
+nombre = Final
+filas = 10
+asientos_por_fila = 20
+"#,
+    );
+    let error_seccion =
+        ConfigRed::desde_archivo_para_nodo(&sin_seccion, 1).expect_err("Falta [evento_9]");
+    fs::remove_file(&sin_seccion).expect("Borrar archivo INI temporal");
+
+    let dimension_invalida = crear_configuracion(
+        r#"
+[nodo_backend]
+ttl_reserva_segundos = 60
+
+[cartelera]
+eventos = 1
+
+[evento_1]
+nombre = Final
+filas = 0
+asientos_por_fila = 20
+"#,
+    );
+    let error_dimension =
+        ConfigRed::desde_archivo_para_nodo(&dimension_invalida, 1).expect_err("filas = 0");
+    fs::remove_file(&dimension_invalida).expect("Borrar archivo INI temporal");
+
+    assert!(error_seccion.contains("Falta la sección [evento_9]"));
+    assert!(error_dimension.contains("Evento inválido en [evento_1]"));
+}

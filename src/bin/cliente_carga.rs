@@ -5,6 +5,7 @@
 //! cargo run --release --bin cliente_carga -- --escenario misma-entrada --clientes 100
 //! cargo run --release --bin cliente_carga -- --escenario ticket-repetido --clientes 50 --ticket EV1-S1-P1
 //! cargo run --release --bin cliente_carga -- --escenario compras-distintas --clientes 150
+//! cargo run --release --bin cliente_carga -- --escenario compras-aleatorias --clientes 40 --capacidad 10
 //! ```
 //!
 //! Termina con código 0 si el sistema se comportó de forma consistente, 1 si no (por ejemplo,
@@ -19,15 +20,18 @@ use tp_besteffort::red::{ClienteCarga, EscenarioCarga};
 /// Texto de ayuda.
 fn uso() -> String {
     String::from(
-        "Uso: cliente_carga --escenario misma-entrada|ticket-repetido|compras-distintas\n\
+        "Uso: cliente_carga --escenario misma-entrada|ticket-repetido|compras-distintas|compras-aleatorias\n\
          \x20      [--direccion HOST:PUERTO] [--clientes N] [--evento ID]\n\
-         \x20      [--asientos 1,2,3] [--ticket ID] [--asiento-inicial N] [--timeout-ms N]\n\
+         \x20      [--asientos 1,2,3] [--ticket ID] [--asiento-inicial N]\n\
+         \x20      [--capacidad N] [--semilla N] [--timeout-ms N]\n\
          \x20 --escenario       qué hacen a la vez todos los clientes (obligatorio)\n\
          \x20 --direccion       nodo al que se conectan (por defecto 127.0.0.1:8080)\n\
          \x20 --clientes        clientes simultáneos (por defecto 50)\n\
          \x20 --asientos        asientos que pelean en misma-entrada (por defecto 1,2,3)\n\
          \x20 --ticket          ticket que presentan en ticket-repetido (por defecto EV1-S1-P1)\n\
-         \x20 --asiento-inicial primer asiento de compras-distintas (por defecto 1)",
+         \x20 --asiento-inicial primer asiento de compras-distintas (por defecto 1)\n\
+         \x20 --capacidad       asientos del evento en compras-aleatorias (por defecto 200)\n\
+         \x20 --semilla         semilla del azar en compras-aleatorias (0 = reloj)",
     )
 }
 
@@ -69,6 +73,8 @@ fn desde_argumentos(args: &[String]) -> Result<(ClienteCarga, EscenarioCarga), S
             "--asiento-inicial" => {
                 cliente.asiento_inicial = numero(args, indice, "--asiento-inicial")?
             }
+            "--capacidad" => cliente.capacidad = numero(args, indice, "--capacidad")?,
+            "--semilla" => cliente.semilla = numero(args, indice, "--semilla")?,
             "--timeout-ms" => {
                 cliente.timeout = Duration::from_millis(numero(args, indice, "--timeout-ms")?)
             }
