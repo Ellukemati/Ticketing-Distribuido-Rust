@@ -55,6 +55,13 @@ pub enum ComandoEvento {
         /// Canal por el que se devuelve el resultado.
         respuesta: Sender<Result<(), ErrorReserva>>,
     },
+    /// Consulta sin consumir si un ticket existe y todavía no se usó.
+    PuedeIngresar {
+        /// Identificador del ticket a consultar.
+        ticket_id: String,
+        /// Canal por el que se devuelve si el ticket está habilitado para ingresar.
+        respuesta: Sender<bool>,
+    },
     /// Consume un ticket en el molinete si todavía no se usó.
     ValidarIngreso {
         /// Identificador del ticket a validar.

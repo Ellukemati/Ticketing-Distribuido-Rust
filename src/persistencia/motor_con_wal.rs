@@ -3,6 +3,7 @@
 use crate::dominio::{
     ErrorReserva, MotorReserva, PedidoId, ResultadoReserva, ResumenEvento, Sugerencia, Ticket,
 };
+use crate::persistencia::error_persistencia::ErrorPersistencia;
 use crate::persistencia::gestor_wal::GestorWal;
 use crate::persistencia::operacion_huerfana::OperacionHuerfana;
 use crate::persistencia::registro_wal_evento::RegistroWalEvento;
@@ -12,7 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-type ReservasEvento = HashMap<PedidoId, Vec<u32>>;
+type ReservasEvento = HashMap<PedidoId, (Vec<u32>, u64, u32, u64)>;
 
 /// Envuelve cualquier [`MotorReserva`] para persistir cada mutación en el Sharded WAL.
 ///
@@ -76,9 +77,53 @@ impl MotorConWal {
         for huerfana in huerfanas {
             let estado_ev = self.estado_de_evento(huerfana.evento_id)?;
             let mut activas = estado_ev.lock()?;
-            activas.insert(huerfana.pedido_id, huerfana.asientos.clone());
+            activas.insert(
+                huerfana.pedido_id,
+                (
+                    huerfana.asientos.clone(),
+                    huerfana.expira_ts,
+                    huerfana.cliente_id,
+                    huerfana.monto,
+                ),
+            );
         }
         Ok(())
+    }
+
+    /// Devuelve una instantánea de todas las reservas temporales actualmente en vuelo (tanto
+    /// locales como replicadas por `SyncWal`), útil para reconciliarlas tras un failover.
+    pub fn huerfanas_activas(&self) -> Vec<OperacionHuerfana> {
+        let pares: Vec<(u32, Arc<Mutex<ReservasEvento>>)> = {
+            let lectura = match self.eventos.read() {
+                Ok(guard) => guard,
+                Err(poison) => poison.into_inner(),
+            };
+            lectura
+                .iter()
+                .map(|(&evento_id, estado)| (evento_id, Arc::clone(estado)))
+                .collect()
+        };
+        let mut resultado = Vec::new();
+        for (evento_id, estado_ev) in pares {
+            let activas = match estado_ev.lock() {
+                Ok(guard) => guard,
+                Err(poison) => poison.into_inner(),
+            };
+            for (&pedido_id, (asientos, expira_ts, cliente_id, monto)) in activas.iter() {
+                resultado.push(OperacionHuerfana {
+                    evento_id,
+                    seq: 0,
+                    timestamp: 0,
+                    pedido_id,
+                    transaccion_id: Self::transaccion_id(evento_id, pedido_id),
+                    cliente_id: *cliente_id,
+                    monto: *monto,
+                    asientos: asientos.clone(),
+                    expira_ts: *expira_ts,
+                });
+            }
+        }
+        resultado
     }
 
     /// Devuelve una referencia al [`GestorWal`] subyacente.
@@ -96,55 +141,85 @@ impl MotorConWal {
         &self,
         registro: &RegistroWalEvento,
     ) -> Result<bool, ErrorReserva> {
-        let estado_ev = self.estado_de_evento(registro.evento_id)?;
-        let mut activas = estado_ev.lock()?;
+        self.aplicar_registro_replicado_wal(registro)
+            .map_err(|_| ErrorReserva::CanalCerrado)
+    }
 
-        let aplicado = self
-            .wal
-            .aplicar_replicado(registro)
-            .map_err(|_| ErrorReserva::CanalCerrado)?;
-        if !aplicado {
+    /// Igual que [`aplicar_registro_replicado`](Self::aplicar_registro_replicado), preservando el
+    /// [`ErrorPersistencia`] original (en particular [`ErrorPersistencia::SecuenciaInvalida`])
+    /// para que el nodo Follower pueda disparar catch-up reactivo ante un hueco de secuencia.
+    pub fn aplicar_registro_replicado_wal(
+        &self,
+        registro: &RegistroWalEvento,
+    ) -> Result<bool, ErrorPersistencia> {
+        let estado_ev = self
+            .estado_de_evento(registro.evento_id)
+            .map_err(|e| ErrorPersistencia::Recuperacion(e.to_string()))?;
+        let mut activas = estado_ev
+            .lock()
+            .map_err(|_| ErrorPersistencia::LockEnvenenado)?;
+
+        let Some(offset_previo) = self.wal.aplicar_replicado_con_offset(registro)? else {
             return Ok(false);
-        }
+        };
 
-        match &registro.tipo {
-            TipoOperacionWal::ReservaTemporal { asientos, .. } => {
-                let pedido = registro
-                    .pedido_id()
-                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
-                let resultado = self.motor.reservar_asientos(
-                    registro.evento_id,
+        let mut aplicar_ram = || -> Result<(), ErrorReserva> {
+            match &registro.tipo {
+                TipoOperacionWal::ReservaTemporal {
+                    cliente_id,
+                    monto,
                     asientos,
-                    pedido,
-                    registro.timestamp,
-                )?;
-                Self::purgar_desalojados(&mut activas, pedido, &resultado.asientos);
-                activas.insert(pedido, resultado.asientos);
+                    ..
+                } => {
+                    let pedido = registro
+                        .pedido_id()
+                        .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                    let resultado = self.motor.reservar_asientos(
+                        registro.evento_id,
+                        asientos,
+                        pedido,
+                        registro.timestamp,
+                    )?;
+                    Self::purgar_desalojados(&mut activas, pedido, &resultado.asientos);
+                    activas.insert(
+                        pedido,
+                        (resultado.asientos, resultado.vence, *cliente_id, *monto),
+                    );
+                }
+                TipoOperacionWal::VentaConfirmada { .. } => {
+                    let pedido = registro
+                        .pedido_id()
+                        .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                    let _ = self.motor.confirmar_reserva(registro.evento_id, pedido)?;
+                    activas.remove(&pedido);
+                }
+                TipoOperacionWal::ReservaCancelada { .. } => {
+                    let pedido = registro
+                        .pedido_id()
+                        .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                    self.motor.liberar_reserva(registro.evento_id, pedido)?;
+                    activas.remove(&pedido);
+                }
+                TipoOperacionWal::MolineteIngreso {
+                    ticket_id,
+                    molinete_id,
+                } => {
+                    let _ =
+                        self.motor
+                            .validar_ingreso(registro.evento_id, ticket_id, *molinete_id)?;
+                }
             }
-            TipoOperacionWal::VentaConfirmada { .. } => {
-                let pedido = registro
-                    .pedido_id()
-                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
-                let _ = self.motor.confirmar_reserva(registro.evento_id, pedido)?;
-                activas.remove(&pedido);
-            }
-            TipoOperacionWal::ReservaCancelada { .. } => {
-                let pedido = registro
-                    .pedido_id()
-                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
-                self.motor.liberar_reserva(registro.evento_id, pedido)?;
-                activas.remove(&pedido);
-            }
-            TipoOperacionWal::MolineteIngreso {
-                ticket_id,
-                molinete_id,
-            } => {
-                let _ = self
-                    .motor
-                    .validar_ingreso(registro.evento_id, ticket_id, *molinete_id)?;
-            }
-        }
+            Ok(())
+        };
 
+        if let Err(error) = aplicar_ram() {
+            let _ = self.wal.revertir_ultimo(
+                registro.evento_id,
+                offset_previo,
+                registro.seq.saturating_sub(1),
+            );
+            return Err(ErrorPersistencia::Recuperacion(error.to_string()));
+        }
         Ok(true)
     }
 
@@ -164,6 +239,9 @@ impl MotorConWal {
     }
 
     /// Persiste en el WAL local y, si hay replicador configurado, replica antes de confirmar.
+    ///
+    /// Si falla el quórum de replicación, trunca la entrada local no comprometida todavía bajo el
+    /// lock del evento para mantener coherentes RAM, WAL del Líder y Followers.
     fn persistir_y_replicar(
         &self,
         evento_id: u32,
@@ -171,12 +249,19 @@ impl MotorConWal {
         transaccion_id: String,
         tipo: TipoOperacionWal,
     ) -> Result<(), ()> {
-        let registro = self
+        let (registro, offset_previo) = self
             .wal
-            .registrar(evento_id, timestamp, transaccion_id, tipo)
+            .registrar_con_offset(evento_id, timestamp, transaccion_id, tipo)
             .map_err(|_| ())?;
         if let Some(replicador) = &self.replicador {
-            replicador.replicar(&registro).map_err(|_| ())?;
+            if replicador.replicar(&registro).is_err() {
+                let _ = self.wal.revertir_ultimo(
+                    evento_id,
+                    offset_previo,
+                    registro.seq.saturating_sub(1),
+                );
+                return Err(());
+            }
         }
         Ok(())
     }
@@ -187,7 +272,7 @@ impl MotorConWal {
         pedido_nuevo: PedidoId,
         asientos_nuevos: &[u32],
     ) {
-        activas.retain(|&ped, asientos_viejos| {
+        activas.retain(|&ped, (asientos_viejos, _, _, _)| {
             if ped == pedido_nuevo {
                 return true;
             }
@@ -253,8 +338,15 @@ impl MotorReserva for MotorConWal {
             .motor
             .reservar_asientos(evento_id, asientos, pedido, ahora)?;
 
-        // Reintento idempotente de una reserva ya persistida: no duplica línea en el WAL.
-        if ya_activa.as_deref() == Some(resultado.asientos.as_slice()) {
+        // Reintento idempotente de una reserva ya persistida: coincide tanto en asientos como en
+        // vencimiento. Si venció y renovó `vence`, sí debe persistirse y replicarse.
+        if ya_activa
+            .as_ref()
+            .is_some_and(|(prev_asientos, prev_vence, _, _)| {
+                prev_asientos.as_slice() == resultado.asientos.as_slice()
+                    && *prev_vence == resultado.vence
+            })
+        {
             return Ok(resultado);
         }
 
@@ -279,10 +371,19 @@ impl MotorReserva for MotorConWal {
         {
             // Se revierte todavía bajo el lock del evento: ningún otro hilo observó la reserva.
             let _ = self.motor.liberar_reserva(evento_id, pedido);
+            activas.remove(&pedido);
             return Err(ErrorReserva::PedidoInconsistente(pedido));
         }
 
-        activas.insert(pedido, resultado.asientos.clone());
+        activas.insert(
+            pedido,
+            (
+                resultado.asientos.clone(),
+                resultado.vence,
+                cliente_id,
+                monto,
+            ),
+        );
         Ok(resultado)
     }
 
@@ -294,7 +395,7 @@ impl MotorReserva for MotorConWal {
         let estado_ev = self.estado_de_evento(evento_id)?;
         let mut activas = estado_ev.lock()?;
 
-        if let Some(asientos) = activas.get(&pedido).cloned() {
+        if let Some((asientos, _, _, _)) = activas.get(&pedido).cloned() {
             // Verdadero Write-Ahead: la reserva está activa y bajo `activas` nadie pudo
             // liberarla ni desalojarla. Persistimos y replicamos ANTES de mutar a `Vendido`.
             let ticket_ids: Vec<String> = asientos
@@ -332,7 +433,7 @@ impl MotorReserva for MotorConWal {
         let estado_ev = self.estado_de_evento(evento_id)?;
         let mut activas = estado_ev.lock()?;
 
-        if let Some(asientos) = activas.get(&pedido).cloned() {
+        if let Some((asientos, _, _, _)) = activas.get(&pedido).cloned() {
             // Verdadero Write-Ahead: escribimos `ReservaCancelada` antes de liberar en RAM.
             let tipo = TipoOperacionWal::ReservaCancelada {
                 asientos,
@@ -361,6 +462,10 @@ impl MotorReserva for MotorConWal {
         self.motor.liberar_reserva(evento_id, pedido)
     }
 
+    fn puede_ingresar(&self, evento_id: u32, ticket_id: &str) -> Result<bool, ErrorReserva> {
+        self.motor.puede_ingresar(evento_id, ticket_id)
+    }
+
     fn validar_ingreso(
         &self,
         evento_id: u32,
@@ -370,22 +475,25 @@ impl MotorReserva for MotorConWal {
         let estado_ev = self.estado_de_evento(evento_id)?;
         let _activas = estado_ev.lock()?;
 
-        let permitido = self
-            .motor
-            .validar_ingreso(evento_id, ticket_id, molinete_id)?;
-        if permitido {
-            let tipo = TipoOperacionWal::MolineteIngreso {
-                ticket_id: ticket_id.to_owned(),
-                molinete_id,
-            };
-            let tx_id = format!("MOL-{evento_id}-{molinete_id}-{ticket_id}");
-            if self
-                .persistir_y_replicar(evento_id, Self::ahora_unix_ms(), tx_id, tipo)
-                .is_err()
-            {
-                return Err(ErrorReserva::CanalCerrado);
-            }
+        // Verdadero Write-Ahead: consultamos sin consumir bajo el lock del evento, escribimos y
+        // replicamos primero en el WAL, y recién cuando hay quórum consumimos el ticket en RAM.
+        if !self.motor.puede_ingresar(evento_id, ticket_id)? {
+            return Ok(false);
         }
-        Ok(permitido)
+
+        let tipo = TipoOperacionWal::MolineteIngreso {
+            ticket_id: ticket_id.to_owned(),
+            molinete_id,
+        };
+        let tx_id = format!("MOL-{evento_id}-{molinete_id}-{ticket_id}");
+        if self
+            .persistir_y_replicar(evento_id, Self::ahora_unix_ms(), tx_id, tipo)
+            .is_err()
+        {
+            return Err(ErrorReserva::CanalCerrado);
+        }
+
+        self.motor
+            .validar_ingreso(evento_id, ticket_id, molinete_id)
     }
 }

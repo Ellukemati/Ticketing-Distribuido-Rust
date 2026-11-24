@@ -25,6 +25,7 @@ use std::sync::Mutex;
 /// "mantener y esperar" ni espera circular.
 pub struct MotorMutex {
     eventos: HashMap<u32, Mutex<EstadoEvento>>,
+    ttl_reserva_ms: u64,
 }
 
 impl MotorMutex {
@@ -44,7 +45,16 @@ impl MotorMutex {
             .into_iter()
             .map(|estado| (estado.evento().id(), Mutex::new(estado)))
             .collect();
-        Self { eventos }
+        Self {
+            eventos,
+            ttl_reserva_ms: TTL_RESERVA_MS_DEFAULT,
+        }
+    }
+
+    /// Configura el TTL (en milisegundos) aplicado a las nuevas reservas temporales.
+    pub fn con_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.ttl_reserva_ms = ttl_ms;
+        self
     }
 
     /// Estado protegido del evento, o `EventoInexistente` si no está en el catálogo.
@@ -88,7 +98,7 @@ impl MotorReserva for MotorMutex {
     ) -> Result<ResultadoReserva, ErrorReserva> {
         self.estado(evento_id)?
             .lock()?
-            .reservar(pedido, asientos, ahora, TTL_RESERVA_MS_DEFAULT)
+            .reservar(pedido, asientos, ahora, self.ttl_reserva_ms)
     }
 
     fn confirmar_reserva(
@@ -101,6 +111,14 @@ impl MotorReserva for MotorMutex {
 
     fn liberar_reserva(&self, evento_id: u32, pedido: PedidoId) -> Result<(), ErrorReserva> {
         self.estado(evento_id)?.lock()?.liberar(pedido)
+    }
+
+    /// Consulta sin consumir si el ticket existe y está libre en `evento_id`.
+    fn puede_ingresar(&self, evento_id: u32, ticket_id: &str) -> Result<bool, ErrorReserva> {
+        match self.eventos.get(&evento_id) {
+            Some(estado) => Ok(estado.lock()?.puede_ingresar(ticket_id)),
+            None => Ok(false),
+        }
     }
 
     /// Un evento inexistente devuelve `Ok(false)`, igual que un ticket que no existe.

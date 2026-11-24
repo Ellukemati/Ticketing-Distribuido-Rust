@@ -1,14 +1,16 @@
 //! Servidor TCP para la simulación del despacho de correos electrónicos.
 
-use crate::constantes::HOST_LOCAL_ESCUCHA;
+use crate::constantes::{
+    HOST_LOCAL_ESCUCHA, MAX_BYTES_LINEA_SOLICITUD, TIMEOUT_CONEXION_MOCK_SEGUNDOS,
+};
 use crate::mocks::configuracion_mock_mail::ConfiguracionMockMail;
 use crate::protocolo::respuesta_mail_json::RespuestaMailJson;
 use crate::protocolo::solicitud_mail_json::SolicitudMailJson;
-use std::fs::{create_dir_all, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::{create_dir_all, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -29,8 +31,8 @@ pub struct ServidorMockMail {
     config: ConfiguracionMockMail,
     /// Solicitudes de mail recibidas hasta ahora, compartido por todas las conexiones.
     recibidas: Arc<Mutex<u64>>,
-    /// Lock exclusivo para serializar escrituras al archivo de log entre conexiones concurrentes.
-    lock_log: Arc<Mutex<()>>,
+    /// Archivo de log compartido y protegido por `Mutex` para reutilizar el descriptor.
+    archivo_log: Arc<Mutex<Option<File>>>,
 }
 
 impl ServidorMockMail {
@@ -39,7 +41,7 @@ impl ServidorMockMail {
         Self {
             config,
             recibidas: Arc::new(Mutex::new(0)),
-            lock_log: Arc::new(Mutex::new(())),
+            archivo_log: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -67,9 +69,11 @@ impl ServidorMockMail {
                 Ok(stream) => {
                     let config = self.config.clone();
                     let recibidas = Arc::clone(&self.recibidas);
-                    let lock_log = Arc::clone(&self.lock_log);
+                    let archivo_log = Arc::clone(&self.archivo_log);
                     thread::spawn(move || {
-                        if let Err(e) = Self::atender_cliente(stream, config, recibidas, lock_log) {
+                        if let Err(e) =
+                            Self::atender_cliente(stream, config, recibidas, archivo_log)
+                        {
                             eprintln!("[MOCK MAIL] Error atendiendo conexión: {}", e);
                         }
                     });
@@ -83,22 +87,37 @@ impl ServidorMockMail {
         Ok(())
     }
 
-    /// Atiende una conexión: lee una solicitud por línea y responde cada una.
+    /// Atiende una conexión: lee una solicitud acotada por línea y responde cada una.
     fn atender_cliente(
-        mut stream: TcpStream,
+        stream: TcpStream,
         config: ConfiguracionMockMail,
         recibidas: Arc<Mutex<u64>>,
-        lock_log: Arc<Mutex<()>>,
+        archivo_log: Arc<Mutex<Option<File>>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let timeout = Duration::from_secs(TIMEOUT_CONEXION_MOCK_SEGUNDOS);
         let _ = stream.set_nodelay(true);
-        let stream_clone = stream.try_clone()?;
-        let mut lector = BufReader::new(stream_clone);
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let mut lector = BufReader::new(stream);
         let mut linea = String::new();
+        let limite = u64::try_from(MAX_BYTES_LINEA_SOLICITUD)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
 
-        while lector.read_line(&mut linea)? > 0 {
+        loop {
+            linea.clear();
+            let leidos = lector.by_ref().take(limite).read_line(&mut linea)?;
+            if leidos == 0 {
+                break;
+            }
+            if leidos > MAX_BYTES_LINEA_SOLICITUD && !linea.ends_with('\n') {
+                let respuesta = RespuestaMailJson::fallido("Solicitud supera el tamaño máximo");
+                Self::responder(lector.get_mut(), &respuesta)?;
+                break;
+            }
+
             let linea_recibida = linea.trim();
             if linea_recibida.is_empty() {
-                linea.clear();
                 continue;
             }
 
@@ -111,8 +130,7 @@ impl ServidorMockMail {
                     );
                     let respuesta =
                         RespuestaMailJson::fallido(format!("Solicitud inválida: {err}"));
-                    Self::responder(&mut stream, &respuesta)?;
-                    linea.clear();
+                    Self::responder(lector.get_mut(), &respuesta)?;
                     continue;
                 }
             };
@@ -136,30 +154,20 @@ impl ServidorMockMail {
             );
 
             // El log se escribe antes de responder: quien recibe la respuesta ya puede leerlo.
-            Self::registrar_log(&config.ruta_log, &solicitud, estado, &lock_log);
+            Self::registrar_log(&config.ruta_log, &solicitud, estado, &archivo_log);
 
             let respuesta = if falla {
                 RespuestaMailJson::fallido(MENSAJE_FALLA_SIMULADA)
             } else {
                 RespuestaMailJson::exitoso()
             };
-            Self::responder(&mut stream, &respuesta)?;
-
-            linea.clear();
+            Self::responder(lector.get_mut(), &respuesta)?;
         }
 
         Ok(())
     }
 
     /// Cuenta una solicitud más y dice si, según la configuración, tiene que fallar.
-    ///
-    /// Protege el contador de solicitudes recibidas, que comparten todas las conexiones.
-    /// Incrementar y comparar ocurren bajo el mismo lock: si fueran dos pasos, dos
-    /// conexiones podrían leer el mismo valor y hacer fallar más (o menos) de
-    /// `fallar_primeros` solicitudes. El lock se suelta al volver, antes de dormir, escribir
-    /// en el log o escribir en el socket: nunca se sostiene junto con `lock_log`.
-    ///
-    /// Si el lock está envenenado el contador ya no es confiable y se responde con error.
     fn debe_fallar(config: &ConfiguracionMockMail, recibidas: &Mutex<u64>) -> bool {
         match recibidas.lock() {
             Ok(mut cantidad) => {
@@ -182,12 +190,12 @@ impl ServidorMockMail {
         Ok(())
     }
 
-    /// Agrega al log una línea con el mail y su estado (`ENVIADO` o `ERROR`) bajo `lock_log`.
+    /// Agrega al log una línea con el mail y su estado (`ENVIADO` o `ERROR`), reutilizando el `File`.
     fn registrar_log(
         ruta_log: &str,
         solicitud: &SolicitudMailJson,
         estado: &str,
-        lock_log: &Mutex<()>,
+        archivo_log: &Mutex<Option<File>>,
     ) {
         let linea = format!(
             "DESTINO: {} | EVENTO: {} | ASIENTOS: {:?} | TICKETS: {:?} | ESTADO: {}\n",
@@ -197,10 +205,15 @@ impl ServidorMockMail {
             solicitud.tickets_ids,
             estado
         );
-        if let Ok(_guard) = lock_log.lock() {
-            if let Ok(mut archivo) = OpenOptions::new().create(true).append(true).open(ruta_log) {
-                let _ = archivo.write_all(linea.as_bytes());
-                let _ = archivo.flush();
+        let mut guard = archivo_log.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            if let Ok(archivo) = OpenOptions::new().create(true).append(true).open(ruta_log) {
+                *guard = Some(archivo);
+            }
+        }
+        if let Some(archivo) = guard.as_mut() {
+            if archivo.write_all(linea.as_bytes()).is_err() || archivo.flush().is_err() {
+                *guard = None;
             }
         }
     }

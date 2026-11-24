@@ -148,6 +148,13 @@ impl MotorReserva for MotorReservaMock {
             .liberar(pedido)
     }
 
+    fn puede_ingresar(&self, evento_id: u32, ticket_id: &str) -> Result<bool, ErrorReserva> {
+        let tickets_emitidos = self.tickets_emitidos.read()?;
+        Ok(tickets_emitidos
+            .get(ticket_id)
+            .is_some_and(|ticket| ticket.evento_id == evento_id && !ticket.usado))
+    }
+
     fn validar_ingreso(
         &self,
         evento_id: u32,
