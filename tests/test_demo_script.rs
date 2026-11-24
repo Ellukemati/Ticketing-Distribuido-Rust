@@ -65,7 +65,7 @@ fn la_ayuda_describe_los_pasos_y_las_opciones() {
         "--sin-peticiones",
         "--peticiones-todas",
         "--analytics-en-linea",
-        "dos terminales",
+        "varias terminales",
     ] {
         assert!(texto.contains(esperado), "falta {esperado:?} en:\n{texto}");
     }

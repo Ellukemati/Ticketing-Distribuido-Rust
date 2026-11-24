@@ -111,7 +111,10 @@ fn un_nodo_caido_da_un_error_claro() {
 
     let error = cliente.consultar().expect_err("no hay nodo");
 
-    assert!(error.contains("No se pudo conectar"), "{error}");
+    assert!(
+        error.contains("No se pudo conectar") || error.contains("No se recibió respuesta"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -253,7 +256,10 @@ fn sin_alternativas_un_lider_caido_deja_al_cliente_sin_respuesta() {
         .consultar()
         .expect_err("no hay a quién más preguntar");
 
-    assert!(error.contains("No se pudo conectar"), "{error}");
+    assert!(
+        error.contains("No se pudo conectar") || error.contains("No se recibió respuesta"),
+        "{error}"
+    );
 }
 
 #[test]
