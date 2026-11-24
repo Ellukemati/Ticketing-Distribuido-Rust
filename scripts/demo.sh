@@ -270,7 +270,7 @@ iniciar_visor_peticiones() {
 limpiar_restos_anteriores() {
     local pids
     pkill -f "[t]ail -q -n 0 -F $DEMO" 2>/dev/null
-    pids="$(pgrep -f "$BIN/(nodo_backend|mock_pagos|mock_mail)" | grep -vx "$$" || true)"
+    pids="$(pgrep -f "$BIN/(nodo_backend|mock_pagos|mock_mail|cliente_analytics)" | grep -vx "$$" || true)"
     if [ -n "$pids" ]; then
         echo "Se apagan procesos que quedaron de una demo anterior: $(echo "$pids" | tr '\n' ' ')"
         # shellcheck disable=SC2086
@@ -343,6 +343,39 @@ iniciar_en_terminal() {
         fi
         pid="$(tr -d '[:space:]' <"$pidfile")"
         pid_set "$clave" "$pid"
+    elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && {
+        command -v gnome-terminal >/dev/null 2>&1 ||
+        command -v konsole >/dev/null 2>&1 ||
+        command -v xfce4-terminal >/dev/null 2>&1 ||
+        command -v kitty >/dev/null 2>&1 ||
+        command -v alacritty >/dev/null 2>&1 ||
+        command -v xterm >/dev/null 2>&1;
+    }; then
+        if command -v gnome-terminal >/dev/null 2>&1; then
+            gnome-terminal --title="$titulo" -- /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v konsole >/dev/null 2>&1; then
+            konsole --new-tab -p tabtitle="$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v xfce4-terminal >/dev/null 2>&1; then
+            xfce4-terminal --title="$titulo" -e "/bin/bash $launcher" >/dev/null 2>&1 &
+        elif command -v kitty >/dev/null 2>&1; then
+            kitty --title "$titulo" /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v alacritty >/dev/null 2>&1; then
+            alacritty --title "$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        else
+            xterm -T "$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        fi
+        while [ ! -s "$pidfile" ] && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ -s "$pidfile" ]; then
+            pid="$(tr -d '[:space:]' <"$pidfile")"
+            pid_set "$clave" "$pid"
+        else
+            "$@" >"$DEMO/logs/${clave}.out" 2>&1 &
+            pid_set "$clave" $!
+            nota "$titulo corre en segundo plano; log en target/demo/logs/${clave}.out"
+        fi
     else
         "$@" >"$DEMO/logs/${clave}.out" 2>&1 &
         pid_set "$clave" $!
@@ -352,16 +385,29 @@ iniciar_en_terminal() {
 
 iniciar_pagos() {
     local titulo="Mock Pagos"
+    local latencia="80"
     case " $* " in
         *" --forzar-rechazo "*) titulo="Mock Pagos (rechazo forzado)" ;;
+        *" --latencia-ms "*) titulo="Mock Pagos (latencia extendida)" ; latencia="" ;;
     esac
-    iniciar_en_terminal pagos "$titulo" \
-        "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms 80 --log "$DEMO/logs/pagos.jsonl" "$@"
+    if [ -n "$latencia" ]; then
+        iniciar_en_terminal pagos "$titulo" \
+            "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms "$latencia" --log "$DEMO/logs/pagos.jsonl" "$@"
+    else
+        iniciar_en_terminal pagos "$titulo" \
+            "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --log "$DEMO/logs/pagos.jsonl" "$@"
+    fi
 }
 
 iniciar_mail() {
     iniciar_en_terminal mail "Mock Mail" \
         "$BIN/mock_mail" --puerto "$PUERTO_MAIL" --log "$DEMO/logs/mails.log"
+}
+
+iniciar_analytics() {
+    local config_rel="${CONFIG#"$RAIZ"/}"
+    iniciar_en_terminal analytics "Cliente Analytics" \
+        "$BIN/cliente_analytics" --config "$config_rel" --limpiar
 }
 
 # Apaga el proceso registrado para `$1`. Puede no ser hijo de este script (otra terminal).
@@ -512,10 +558,8 @@ preparar() {
     done
     ok "cluster de ${#IDS[@]} nodo(s) levantado, líder en el puerto $lider (nodo $(nodo_del_puerto "$lider"))"
     if [ "$ANALYTICS_EN_LINEA" -eq 0 ]; then
-        echo
-        echo "${NEGRITA}Abrí AHORA otra terminal, en este directorio, con los analytics en vivo:${RESET}"
-        echo "${AMARILLO}  cargo run --release --bin cliente_analytics -- --config ${CONFIG#"$RAIZ"/}${RESET}"
-        nota "Se actualiza sola cada segundo y, si cae el líder, pasa al nuevo."
+        iniciar_analytics
+        nota "Ventana abierta: Cliente Analytics (se limpia y actualiza sola cada segundo, siguiendo al líder)."
     fi
 }
 
@@ -613,6 +657,7 @@ fallas_externas() {
     lider="$(puerto_lider)"
 
     nota "El procesador de pagos rechaza todos los cobros: la compra falla y NO queda nada retenido."
+    nota "[MOCK PAGOS] Bajando mock_pagos y levantándolo con --forzar-rechazo..."
     detener pagos
     iniciar_pagos --forzar-rechazo
     sleep 1
@@ -620,23 +665,26 @@ fallas_externas() {
     mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[190],"cliente_id":9}'
     if grep -q '"exito":false' <<<"$RESPUESTA" && grep -q 'rechazado' <<<"$RESPUESTA"; then ok "pago rechazado: la compra no se confirma"; else mal "no se rechazó la compra"; fi
     if [ "$(libres "$lider")" = "$antes" ]; then ok "los asientos volvieron a estar libres ($antes libres)"; else mal "quedaron asientos retenidos"; fi
+    nota "[MOCK PAGOS] Restaurando mock_pagos en modo normal..."
     detener pagos
     iniciar_pagos
     sleep 1
     pausa
 
-    nota "El servicio de mail se cae: la compra se confirma igual (el mail es un efecto posterior)."
+    nota "[MOCK MAIL] Bajando mock_mail: la compra se confirma igual (el mail se encola y reintenta)."
     detener mail
     mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[191],"cliente_id":10,"email":"hincha@fiuba.ar"}'
     if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada con el servicio de mail caído"; else mal "el mail caído rompió la compra"; fi
+    nota "[MOCK MAIL] Levantando mock_mail nuevamente (la cola entrega el mail pendiente)..."
     iniciar_mail
     pausa
 }
 
 lider_caido() {
-    titulo "6. SE CAE EL LÍDER"
-    nota "Se mata al líder con kill -9 (sin avisar, sin cerrar nada). Los otros nodos lo detectan por"
-    nota "heartbeat, hacen una elección Chang-Roberts en anillo y eligen un nuevo líder."
+    titulo "6. SE CAE EL LÍDER EN MEDIO DE UNA COMPRA (FAILOVER + HUÉRFANAS)"
+    nota "Se configura mock_pagos con 2 s de latencia, se lanza una compra (asientos [195, 196]) y se"
+    nota "mata al líder con kill -9 a mitad del cobro. Los seguidores detectan la caída, eligen nuevo"
+    nota "líder y este reconcilia la reserva huérfana consultando mock_pagos en modo solo_consulta."
     if [ "${#IDS[@]}" -lt 2 ]; then
         aviso "el cluster tiene un solo nodo: no hay otro que pueda ocupar el lugar del líder"
         return
@@ -649,19 +697,38 @@ lider_caido() {
     echo "Líder actual: nodo $nodo (puerto $lider), con $VENDIDAS_ANTES entradas vendidas."
     pausa
 
-    cmd "kill -9 $(pid_get "nodo$nodo")   # el proceso del nodo $nodo"
+    nota "[MOCK PAGOS] Reiniciando mock_pagos con --latencia-ms 2000 para interceptar la compra en vuelo..."
+    detener pagos
+    iniciar_pagos --latencia-ms 2000
+    sleep 1
+
+    nota "Disparando compra en vuelo de asientos [195, 196] al líder (nodo $nodo)..."
+    pedir "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[195,196],"cliente_id":50,"email":"failover@fiuba.ar"}' >/dev/null 2>&1 &
+    local pid_compra=$!
+    sleep 0.5
+
+    cmd "kill -9 $(pid_get "nodo$nodo")   # el líder cae a mitad del cobro"
     kill -9 "$(pid_get "nodo$nodo")" 2>/dev/null
     wait "$(pid_get "nodo$nodo")" 2>/dev/null
     pid_clear "nodo$nodo"
+    wait "$pid_compra" 2>/dev/null || true
+
     inicio=$(date +%s.%N)
     nuevo="$(esperar_lider 40)"
     if [ -z "$nuevo" ]; then
         mal "no se eligió un nuevo líder"
+        detener pagos
+        iniciar_pagos
         return
     fi
     segundos="$(echo "$(date +%s.%N) - $inicio" | bc)"
     printf 'Nuevo líder: nodo %s (puerto %s), elegido en %.1f s.\n' "$(nodo_del_puerto "$nuevo")" "$nuevo" "$segundos"
     ok "el cluster eligió un nuevo líder sin intervención (nodo $(nodo_del_puerto "$nuevo"))"
+    # Damos un instante a que finalice la barrera de promoción (sincronizar_con_pares + ResolutorHuerfanas).
+    sleep 1
+    detener pagos
+    iniciar_pagos
+
     local otro="" id
     for id in "${IDS[@]}"; do
         puerto="${PUERTO_CLIENTES[$id]}"
@@ -674,17 +741,19 @@ lider_caido() {
     fi
 
     mostrar_analytics "Analytics apuntando al nuevo líder:"
-    nota "¿El nuevo líder tiene las ventas del anterior?"
-    local ahora
+    nota "¿El nuevo líder conservó las ventas anteriores Y confirmó la compra en vuelo [195, 196]?"
+    local ahora esperado_con_huerfana
     ahora="$(vendidas "$nuevo")"
-    echo "Entradas vendidas vistas por el nuevo líder: $ahora (antes de la caída: $VENDIDAS_ANTES)."
-    if [ "$ahora" = "$VENDIDAS_ANTES" ]; then
-        ok "las ventas se conservaron tras el failover"
+    esperado_con_huerfana=$((VENDIDAS_ANTES + 2))
+    echo "Entradas vendidas vistas por el nuevo líder: $ahora (antes de la caída: $VENDIDAS_ANTES; +2 de la compra en vuelo = $esperado_con_huerfana)."
+    if [ "$ahora" = "$esperado_con_huerfana" ]; then
+        ok "failover completo: ventas conservadas y compra en vuelo confirmada automáticamente (solo_consulta)"
+    elif [ "$ahora" = "$VENDIDAS_ANTES" ]; then
+        ok "las ventas previas se conservaron tras el failover ($ahora)"
     else
-        aviso "LIMITACIÓN CONOCIDA: el nuevo líder no tiene las ventas del anterior ($ahora de $VENDIDAS_ANTES): falta replicar el WAL entre nodos"
-        nota "El WAL se escribe en disco en cada nodo, pero todavía no se copia a las réplicas. Por eso"
-        nota "no vendemos nada en este nodo: dejaría dos historias distintas del mismo evento."
+        aviso "ventas tras failover: $ahora (esperadas: $esperado_con_huerfana)"
     fi
+    VENDIDAS_ANTES="$ahora"
     pausa
 }
 

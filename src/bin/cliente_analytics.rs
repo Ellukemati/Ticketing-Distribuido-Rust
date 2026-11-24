@@ -9,6 +9,7 @@
 //! ```
 
 use std::env;
+use std::io::{self, Write};
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -27,6 +28,7 @@ struct Opciones {
     direcciones: Vec<String>,
     intervalo: Duration,
     una_vez: bool,
+    limpiar: bool,
 }
 
 impl Opciones {
@@ -36,6 +38,7 @@ impl Opciones {
             direcciones: Vec::new(),
             intervalo: Duration::from_millis(INTERVALO_MS_DEFAULT),
             una_vez: false,
+            limpiar: false,
         };
         let mut indice = 1;
         while indice < args.len() {
@@ -68,6 +71,10 @@ impl Opciones {
                 }
                 "--una-vez" => {
                     opciones.una_vez = true;
+                    indice += 1;
+                }
+                "--limpiar" => {
+                    opciones.limpiar = true;
                     indice += 1;
                 }
                 "--ayuda" | "-h" => return Err(uso()),
@@ -111,7 +118,8 @@ fn uso() -> String {
          \x20 --direccion     nodo(s) a consultar, separados por coma (por defecto 127.0.0.1:8080)\n\
          \x20                 si uno no responde, prueba con los demás y sigue al líder\n\
          \x20 --intervalo-ms  milisegundos entre consultas (por defecto 1000)\n\
-         \x20 --una-vez       consulta una sola vez y termina",
+         \x20 --una-vez       consulta una sola vez y termina\n\
+         \x20 --limpiar       limpia la pantalla antes de cada actualización (modo tablero)",
     )
 }
 
@@ -148,6 +156,10 @@ fn main() -> ExitCode {
     loop {
         match cliente.consultar() {
             Ok(analytics) => {
+                if opciones.limpiar && !opciones.una_vez {
+                    print!("\x1b[2J\x1b[H");
+                    let _ = io::stdout().flush();
+                }
                 println!(
                     "=== Analytics {} UTC | nodo {} ===",
                     hora_utc(),
@@ -161,7 +173,13 @@ fn main() -> ExitCode {
             }
             // En modo continuo un nodo caído o reiniciándose no corta la terminal: se avisa
             // y se vuelve a intentar en la próxima vuelta.
-            Err(error) => eprintln!("[{} UTC] {error}", hora_utc()),
+            Err(error) => {
+                if opciones.limpiar {
+                    print!("\x1b[2J\x1b[H");
+                    let _ = io::stdout().flush();
+                }
+                eprintln!("[{} UTC] {error}", hora_utc());
+            }
         }
         if opciones.una_vez {
             return ExitCode::SUCCESS;

@@ -370,6 +370,39 @@ iniciar_en_terminal() {
         fi
         pid="$(tr -d '[:space:]' <"$pidfile")"
         pid_set "$clave" "$pid"
+    elif [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] && {
+        command -v gnome-terminal >/dev/null 2>&1 ||
+        command -v konsole >/dev/null 2>&1 ||
+        command -v xfce4-terminal >/dev/null 2>&1 ||
+        command -v kitty >/dev/null 2>&1 ||
+        command -v alacritty >/dev/null 2>&1 ||
+        command -v xterm >/dev/null 2>&1;
+    }; then
+        if command -v gnome-terminal >/dev/null 2>&1; then
+            gnome-terminal --title="$titulo" -- /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v konsole >/dev/null 2>&1; then
+            konsole --new-tab -p tabtitle="$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v xfce4-terminal >/dev/null 2>&1; then
+            xfce4-terminal --title="$titulo" -e "/bin/bash $launcher" >/dev/null 2>&1 &
+        elif command -v kitty >/dev/null 2>&1; then
+            kitty --title "$titulo" /bin/bash "$launcher" >/dev/null 2>&1 &
+        elif command -v alacritty >/dev/null 2>&1; then
+            alacritty --title "$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        else
+            xterm -T "$titulo" -e /bin/bash "$launcher" >/dev/null 2>&1 &
+        fi
+        while [ ! -s "$pidfile" ] && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ -s "$pidfile" ]; then
+            pid="$(tr -d '[:space:]' <"$pidfile")"
+            pid_set "$clave" "$pid"
+        else
+            "$@" >"$DEMO/logs/${clave}.out" 2>&1 &
+            pid_set "$clave" $!
+            nota "$titulo corre en segundo plano; log en target/demo_multiples_eventos/logs/${clave}.out"
+        fi
     else
         "$@" >"$DEMO/logs/${clave}.out" 2>&1 &
         pid_set "$clave" $!
@@ -390,7 +423,7 @@ iniciar_mail() {
 iniciar_analytics() {
     local config_rel="${CONFIG#"$RAIZ"/}"
     iniciar_en_terminal analytics "Cliente Analytics" \
-        "$BIN/cliente_analytics" --config "$config_rel"
+        "$BIN/cliente_analytics" --config "$config_rel" --limpiar
 }
 
 pedir() {
