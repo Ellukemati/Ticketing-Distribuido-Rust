@@ -45,6 +45,9 @@
 
 set -u
 
+# Eleva el límite de file descriptors en entornos con tope bajo (p. ej. macOS, 256 por defecto).
+ulimit -n 4096 2>/dev/null || true
+
 RAIZ="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$RAIZ/target/release"
 DEMO="$RAIZ/target/demo"
