@@ -67,6 +67,38 @@ fn test_mock_pagos_flujo_determinista_e_idempotencia() {
     assert_eq!(resp_reintento.transaccion_id, "TX-1001");
     assert_eq!(resp_reintento.estado, EstadoPago::Aprobado);
     assert!(resp_reintento.fue_reintento_idempotente);
+
+    // 3. Consulta de solo lectura sobre transacción inexistente: devuelve Rechazado sin cobrar ni cachear.
+    let req_consulta_nueva = SolicitudPagoJson::consulta(
+        "TX-INEXISTENTE",
+        CLIENTE_TEST_ID,
+        EVENTO_TEST_ID,
+        MONTO_TEST_PAGO,
+    );
+    let mut consulta_str = serde_json::to_string(&req_consulta_nueva).unwrap();
+    consulta_str.push('\n');
+    stream_writer.write_all(consulta_str.as_bytes()).unwrap();
+    resp_str.clear();
+    reader.read_line(&mut resp_str).unwrap();
+    let resp_consulta: RespuestaPagoJson = serde_json::from_str(resp_str.trim()).unwrap();
+    assert_eq!(resp_consulta.estado, EstadoPago::Rechazado);
+    assert!(!resp_consulta.fue_reintento_idempotente);
+
+    // Como la consulta no cacheó nada, un cobro real posterior con el mismo ID se aprueba normalmente.
+    let req_real_luego = SolicitudPagoJson::nuevo(
+        "TX-INEXISTENTE",
+        CLIENTE_TEST_ID,
+        EVENTO_TEST_ID,
+        MONTO_TEST_PAGO,
+    );
+    let mut real_str = serde_json::to_string(&req_real_luego).unwrap();
+    real_str.push('\n');
+    stream_writer.write_all(real_str.as_bytes()).unwrap();
+    resp_str.clear();
+    reader.read_line(&mut resp_str).unwrap();
+    let resp_real: RespuestaPagoJson = serde_json::from_str(resp_str.trim()).unwrap();
+    assert_eq!(resp_real.estado, EstadoPago::Aprobado);
+    assert!(!resp_real.fue_reintento_idempotente);
 }
 
 #[test]

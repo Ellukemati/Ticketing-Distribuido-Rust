@@ -1,16 +1,17 @@
 //! Tests de integración de replicación WAL con quórum de mayoría y catch-up entre nodos TCP.
 
 use std::fs;
+use std::net::TcpListener;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tp_besteffort::cluster::{
     AplicadorWal, NodoPar, ReplicadorCluster, ServidorControl, SincronizadorWal,
 };
 use tp_besteffort::dominio::{Evento, PedidoId};
-use tp_besteffort::persistencia::{GestorWal, ReplicadorWal};
+use tp_besteffort::persistencia::{GestorWal, RegistroWalEvento, ReplicadorWal, TipoOperacionWal};
 use tp_besteffort::red::{AplicadorWalNodo, MotorRecuperado};
 
 static CONTADOR_CLUSTER_TEST: AtomicU64 = AtomicU64::new(0);
@@ -138,9 +139,12 @@ fn replicacion_sin_quorum_aborta_y_revierte_reserva_en_ram() {
         .reservar_asientos(1, &[1, 2], 1, 10_000)
         .is_err());
 
-    // Al revertirse la reserva en RAM, los 4 asientos deben seguir libres
+    // Al revertirse la reserva en RAM y truncar el WAL local, los 4 asientos siguen libres
+    // y el WAL del Líder queda en seq = 0 (coherente con RAM y Followers).
     let resumen = rec_lider.motor.listar_eventos(10_000).expect("listar");
     assert_eq!(resumen[0].libres, 4);
+    assert_eq!(rec_lider.motor_wal.wal().ultimo_seq(1).unwrap(), 0);
+    assert!(rec_lider.motor_wal.wal().leer_evento(1).unwrap().is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -259,6 +263,148 @@ fn nuevo_lider_absorbe_diferencias_multi_evento_de_sus_pares() {
     let resumen = rec_lider.motor.listar_eventos(11_000).unwrap();
     assert_eq!(resumen[0].vendidos, 1);
     assert_eq!(resumen[1].vendidos, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Verifica que `ReplicadorCluster::replicar` retorna apenas alcanza el quórum requerido
+/// sin quedar bloqueado esperando el timeout de un Follower lento o colgado.
+#[test]
+fn replicador_retorna_al_alcanzar_quorum_sin_esperar_par_lento() {
+    let dir = dir_temporal("quorum_rapido");
+    let (par_rapido, _, _, _) = levantar_follower(&dir, 2);
+
+    // Par 3 acepta conexiones pero nunca responde (simula nodo colgado).
+    let listener_colgado = TcpListener::bind("127.0.0.1:0").expect("bind colgado");
+    let puerto_colgado = listener_colgado.local_addr().unwrap().port();
+    thread::spawn(move || {
+        if let Ok((_stream, _)) = listener_colgado.accept() {
+            thread::sleep(Duration::from_secs(3));
+        }
+    });
+
+    let nodos = vec![
+        NodoPar::nuevo(1, "127.0.0.1", 0, 0),
+        par_rapido,
+        NodoPar::nuevo(3, "127.0.0.1", 0, puerto_colgado),
+    ];
+    let replicador =
+        ReplicadorCluster::desde_nodos(1, &nodos).con_timeout(Duration::from_millis(2_000));
+    let reg = RegistroWalEvento::nuevo(
+        1,
+        1,
+        10_000,
+        "TX-1-P1",
+        TipoOperacionWal::ReservaTemporal {
+            cliente_id: 7,
+            monto: 1000,
+            asientos: vec![1],
+            expira_ts: 20_000,
+        },
+    );
+
+    let inicio = Instant::now();
+    replicador
+        .replicar(&reg)
+        .expect("debe alcanzar quórum con el par rápido");
+    assert!(
+        inicio.elapsed() < Duration::from_millis(500),
+        "esperó al par colgado: {:?}",
+        inicio.elapsed()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Verifica que un `SyncWal` con hueco de secuencia (`seq = 2` estando en `seq = 0`) es rechazado
+/// y dispara el callback de catch-up reactivo en `AplicadorWalNodo`.
+#[test]
+fn gap_en_sync_wal_dispara_catchup_reactivo() {
+    let dir = dir_temporal("gap_reactivo");
+    let wal = Arc::new(GestorWal::para_nodo(&dir, 2).expect("wal"));
+    let eventos = vec![Evento::nuevo(1, "Final", 1, 4).unwrap()];
+    let rec = MotorRecuperado::desde_wal(wal, eventos).expect("motor");
+    let contador = Arc::new(Mutex::new(0));
+    let disparado = Arc::new(AtomicBool::new(false));
+    let disparado_clon = Arc::clone(&disparado);
+
+    let aplicador = AplicadorWalNodo::nuevo(Arc::clone(&rec.motor_wal), contador)
+        .con_disparador_gap(Arc::new(move || {
+            disparado_clon.store(true, Ordering::Release);
+        }));
+
+    let reg_con_gap = RegistroWalEvento::nuevo(
+        1,
+        2,
+        10_000,
+        "TX-1-P1",
+        TipoOperacionWal::ReservaTemporal {
+            cliente_id: 1,
+            monto: 1000,
+            asientos: vec![1],
+            expira_ts: 20_000,
+        },
+    );
+
+    assert!(aplicador.aplicar_sync(&reg_con_gap).is_err());
+    assert!(disparado.load(Ordering::Acquire));
+    assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 0);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Verifica el Write-Ahead real en `validar_ingreso`: si falla el quórum al validar un ticket,
+/// el ticket NO se consume en RAM y el WAL local se trunca sin dejar un ingreso fantasma.
+#[test]
+fn validar_ingreso_sin_quorum_no_consume_ticket_en_ram_ni_wal() {
+    struct ReplicadorConInterruptor(Arc<AtomicBool>);
+    impl ReplicadorWal for ReplicadorConInterruptor {
+        fn replicar(
+            &self,
+            _registro: &RegistroWalEvento,
+        ) -> Result<(), tp_besteffort::persistencia::ErrorPersistencia> {
+            if self.0.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(
+                    tp_besteffort::persistencia::ErrorPersistencia::Recuperacion(String::from(
+                        "sin quórum",
+                    )),
+                )
+            }
+        }
+    }
+
+    let dir = dir_temporal("ingreso_wal_rollback");
+    let interruptor = Arc::new(AtomicBool::new(true));
+    let wal = Arc::new(GestorWal::para_nodo(&dir, 1).expect("wal"));
+    let eventos = vec![Evento::nuevo(1, "Final", 1, 4).unwrap()];
+    let rec = MotorRecuperado::desde_wal_con_replicador(
+        wal,
+        eventos,
+        Some(Arc::new(ReplicadorConInterruptor(Arc::clone(&interruptor)))),
+    )
+    .expect("motor");
+
+    rec.motor.reservar_asientos(1, &[1], 1, 10_000).unwrap();
+    let tickets = rec.motor.confirmar_reserva(1, 1).unwrap();
+    assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 2);
+
+    // Cortamos el quórum antes de validar el ingreso.
+    interruptor.store(false, Ordering::Release);
+    assert!(rec
+        .motor
+        .validar_ingreso(1, &tickets[0].ticket_id, 1)
+        .is_err());
+
+    // El WAL sigue en seq = 2 y el ticket sigue disponible en RAM.
+    assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 2);
+    interruptor.store(true, Ordering::Release);
+    assert!(rec
+        .motor
+        .validar_ingreso(1, &tickets[0].ticket_id, 1)
+        .unwrap());
+    assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 3);
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -1,5 +1,6 @@
 //! Pruebas del despacho entre una línea NDJSON y el motor de reservas.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tp_besteffort::cluster::{EstadoCluster, NodoPar};
 use tp_besteffort::dominio::MotorReservaMock;
@@ -135,13 +136,27 @@ fn estado_cluster(id_propio: u32, lider: Option<u32>) -> Arc<RwLock<EstadoCluste
 }
 
 #[test]
-fn test_seguidor_redirige_al_lider_sin_tocar_el_motor() {
+fn test_seguidor_sirve_lecturas_y_redirige_escrituras_al_lider() {
     let estado = estado_cluster(1, Some(3));
     let sesion = nueva_sesion().con_cluster(Arc::clone(&estado));
 
+    // Las consultas de solo lectura se atienden localmente en el Follower.
+    assert!(matches!(
+        procesar(&sesion, SUGERIR),
+        RespuestaServidor::AsientosSugeridos(_)
+    ));
+    assert!(matches!(
+        procesar(&sesion, r#"{"tipo":"ListarEventos"}"#),
+        RespuestaServidor::EventosListados(_)
+    ));
+
+    // Las escrituras y analytics se redirigen al Líder.
     let esperado = RespuestaServidor::no_soy_lider(Some(3), Some("127.0.0.1:8084".into()));
-    assert_eq!(procesar(&sesion, SUGERIR), esperado);
     assert_eq!(procesar(&sesion, RESERVAR), esperado);
+    assert_eq!(
+        procesar(&sesion, r#"{"tipo":"ConsultarAnalytics"}"#),
+        esperado
+    );
 
     assert!(estado.write().expect("Lock").aplicar_coordinador(2, 1));
     assert!(matches!(
@@ -151,12 +166,32 @@ fn test_seguidor_redirige_al_lider_sin_tocar_el_motor() {
 }
 
 #[test]
-fn test_seguidor_sin_lider_conocido_redirige_sin_destino() {
+fn test_seguidor_sin_lider_conocido_redirige_escrituras_sin_destino() {
     let sesion = nueva_sesion().con_cluster(estado_cluster(1, None));
     assert_eq!(
-        procesar(&sesion, SUGERIR),
+        procesar(&sesion, RESERVAR),
         RespuestaServidor::no_soy_lider(None, None)
     );
+}
+
+#[test]
+fn test_barrera_de_promocion_rechaza_escrituras_mientras_sincroniza() {
+    let promoviendo = Arc::new(AtomicUsize::new(1));
+    let sesion = nueva_sesion()
+        .con_cluster(estado_cluster(3, Some(3)))
+        .con_promoviendo(Arc::clone(&promoviendo));
+
+    // Mientras promueve, el nuevo Líder devuelve NoSoyLider (sin dirección) a escrituras.
+    assert_eq!(
+        procesar(&sesion, RESERVAR),
+        RespuestaServidor::no_soy_lider(Some(3), None)
+    );
+    // Una vez completado el catch-up de promoción, acepta escrituras normalmente.
+    promoviendo.fetch_sub(1, Ordering::AcqRel);
+    assert!(matches!(
+        procesar(&sesion, RESERVAR),
+        RespuestaServidor::ResultadoReserva(respuesta) if respuesta.exito
+    ));
 }
 
 #[test]
@@ -172,7 +207,7 @@ fn test_lider_procesa_las_peticiones() {
 fn test_no_soy_lider_se_serializa_con_tipo_y_campos_planos() {
     let sesion = nueva_sesion().con_cluster(estado_cluster(1, Some(3)));
     assert_eq!(
-        sesion.procesar_linea(SUGERIR),
+        sesion.procesar_linea(RESERVAR),
         r#"{"tipo":"NoSoyLider","lider_id":3,"direccion":"127.0.0.1:8084"}"#
     );
 }
