@@ -30,10 +30,10 @@
 # resultado y cuántas más hubo. La traza no frena a los nodos: si llegan más peticiones de las
 # que se pueden mostrar, se descartan y se avisa cuántas.
 #
-# Pensada para dos terminales: en esta corre el guion y en otra, abierta aparte, la terminal de
-# analytics, que se actualiza sola y sigue al nuevo líder si cae el actual. Al preparar, el
-# guion imprime el comando exacto para abrirla. Sin una segunda terminal, usar
-# --analytics-en-linea.
+# Pensada para varias terminales: en esta corre el guion; al preparar se abren solas dos
+# ventanas más con el mock de pagos y el de mail (sus logs en vivo). La terminal de analytics
+# se abre aparte: el guion imprime el comando exacto. Si cae el líder, el cliente de analytics
+# pasa solo al nuevo. Sin esa terminal, usar --analytics-en-linea.
 #
 # La cantidad de nodos y sus puertos salen del archivo de configuración: la lista de [cluster]
 # y, por cada nodo, su sección [nodo_N] con host, puerto_clientes y puerto_cluster. Todos los
@@ -123,12 +123,35 @@ mal() { echo "${ROJO}  ✘ $*${RESET}"; MALOS=$((MALOS + 1)); RESUMEN+=("✘ $*"
 aviso() { echo "${AMARILLO}  ⚠ $*${RESET}"; AVISOS=$((AVISOS + 1)); RESUMEN+=("⚠ $*"); }
 
 # --- Procesos ------------------------------------------------------------------------------
+# Compatible con Bash 3.2 (el de /bin/bash en macOS): sin `declare -A` ni `mapfile`.
+# Los PIDs se guardan en variables PID_<clave>; los puertos de nodos, en arrays indexados.
 
-declare -A PID
-declare -A PUERTO_CLIENTES PUERTO_CONTROL
+PID_CLAVES=()   # claves registradas (pagos, mail, visor, nodoN, ...)
+PUERTO_CLIENTES=()
+PUERTO_CONTROL=()
 IDS=()          # ids de los nodos, del mayor al menor
 PUERTO_PAGOS=9001
 PUERTO_MAIL=9002
+
+# Guarda el PID de un proceso levantado por la demo.
+pid_set() {
+    local clave="$1" valor="$2" k
+    eval "PID_${clave}=\$valor"
+    for k in ${PID_CLAVES[@]+"${PID_CLAVES[@]}"}; do
+        [ "$k" = "$clave" ] && return
+    done
+    PID_CLAVES+=("$clave")
+}
+
+# Devuelve el PID guardado para `$1`, o vacío.
+pid_get() {
+    eval "printf '%s' \"\${PID_$1-}\""
+}
+
+# Olvida el PID guardado para `$1`.
+pid_clear() {
+    eval "unset PID_$1"
+}
 
 # Valor de `clave` en la sección `seccion` del archivo INI (vacío si no está).
 ini_valor() {
@@ -180,7 +203,8 @@ cargar_topologia() {
         PUERTO_CLIENTES[$id]="$clientes"
         PUERTO_CONTROL[$id]="$control"
     done
-    mapfile -t IDS < <(printf '%s\n' "${IDS[@]}" | sort -rn)
+    # shellcheck disable=SC2207
+    IDS=($(printf '%s\n' "${IDS[@]}" | sort -rn))
     PUERTO_PAGOS="$(ini_valor servidor_pagos puerto "$CONFIG")"; PUERTO_PAGOS="${PUERTO_PAGOS:-9001}"
     PUERTO_MAIL="$(ini_valor servidor_mail puerto "$CONFIG")"; PUERTO_MAIL="${PUERTO_MAIL:-9002}"
 }
@@ -217,7 +241,9 @@ puerto_no_lider() {
 # Apaga todo lo que levantó el script: lo que tiene registrado y, por las dudas, cualquier
 # otro proceso hijo suyo.
 limpiar() {
-    for pid in "${PID[@]:-}"; do
+    local clave pid
+    for clave in ${PID_CLAVES[@]+"${PID_CLAVES[@]}"}; do
+        pid="$(pid_get "$clave")"
         [ -n "$pid" ] && kill "$pid" 2>/dev/null
     done
     pkill -f "[t]ail -q -n 0 -F $DEMO" 2>/dev/null
@@ -233,7 +259,7 @@ iniciar_visor_peticiones() {
             | grep --line-buffered '^\[petición\]' \
             | sed -u "s/^\[petición\] /${GRIS}   ▸ /; s/\$/${RESET}/"
     ) &
-    PID[visor]=$!
+    pid_set visor $!
 }
 
 # Apaga los restos de una demo anterior que no pudo limpiar (por ejemplo, si se la mató con
@@ -259,30 +285,115 @@ iniciar_nodo() {
     local traza="--trazar"
     [ "$TRAZA_COMPLETA" -eq 1 ] && traza="--trazar-todo"
     "$BIN/nodo_backend" --config "$CONFIG" --id "$id" --dir-datos "$DEMO/datos" "$traza" >"$DEMO/logs/nodo_$id.log" 2>&1 &
-    PID[nodo$id]=$!
+    pid_set "nodo$id" $!
+}
+
+# Escapa una cadena para usarla dentro de comillas dobles de AppleScript.
+as_escapar() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+# Escapa un argumento como palabra única de shell (compatible con Bash 3.2; sin printf %q).
+sh_escapar() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+
+# Corre un comando en una ventana nueva de Terminal (macOS) y guarda su PID con pid_set.
+# Si no hay Terminal gráfica, cae al segundo plano con stdout en un archivo de log.
+iniciar_en_terminal() {
+    local clave="$1"
+    local titulo="$2"
+    shift 2
+    local pidfile="$DEMO/pids/${clave}.pid"
+    local launcher="$DEMO/pids/run_${clave}.sh"
+    local i=0 arg pid
+
+    mkdir -p "$DEMO/pids"
+    rm -f "$pidfile"
+
+    {
+        echo '#!/bin/bash'
+        printf 'cd %s || exit 1\n' "$(sh_escapar "$RAIZ")"
+        printf 'printf "\\033]0;%%s\\007" %s\n' "$(sh_escapar "$titulo")"
+        printf 'echo $$ > %s\n' "$(sh_escapar "$pidfile")"
+        printf 'exec'
+        for arg in "$@"; do
+            printf ' %s' "$(sh_escapar "$arg")"
+        done
+        printf '\n'
+    } >"$launcher"
+    chmod +x "$launcher"
+
+    if [ "$(uname -s)" = "Darwin" ] && command -v osascript >/dev/null 2>&1; then
+        osascript \
+            -e 'tell application "Terminal"' \
+            -e 'activate' \
+            -e "do script \"/bin/bash $(as_escapar "$launcher")\"" \
+            -e "set custom title of front window to \"$(as_escapar "$titulo")\"" \
+            -e 'end tell' >/dev/null || {
+            echo "No se pudo abrir una ventana de Terminal para $titulo." >&2
+            exit 1
+        }
+        while [ ! -s "$pidfile" ] && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        if [ ! -s "$pidfile" ]; then
+            echo "No se obtuvo el PID de $titulo (¿se cerró la ventana?)." >&2
+            exit 1
+        fi
+        pid="$(tr -d '[:space:]' <"$pidfile")"
+        pid_set "$clave" "$pid"
+    else
+        "$@" >"$DEMO/logs/${clave}.out" 2>&1 &
+        pid_set "$clave" $!
+        nota "$titulo corre en segundo plano (sin Terminal gráfica); log en target/demo/logs/${clave}.out"
+    fi
 }
 
 iniciar_pagos() {
-    "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms 80 --log "$DEMO/logs/pagos.jsonl" "$@" >"$DEMO/logs/mock_pagos.out" 2>&1 &
-    PID[pagos]=$!
+    local titulo="Mock Pagos"
+    case " $* " in
+        *" --forzar-rechazo "*) titulo="Mock Pagos (rechazo forzado)" ;;
+    esac
+    iniciar_en_terminal pagos "$titulo" \
+        "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms 80 --log "$DEMO/logs/pagos.jsonl" "$@"
 }
 
 iniciar_mail() {
-    "$BIN/mock_mail" --puerto "$PUERTO_MAIL" --log "$DEMO/logs/mails.log" >"$DEMO/logs/mock_mail.out" 2>&1 &
-    PID[mail]=$!
+    iniciar_en_terminal mail "Mock Mail" \
+        "$BIN/mock_mail" --puerto "$PUERTO_MAIL" --log "$DEMO/logs/mails.log"
 }
 
+# Apaga el proceso registrado para `$1`. Puede no ser hijo de este script (otra terminal).
 detener() {
     local clave="$1"
-    [ -n "${PID[$clave]:-}" ] && kill "${PID[$clave]}" 2>/dev/null
-    wait "${PID[$clave]:-}" 2>/dev/null
-    PID[$clave]=""
+    local pid i=0
+    pid="$(pid_get "$clave")"
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        kill -9 "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    fi
+    pid_clear "$clave"
+    rm -f "$DEMO/pids/${clave}.pid"
 }
 
 # --- Cliente mínimo ------------------------------------------------------------------------
 
 # Manda un mensaje JSON a un nodo y devuelve su respuesta.
-pedir() { printf '%s\n' "$2" | nc -q1 -w5 127.0.0.1 "$1" 2>/dev/null; }
+# Usa /dev/tcp de Bash (disponible en 3.2): el `nc` de macOS no soporta `-q` (GNU) y, sin
+# cerrar el socket a tiempo, se cuelga porque el servidor mantiene la conexión abierta.
+pedir() {
+    local puerto="$1" mensaje="$2" respuesta
+    if ! { exec 3<>"/dev/tcp/127.0.0.1/$puerto"; } 2>/dev/null; then
+        return 0
+    fi
+    printf '%s\n' "$mensaje" >&3
+    IFS= read -r respuesta <&3 || true
+    exec 3<&- 3>&-
+    printf '%s\n' "$respuesta"
+}
 
 # Valor numérico de la primera aparición de una clave en un JSON (por la entrada estándar).
 numero_json() { grep -o "\"$1\":[0-9]*" | head -1 | cut -d: -f2; }
@@ -317,7 +428,7 @@ libres() { pedir "$1" '{"tipo":"ListarEventos"}' | numero_json asientos_libres; 
 
 # Muestra y ejecuta una petición al nodo `$1`, y deja la respuesta en $RESPUESTA.
 mostrar_pedido() {
-    cmd "echo '$2' | nc -q1 127.0.0.1 $1"
+    cmd "echo '$2'  # → 127.0.0.1:$1"
     RESPUESTA="$(pedir "$1" "$2")"
     echo "$RESPUESTA"
 }
@@ -346,7 +457,8 @@ correr_carga() {
 
 preparar() {
     titulo "PREPARACIÓN: servicios simulados y cluster de ${#IDS[@]} nodo(s)"
-    nota "Se levantan el procesador de pagos (con 80 ms de latencia), el servicio de mail y los"
+    nota "Se abren dos ventanas de Terminal: una con el procesador de pagos (80 ms de latencia)"
+    nota "y otra con el servicio de mail, para seguir sus logs en vivo. Después se levantan los"
     nota "nodos backend. Cada nodo es un proceso independiente con su propio WAL en disco."
     mostrar_topologia
 
@@ -376,6 +488,7 @@ preparar() {
     mkdir -p "$DEMO/logs" "$DEMO/datos"
     iniciar_pagos
     iniciar_mail
+    echo "Ventanas abiertas: Mock Pagos (puerto $PUERTO_PAGOS) y Mock Mail (puerto $PUERTO_MAIL)."
     for id in "${IDS[@]}"; do iniciar_nodo "$id"; done
 
     iniciar_visor_peticiones
@@ -531,10 +644,10 @@ lider_caido() {
     echo "Líder actual: nodo $nodo (puerto $lider), con $VENDIDAS_ANTES entradas vendidas."
     pausa
 
-    cmd "kill -9 ${PID[nodo$nodo]}   # el proceso del nodo $nodo"
-    kill -9 "${PID[nodo$nodo]}" 2>/dev/null
-    wait "${PID[nodo$nodo]}" 2>/dev/null
-    PID[nodo$nodo]=""
+    cmd "kill -9 $(pid_get "nodo$nodo")   # el proceso del nodo $nodo"
+    kill -9 "$(pid_get "nodo$nodo")" 2>/dev/null
+    wait "$(pid_get "nodo$nodo")" 2>/dev/null
+    pid_clear "nodo$nodo"
     inicio=$(date +%s.%N)
     nuevo="$(esperar_lider 40)"
     if [ -z "$nuevo" ]; then
