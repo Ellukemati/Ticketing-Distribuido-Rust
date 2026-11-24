@@ -208,9 +208,7 @@ cargo run --release --bin cliente_carga -- --escenario compras-distintas --clien
 ```
 
 Termina con código 0 si el resultado es consistente (a lo sumo un cliente logra lo que no se puede
-repetir, y ninguno queda sin respuesta) y 1 si no. En el paso del líder caído, la demo informa como
-limitación conocida que el nuevo líder no tiene las ventas del anterior, porque el WAL todavía no
-se replica entre nodos.
+repetir, y ninguno queda sin respuesta) y 1 si no.
 
 ### 7. Verificación de Calidad y Tests
 
