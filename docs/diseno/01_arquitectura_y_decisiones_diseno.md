@@ -274,13 +274,18 @@ el mismo socket de clientes (`ConsultarAnalytics`), con estas precisiones:
   que se incrementa en la misma operación (bajo el mismo lock) que marca el
   ticket como usado. Consultarlo es O(1) y, como el WAL se reproduce con
   `validar_ingreso`, se recupera solo tras una caída.
-- **Disponibilidad:** libres, reservados y vendidos se calculan recorriendo los
-  asientos, porque el vencimiento de las reservas depende del instante de la
-  consulta y no se puede mantener en un contador. Su costo sobre las ventas se
-  midió en [`docs/experimentos/03_analytics/reporte.md`](../experimentos/03_analytics/reporte.md):
-  a ritmo de monitor el costo es despreciable, con tráfico alto sobre un evento grande
-  baja las ventas entre un 18 % y un 25 %, y sin freno las deja casi en cero. Se
-  mantiene el recorrido para analytics.
+- **Disponibilidad:** el evento mantiene un contador de vendidos y recorre los
+  pedidos del evento, porque el vencimiento de las reservas depende del instante de
+  la consulta y no se puede mantener en un contador. El costo es proporcional a la
+  cantidad de pedidos (vigentes y ya vendidos), no a la de asientos. Se midió en
+  [`docs/experimentos/03_analytics/reporte.md`](../experimentos/03_analytics/reporte.md)
+  antes y después de este cambio: cuando la consulta recorría todos los asientos, un
+  evento de 50.000 con lectores sin freno dejaba a `MotorMutex` en decenas de ventas
+  por segundo (inanición del `Mutex`); con el contador, esas mismas condiciones dan
+  entre 0,8 y 2,4 millones de ventas por segundo, y a ritmo de monitor el efecto no se
+  distingue del ruido. Esa medición no confirma ventas (el evento tiene a lo sumo 4
+  pedidos), así que no cubre un evento con muchas ventas ya hechas, donde el recorrido
+  crece con ellas.
 - **Recaudación por evento:** precio por asiento por entradas vendidas. El monto
   real de cada compra ya se guarda en el WAL (en la reserva), pero la recaudación
   todavía no se reconstruye a partir de él.

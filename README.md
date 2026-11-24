@@ -128,8 +128,10 @@ cargo run --release --bin benchmark_analytics -- \
 
 Opciones: `--duracion-ms` (por defecto 1000), `--repeticiones` (5) y `--hilos` vendedores (4).
 
-Para ver por qué `MotorMutex` casi no vende cuando lo consultan sin pausa (el `Mutex` de `std` no
-es equitativo), hay una demostración de un segundo por caso:
+La carpeta guarda dos corridas: la actual y la anterior a que la consulta dejara de recorrer todos los
+asientos (`*_antes_optimizacion`), con la que `MotorMutex` casi no vendía si lo consultaban sin pausa. Para
+ver por qué pasaba eso (el `Mutex` de `std` no es equitativo y la retención era larga), hay una
+demostración de un segundo por caso:
 
 ```bash
 cargo run --release --example equidad_mutex

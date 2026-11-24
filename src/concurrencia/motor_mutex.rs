@@ -70,7 +70,7 @@ impl MotorReserva for MotorMutex {
     /// al siguiente, así que mantiene la regla de un solo lock por operación.
     ///
     /// Mientras se resume un evento sus ventas esperan: el recorrido es proporcional a su
-    /// cantidad de asientos.
+    /// cantidad de pedidos del evento (vigentes o ya vendidos), no a la de asientos.
     fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
         let mut resumenes = Vec::with_capacity(self.eventos.len());
         for estado in self.eventos.values() {
