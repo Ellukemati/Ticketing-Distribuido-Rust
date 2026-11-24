@@ -431,6 +431,15 @@ detener() {
 
 # --- Cliente mínimo ------------------------------------------------------------------------
 
+# Correo distinto en cada compra, para que Mock Mail registre un envío por venta.
+mail_aleatorio() {
+    local etiqueta="${1:-compra}"
+    local sufijo
+    sufijo="$(od -An -N3 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')"
+    [ -n "$sufijo" ] || sufijo="$(date +%s)$$"
+    printf '%s-%s@fi.uba.ar' "$etiqueta" "$sufijo"
+}
+
 # Manda un mensaje JSON a un nodo y devuelve su respuesta.
 # Usa /dev/tcp de Bash (disponible en 3.2): el `nc` de macOS no soporta `-q` (GNU) y, sin
 # cerrar el socket a tiempo, se cuelga porque el servidor mantiene la conexión abierta.
@@ -585,11 +594,14 @@ camino_feliz() {
     pausa
 
     nota "Comprar en evento 1 (Final de Sudamericana - Boca Juniors vs Atlético Mineiro):"
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1,2,3],"cliente_id":7,"email":"hincha@fi.uba.ar"}'
+    local mail
+    mail="$(mail_aleatorio evento1)"
+    mostrar_pedido "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[1,2,3],\"cliente_id\":7,\"email\":\"$mail\"}"
     TICKET="$(grep -o '"tickets_ids":\["[^"]*"' <<<"$RESPUESTA" | sed 's/.*\["//; s/"//')"
     if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada en evento 1 (ticket $TICKET)"; else mal "la compra en evento 1 no se confirmó"; fi
     nota "Comprar en evento 2 (Primavera Sound Buenos Aires, con precio distinto):"
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":2,"asientos":[1,2],"cliente_id":9,"email":"festival@fi.uba.ar"}'
+    mail="$(mail_aleatorio evento2)"
+    mostrar_pedido "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":2,\"asientos\":[1,2],\"cliente_id\":9,\"email\":\"$mail\"}"
     if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada en evento 2"; else mal "la compra en evento 2 no se confirmó"; fi
     sleep 1
     nota "Los cobros quedaron registrados en el procesador de pagos y los mails, en el servicio de mail:"
@@ -617,7 +629,7 @@ misma_entrada() {
     lider="$(puerto_lider)"
     antes="$(vendidas "$lider")"
     correr_carga "100 clientes por los mismos asientos: una sola compra, sin sobreventa" \
-        --escenario misma-entrada --clientes 100 --asientos 10,11,12 \
+        --escenario misma-entrada --clientes 100 --asientos 10,11,12 --email aleatorio \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
     despues="$(vendidas "$lider")"
     mostrar_analytics "Analytics después de la ráfaga:"
@@ -629,9 +641,10 @@ misma_entrada() {
 ticket_repetido() {
     titulo "3. UNA MISMA ENTRADA SE INTENTA USAR VARIAS VECES"
     nota "Se compra una entrada y 100 molinetes presentan ese mismo ticket a la vez."
-    local lider ticket
+    local lider ticket mail
     lider="$(puerto_lider)"
-    pedir "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[20],"cliente_id":8}' >"$DEMO/compra_ticket.json"
+    mail="$(mail_aleatorio molinete)"
+    pedir "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[20],\"cliente_id\":8,\"email\":\"$mail\"}" >"$DEMO/compra_ticket.json"
     ticket="$(grep -o '"tickets_ids":\["[^"]*"' "$DEMO/compra_ticket.json" | sed 's/.*\["//; s/"//')"
     echo "Ticket comprado: $ticket"
     correr_carga "100 molinetes con el mismo ticket: entra uno solo" \
@@ -647,7 +660,7 @@ carga() {
     lider="$(puerto_lider)"
     antes="$(vendidas "$lider")"
     correr_carga "150 compras simultáneas, todas confirmadas" \
-        --escenario compras-distintas --clientes 150 --asiento-inicial 30 \
+        --escenario compras-distintas --clientes 150 --asiento-inicial 30 --email aleatorio \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
     mostrar_analytics "Analytics después de las 150 compras:"
     despues="$(vendidas "$lider")"
@@ -666,7 +679,9 @@ fallas_externas() {
     iniciar_pagos --forzar-rechazo
     sleep 1
     antes="$(libres "$lider")"
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[190],"cliente_id":9}'
+    local mail
+    mail="$(mail_aleatorio rechazo)"
+    mostrar_pedido "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[190],\"cliente_id\":9,\"email\":\"$mail\"}"
     if grep -q '"exito":false' <<<"$RESPUESTA" && grep -q 'rechazado' <<<"$RESPUESTA"; then ok "pago rechazado: la compra no se confirma"; else mal "no se rechazó la compra"; fi
     if [ "$(libres "$lider")" = "$antes" ]; then ok "los asientos volvieron a estar libres ($antes libres)"; else mal "quedaron asientos retenidos"; fi
     nota "[MOCK PAGOS] Restaurando mock_pagos en modo normal..."
@@ -677,7 +692,8 @@ fallas_externas() {
 
     nota "[MOCK MAIL] Bajando mock_mail: la compra se confirma igual (el mail se encola y reintenta)."
     detener mail
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[191],"cliente_id":10,"email":"hincha@fi.uba.ar"}'
+    mail="$(mail_aleatorio reintento)"
+    mostrar_pedido "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[191],\"cliente_id\":10,\"email\":\"$mail\"}"
     if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada con el servicio de mail caído"; else mal "el mail caído rompió la compra"; fi
     nota "[MOCK MAIL] Levantando mock_mail nuevamente (la cola entrega el mail pendiente)..."
     iniciar_mail
@@ -707,7 +723,9 @@ lider_caido() {
     sleep 1
 
     nota "Disparando compra en vuelo de asientos [195, 196] al líder (nodo $nodo)..."
-    pedir "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[195,196],"cliente_id":50,"email":"failover@fi.uba.ar"}' >/dev/null 2>&1 &
+    local mail
+    mail="$(mail_aleatorio failover)"
+    pedir "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[195,196],\"cliente_id\":50,\"email\":\"$mail\"}" >/dev/null 2>&1 &
     local pid_compra=$!
     sleep 0.5
 

@@ -23,7 +23,7 @@ fn uso() -> String {
         "Uso: cliente_carga --escenario misma-entrada|ticket-repetido|compras-distintas|compras-aleatorias\n\
          \x20      [--direccion HOST:PUERTO] [--clientes N] [--evento ID]\n\
          \x20      [--asientos 1,2,3] [--ticket ID] [--asiento-inicial N]\n\
-         \x20      [--capacidad N] [--semilla N] [--timeout-ms N]\n\
+         \x20      [--capacidad N] [--semilla N] [--timeout-ms N] [--email DIR|aleatorio]\n\
          \x20 --escenario       qué hacen a la vez todos los clientes (obligatorio)\n\
          \x20 --direccion       nodo al que se conectan (por defecto 127.0.0.1:8080)\n\
          \x20 --clientes        clientes simultáneos (por defecto 50)\n\
@@ -31,7 +31,8 @@ fn uso() -> String {
          \x20 --ticket          ticket que presentan en ticket-repetido (por defecto EV1-S1-P1)\n\
          \x20 --asiento-inicial primer asiento de compras-distintas (por defecto 1)\n\
          \x20 --capacidad       asientos del evento en compras-aleatorias (por defecto 200)\n\
-         \x20 --semilla         semilla del azar en compras-aleatorias (0 = reloj)",
+         \x20 --semilla         semilla del azar en compras-aleatorias (0 = reloj)\n\
+         \x20 --email           correo de las compras; `aleatorio` usa uno distinto por cliente",
     )
 }
 
@@ -77,6 +78,16 @@ fn desde_argumentos(args: &[String]) -> Result<(ClienteCarga, EscenarioCarga), S
             "--semilla" => cliente.semilla = numero(args, indice, "--semilla")?,
             "--timeout-ms" => {
                 cliente.timeout = Duration::from_millis(numero(args, indice, "--timeout-ms")?)
+            }
+            "--email" => {
+                let email = valor(args, indice, "--email")?;
+                if email == "aleatorio" {
+                    cliente.email_aleatorio = true;
+                    cliente.email = None;
+                } else {
+                    cliente.email = Some(email.to_owned());
+                    cliente.email_aleatorio = false;
+                }
             }
             "--asientos" => {
                 cliente.asientos = valor(args, indice, "--asientos")?

@@ -38,6 +38,12 @@ pub struct ClienteCarga {
     pub capacidad: u32,
     /// Semilla del generador de asientos aleatorios (0 = usar el reloj al ejecutar).
     pub semilla: u64,
+    /// Correo fijo de cada compra. Si es `None` y [`email_aleatorio`](Self::email_aleatorio)
+    /// es falso, la compra no pide envío de mail.
+    pub email: Option<String>,
+    /// Si es verdadero, cada compra usa un correo distinto para que el servicio de mail
+    /// registre un envío por cliente.
+    pub email_aleatorio: bool,
     /// Tiempo máximo que espera cada cliente cada paso de su pedido.
     pub timeout: Duration,
 }
@@ -49,7 +55,8 @@ impl ClienteCarga {
     /// [`EscenarioCarga::MismaEntrada`], el ticket `EV1-S1-P1` en
     /// [`EscenarioCarga::TicketRepetido`], desde el asiento 1 en
     /// [`EscenarioCarga::ComprasDistintas`] y con la capacidad del evento default en
-    /// [`EscenarioCarga::ComprasAleatorias`].
+    /// [`EscenarioCarga::ComprasAleatorias`]. No envían mail, salvo que se indique
+    /// [`email`](Self::email) o [`email_aleatorio`](Self::email_aleatorio).
     pub fn nuevo(direccion: impl Into<String>, clientes: usize) -> Self {
         Self {
             direccion: direccion.into(),
@@ -62,6 +69,8 @@ impl ClienteCarga {
                 .saturating_mul(EVENTO_DEFAULT_ASIENTOS_POR_FILA)
                 .max(1),
             semilla: 0,
+            email: None,
+            email_aleatorio: false,
             timeout: Duration::from_secs(30),
         }
     }
@@ -161,6 +170,31 @@ impl ClienteCarga {
         Ok(self.resumir(escenario, &salidas?))
     }
 
+    /// Arma una reserva del evento, con correo si este cliente lo tiene configurado.
+    fn reserva(&self, asientos: Vec<u32>, cliente_id: u32) -> SolicitudCliente {
+        let mut pedido = ReservarRequestJson::nuevo(self.evento_id, asientos, cliente_id);
+        if let Some(email) = self.email_de_cliente(cliente_id) {
+            pedido = pedido.con_email(email);
+        }
+        SolicitudCliente::ReservarAsientos(pedido)
+    }
+
+    /// Correo de la compra del cliente `cliente_id`, o `None` si no hay que mandar mail.
+    ///
+    /// Con [`email_aleatorio`](Self::email_aleatorio) cada cliente recibe una dirección
+    /// distinta. El id del cliente va en el local-part para que dos hilos que saquen el
+    /// mismo instante no compartan correo.
+    fn email_de_cliente(&self, cliente_id: u32) -> Option<String> {
+        if self.email_aleatorio {
+            let azar = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|desde_epoca| desde_epoca.as_nanos())
+                .unwrap_or(0);
+            return Some(format!("carga-{cliente_id}-{azar:x}@fi.uba.ar"));
+        }
+        self.email.clone()
+    }
+
     /// Asiento en `1..=capacidad` elegido de forma pseudoaleatoria para el cliente `indice`.
     fn asiento_aleatorio(&self, indice: usize, semilla: u64) -> u32 {
         let capacidad = u64::from(self.capacidad.max(1));
@@ -183,23 +217,14 @@ impl ClienteCarga {
     ) -> Result<bool, String> {
         let numero = u32::try_from(indice).map_err(|_| String::from("demasiados clientes"))? + 1;
         let solicitud = match escenario {
-            EscenarioCarga::MismaEntrada => SolicitudCliente::ReservarAsientos(
-                ReservarRequestJson::nuevo(self.evento_id, self.asientos.clone(), numero),
+            EscenarioCarga::MismaEntrada => self.reserva(self.asientos.clone(), numero),
+            EscenarioCarga::ComprasDistintas => self.reserva(
+                vec![self.asiento_inicial.saturating_add(numero - 1)],
+                numero,
             ),
-            EscenarioCarga::ComprasDistintas => {
-                SolicitudCliente::ReservarAsientos(ReservarRequestJson::nuevo(
-                    self.evento_id,
-                    vec![self.asiento_inicial.saturating_add(numero - 1)],
-                    numero,
-                ))
-            }
             EscenarioCarga::ComprasAleatorias => {
                 let asiento = self.asiento_aleatorio(indice, semilla);
-                SolicitudCliente::ReservarAsientos(ReservarRequestJson::nuevo(
-                    self.evento_id,
-                    vec![asiento],
-                    numero,
-                ))
+                self.reserva(vec![asiento], numero)
             }
             EscenarioCarga::TicketRepetido => SolicitudCliente::ValidarIngreso(
                 IngresoRequestJson::nuevo(self.evento_id, self.ticket_id.clone(), numero),
@@ -261,5 +286,39 @@ impl ClienteCarga {
             primer_error,
             tope_exitos,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ClienteCarga;
+
+    #[test]
+    fn sin_configurar_no_hay_correo() {
+        let cliente = ClienteCarga::nuevo("127.0.0.1:1", 1);
+        assert!(cliente.email_de_cliente(1).is_none());
+    }
+
+    #[test]
+    fn el_correo_fijo_es_el_mismo_para_todos() {
+        let mut cliente = ClienteCarga::nuevo("127.0.0.1:1", 2);
+        cliente.email = Some(String::from("fijo@fi.uba.ar"));
+        assert_eq!(
+            cliente.email_de_cliente(1).as_deref(),
+            Some("fijo@fi.uba.ar")
+        );
+        assert_eq!(cliente.email_de_cliente(2), cliente.email_de_cliente(1));
+    }
+
+    #[test]
+    fn el_correo_aleatorio_cambia_con_el_cliente() {
+        let mut cliente = ClienteCarga::nuevo("127.0.0.1:1", 2);
+        cliente.email_aleatorio = true;
+        let primero = cliente.email_de_cliente(1).expect("correo del cliente 1");
+        let segundo = cliente.email_de_cliente(2).expect("correo del cliente 2");
+        assert!(primero.starts_with("carga-1-"));
+        assert!(segundo.starts_with("carga-2-"));
+        assert!(primero.ends_with("@fi.uba.ar"));
+        assert_ne!(primero, segundo);
     }
 }
