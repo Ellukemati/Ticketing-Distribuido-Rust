@@ -57,7 +57,7 @@ Ideal para cerrar si sobran 2–3 minutos (usa `configs/cluster_5_nodos.ini` por
 
 Al finalizar cualquiera de los dos escenarios, el script verifica cero sobreventa por evento y ejecuta los reportes batch diario y mensual sobre ambos eventos.
 
-## 4. Probar peticiones manuales en vivo (en medio de la demo)
+## 4. Probar peticiones manuales en vivo (en medio de la demo, SOLO HACER SI ES NECESARIO)
 
 **Sí, se pueden ejecutar en medio de la demo.** En cualquier pausa (`▶ [ENTER para continuar]`), los nodos backend, `Mock Pagos`, `Mock Mail` y `Cliente Analytics` siguen corriendo y escuchando en sus puertos TCP. Solo hay que abrir una terminal extra (sin tocar la de la demo) y mandar NDJSON directo.
 
