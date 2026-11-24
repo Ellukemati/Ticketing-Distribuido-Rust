@@ -146,6 +146,14 @@ impl ConfigRed {
         Ok(config)
     }
 
+    /// Lee solo los nodos de la sección `[cluster]` de un archivo INI sin asumir un ID de nodo fijo.
+    pub fn nodos_cluster_desde_archivo(ruta: impl AsRef<Path>) -> Result<Vec<NodoPar>, String> {
+        let ruta = ruta.as_ref();
+        let ini = Ini::load_from_file(ruta)
+            .map_err(|error| format!("No se pudo leer '{}': {error}", ruta.display()))?;
+        Self::leer_nodos_cluster(&ini, ruta)
+    }
+
     /// Lee `config.ini` o la ruta indicada por `--config`, y luego aplica los argumentos CLI.
     ///
     /// Los argumentos `--id`, `--puerto`, `--ttl-reserva-segundos`, `--pagos`,
@@ -288,6 +296,13 @@ impl ConfigRed {
                     self.puerto_clientes = Self::valor_argumento(args, indice, "--puerto")?
                         .parse()
                         .map_err(|error| format!("Valor inválido para --puerto: {error}"))?;
+                    if let Some(nodo_local) = self
+                        .nodos_cluster
+                        .iter_mut()
+                        .find(|nodo| nodo.id == self.id_nodo)
+                    {
+                        nodo_local.puerto_clientes = self.puerto_clientes;
+                    }
                     indice += 2;
                 }
                 "--ttl-reserva-segundos" => {

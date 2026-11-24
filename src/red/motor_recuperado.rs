@@ -1,6 +1,7 @@
 //! Arranque del nodo con persistencia: recupera el estado del WAL y arma el motor que lo usa.
 
 use crate::concurrencia::MotorMutex;
+use crate::constantes::TTL_RESERVA_MS_DEFAULT;
 use crate::dominio::{Evento, MotorReserva, PedidoId};
 use crate::persistencia::{
     GestorWal, MotorConWal, OperacionHuerfana, ReconstructorWal, ReplicadorWal,
@@ -41,6 +42,17 @@ impl MotorRecuperado {
         eventos: Vec<Evento>,
         replicador: Option<Arc<dyn ReplicadorWal>>,
     ) -> Result<Self, String> {
+        Self::desde_wal_con_opciones(wal, eventos, replicador, TTL_RESERVA_MS_DEFAULT)
+    }
+
+    /// Igual que [`desde_wal_con_replicador`](Self::desde_wal_con_replicador), permitiendo
+    /// configurar el TTL (en milisegundos) aplicado a las nuevas reservas.
+    pub fn desde_wal_con_opciones(
+        wal: Arc<GestorWal>,
+        eventos: Vec<Evento>,
+        replicador: Option<Arc<dyn ReplicadorWal>>,
+        ttl_reserva_ms: u64,
+    ) -> Result<Self, String> {
         let mut estados = Vec::with_capacity(eventos.len());
         let mut ultimo_pedido: PedidoId = 0;
         let mut huerfanas = Vec::new();
@@ -56,7 +68,8 @@ impl MotorRecuperado {
             estados.push(recuperado.estado);
         }
 
-        let motor_en_memoria = Arc::new(MotorMutex::desde_estados(estados));
+        let motor_en_memoria =
+            Arc::new(MotorMutex::desde_estados(estados).con_ttl_ms(ttl_reserva_ms));
         let motor_wal = Arc::new(match replicador {
             Some(rep) => MotorConWal::con_replicador(motor_en_memoria, wal, rep),
             None => MotorConWal::nuevo(motor_en_memoria, wal),

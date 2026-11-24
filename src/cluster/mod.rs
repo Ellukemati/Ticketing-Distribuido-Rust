@@ -14,6 +14,7 @@ pub mod respuesta_control;
 pub mod rol_nodo;
 pub mod servidor_control;
 pub mod sincronizador_wal;
+mod trabajo_replicacion;
 
 pub use aplicador_wal::AplicadorWal;
 pub use enlace_sucesor::EnlaceSucesor;

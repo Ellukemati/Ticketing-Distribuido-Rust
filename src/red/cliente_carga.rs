@@ -6,7 +6,7 @@ use crate::protocolo::{
 use crate::red::escenario_carga::EscenarioCarga;
 use crate::red::pedido_al_lider::pedir_al_lider;
 use crate::red::resultado_carga::ResultadoCarga;
-use std::sync::Barrier;
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -65,20 +65,50 @@ impl ClienteCarga {
             return Err(String::from("hay que indicar al menos un asiento"));
         }
 
-        let barrera = Barrier::new(self.clientes);
-        let salidas: Vec<(Result<bool, String>, Duration)> = thread::scope(|s| {
-            let hilos: Vec<_> = (0..self.clientes)
-                .map(|indice| {
-                    let barrera = &barrera;
-                    s.spawn(move || {
-                        barrera.wait();
-                        let inicio = Instant::now();
-                        let resultado = self.un_cliente(escenario, indice);
-                        (resultado, inicio.elapsed())
-                    })
-                })
-                .collect();
-            hilos
+        // Usamos (Mutex<Option<bool>>, Condvar) en vez de Barrier para evitar deadlock si el SO
+        // rechaza crear algún hilo: en caso de error despertamos a los ya creados para que salgan.
+        let compuerta = (Mutex::new(None::<bool>), Condvar::new());
+        type SalidaCliente = (Result<bool, String>, Duration);
+        let salidas: Result<Vec<SalidaCliente>, String> = thread::scope(|s| {
+            let mut hilos = Vec::with_capacity(self.clientes);
+            for indice in 0..self.clientes {
+                let compuerta = &compuerta;
+                let spawned = thread::Builder::new().spawn_scoped(s, move || {
+                    let (lock, cvar) = compuerta;
+                    let mut estado = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                    while estado.is_none() {
+                        estado = cvar.wait(estado).unwrap_or_else(PoisonError::into_inner);
+                    }
+                    let ejecutar = *estado == Some(true);
+                    drop(estado);
+                    if !ejecutar {
+                        return (Err(String::from("ejecución cancelada")), Duration::ZERO);
+                    }
+                    let inicio = Instant::now();
+                    let resultado = self.un_cliente(escenario, indice);
+                    (resultado, inicio.elapsed())
+                });
+                match spawned {
+                    Ok(hilo) => hilos.push(hilo),
+                    Err(error) => {
+                        let (lock, cvar) = &compuerta;
+                        *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(false);
+                        cvar.notify_all();
+                        for hilo in hilos {
+                            let _ = hilo.join();
+                        }
+                        return Err(format!(
+                            "No se pudo crear el hilo cliente #{indice}: {error}"
+                        ));
+                    }
+                }
+            }
+
+            let (lock, cvar) = &compuerta;
+            *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(true);
+            cvar.notify_all();
+
+            Ok(hilos
                 .into_iter()
                 .map(|hilo| {
                     hilo.join().unwrap_or_else(|_| {
@@ -88,10 +118,10 @@ impl ClienteCarga {
                         )
                     })
                 })
-                .collect()
+                .collect())
         });
 
-        Ok(self.resumir(escenario, &salidas))
+        Ok(self.resumir(escenario, &salidas?))
     }
 
     /// Lo que hace el cliente número `indice`: `Ok(true)` si lo logró, `Ok(false)` si el

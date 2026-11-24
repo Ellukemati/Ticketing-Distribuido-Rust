@@ -87,7 +87,7 @@ impl Opciones {
 ///
 /// El de mayor id va primero porque es el líder mientras esté vivo.
 fn nodos_del_archivo(ruta: &str) -> Result<Vec<String>, String> {
-    let mut nodos = ConfigRed::desde_archivo_para_nodo(ruta, 1)?.nodos_cluster;
+    let mut nodos = ConfigRed::nodos_cluster_desde_archivo(ruta)?;
     if nodos.is_empty() {
         return Err(format!("El archivo {ruta} no define nodos en [cluster]"));
     }
