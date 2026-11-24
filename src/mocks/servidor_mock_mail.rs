@@ -7,7 +7,7 @@ use crate::mocks::configuracion_mock_mail::ConfiguracionMockMail;
 use crate::protocolo::respuesta_mail_json::RespuestaMailJson;
 use crate::protocolo::solicitud_mail_json::SolicitudMailJson;
 use std::fs::{create_dir_all, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -54,15 +54,15 @@ impl ServidorMockMail {
             let _ = create_dir_all(padre);
         }
 
-        println!("[MOCK MAIL] Servidor escuchando en {}", direccion);
-        println!(
+        Self::imprimir_consola(&format!("[MOCK MAIL] Servidor escuchando en {}", direccion));
+        Self::imprimir_consola(&format!(
             "[MOCK MAIL] Registrando despachos en {}",
             self.config.ruta_log
-        );
-        println!(
+        ));
+        Self::imprimir_consola(&format!(
             "[MOCK MAIL] Latencia: {}ms | Forzar error: {} | Fallar primeros: {}",
             self.config.latencia_ms, self.config.forzar_error, self.config.fallar_primeros
-        );
+        ));
 
         for stream in listener.incoming() {
             match stream {
@@ -144,14 +144,14 @@ impl ServidorMockMail {
             }
 
             let estado = if falla { ESTADO_ERROR } else { ESTADO_ENVIADO };
-            println!(
+            Self::imprimir_consola(&format!(
                 "[MOCK MAIL] {} | Destino {} | Evento {} | Asientos {:?} | Tickets {:?}",
                 estado,
                 solicitud.email_destino,
                 solicitud.evento_id,
                 solicitud.asientos,
                 solicitud.tickets_ids
-            );
+            ));
 
             // El log se escribe antes de responder: quien recibe la respuesta ya puede leerlo.
             Self::registrar_log(&config.ruta_log, &solicitud, estado, &archivo_log);
@@ -165,6 +165,22 @@ impl ServidorMockMail {
         }
 
         Ok(())
+    }
+
+    /// Imprime una línea de consola coloreada si stdout es una terminal interactiva.
+    fn imprimir_consola(linea: &str) {
+        if !io::stdout().is_terminal() {
+            println!("{linea}");
+            return;
+        }
+        let color = if linea.contains("] ENVIADO ") {
+            "\x1b[1;92m"
+        } else if linea.contains("] ERROR ") {
+            "\x1b[1;91m"
+        } else {
+            "\x1b[1;96m"
+        };
+        println!("{color}{linea}\x1b[0m");
     }
 
     /// Cuenta una solicitud más y dice si, según la configuración, tiene que fallar.

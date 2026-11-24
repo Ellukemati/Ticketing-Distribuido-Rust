@@ -104,7 +104,14 @@ fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
 /// reportes impositivos.
 fn crear_sesion(config: &ConfigRed) -> Result<SesionInicial, String> {
     let (motor, motor_wal, ultimo_pedido, wal) = crear_motor(config)?;
-    let sesion = SesionCliente::nuevo(motor).con_ultimo_pedido(ultimo_pedido);
+    let precios_eventos = config
+        .eventos
+        .iter()
+        .map(|evento| (evento.id(), evento.precio_asiento()))
+        .collect();
+    let sesion = SesionCliente::nuevo(motor)
+        .con_precios_eventos(precios_eventos)
+        .con_ultimo_pedido(ultimo_pedido);
     let (sesion, cobros) = con_cobros(sesion, config);
     let (sesion, mails) = con_mails(sesion, config)?;
     let (sesion, batch) = con_batch(sesion, config)?;

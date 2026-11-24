@@ -17,6 +17,7 @@ use crate::protocolo::{
 };
 use crate::red::resumen_peticion::{resumir_respuesta, resumir_solicitud};
 use crate::red::traza_peticiones::TrazaPeticiones;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -45,6 +46,8 @@ pub struct SesionCliente {
     promoviendo: Arc<AtomicUsize>,
     ultimo_pedido: Arc<Mutex<PedidoId>>,
     traza: Option<Arc<TrazaPeticiones>>,
+    /// Precio por asiento de cada evento cargado en el motor (en caché para no consultar en cada compra).
+    precios_eventos: HashMap<u32, u64>,
 }
 
 impl SesionCliente {
@@ -76,7 +79,16 @@ impl SesionCliente {
             promoviendo: Arc::new(AtomicUsize::new(0)),
             ultimo_pedido: Arc::new(Mutex::new(0)),
             traza: None,
+            precios_eventos: HashMap::new(),
         }
+    }
+
+    /// Configura el mapa de precios unitarios por identificador de evento.
+    ///
+    /// Los eventos que no figuren en el mapa usan [`PRECIO_ASIENTO_DEFAULT`].
+    pub fn con_precios_eventos(mut self, precios_eventos: HashMap<u32, u64>) -> Self {
+        self.precios_eventos = precios_eventos;
+        self
     }
 
     /// Hace que las compras de la sesión se cobren con el gestor de pagos indicado.
@@ -208,10 +220,15 @@ impl SesionCliente {
 
     /// Compra los asientos: reserva, cobra y confirma (o libera) con el orquestador.
     ///
-    /// El monto es provisorio: el precio por asiento por la cantidad de asientos.
+    /// El monto se calcula multiplicando el precio por asiento del evento por la cantidad de asientos.
     fn reservar(&self, solicitud: ReservarRequestJson) -> RespuestaServidor {
+        let precio_asiento = self
+            .precios_eventos
+            .get(&solicitud.evento_id)
+            .copied()
+            .unwrap_or(PRECIO_ASIENTO_DEFAULT);
         let compra = self.nuevo_pedido().and_then(|pedido| {
-            let monto = monto_total(solicitud.asientos.len());
+            let monto = monto_total(precio_asiento, solicitud.asientos.len());
             let mut compra = SolicitudCompra::nuevo(
                 pedido,
                 solicitud.evento_id,
@@ -410,7 +427,7 @@ fn evento_analytics_json(resumen: ResumenEvento) -> EventoAnalyticsJson {
         entradas_vendidas: a_u64(resumen.vendidos),
         ingresados: a_u64(resumen.ingresados),
         pendientes_de_ingreso: a_u64(resumen.vendidos.saturating_sub(resumen.ingresados)),
-        recaudacion: monto_total(resumen.vendidos),
+        recaudacion: monto_total(resumen.precio_asiento, resumen.vendidos),
     }
 }
 
@@ -426,10 +443,10 @@ fn compras_analytics_json(resumen: &ResumenCompras) -> ComprasAnalyticsJson {
     }
 }
 
-/// Monto provisorio de una compra: el precio por asiento por la cantidad de asientos.
-fn monto_total(cantidad_asientos: usize) -> u64 {
+/// Monto total de una compra o recaudación: precio unitario por cantidad de asientos.
+fn monto_total(precio_asiento: u64, cantidad_asientos: usize) -> u64 {
     let cantidad = u64::try_from(cantidad_asientos).unwrap_or(u64::MAX);
-    PRECIO_ASIENTO_DEFAULT.saturating_mul(cantidad)
+    precio_asiento.saturating_mul(cantidad)
 }
 
 /// Traduce el resultado de una compra a la respuesta que recibe el cliente.

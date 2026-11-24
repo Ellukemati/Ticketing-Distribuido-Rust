@@ -5,6 +5,7 @@
 //! Cada operación valida todo antes de modificar nada, de modo que un fallo
 //! nunca deja el evento a medio cambiar.
 
+use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::asiento::Asiento;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::estado_asiento::EstadoAsiento;
@@ -24,6 +25,7 @@ use std::collections::HashMap;
 pub struct Evento {
     id: u32,
     nombre: String,
+    precio_asiento: u64,
     asientos: Vec<Asiento>,
     /// Asientos (ordenados por id) de cada pedido que tiene reserva o compra en curso.
     pedidos: HashMap<PedidoId, Vec<u32>>,
@@ -60,10 +62,17 @@ impl Evento {
         Ok(Self {
             id,
             nombre: nombre.into(),
+            precio_asiento: PRECIO_ASIENTO_DEFAULT,
             asientos,
             pedidos: HashMap::new(),
             vendidos: 0,
         })
+    }
+
+    /// Configura el precio por asiento del evento.
+    pub fn con_precio(mut self, precio_asiento: u64) -> Self {
+        self.precio_asiento = precio_asiento;
+        self
     }
 
     /// Identificador numérico del evento.
@@ -74,6 +83,11 @@ impl Evento {
     /// Nombre descriptivo del evento.
     pub fn nombre(&self) -> &str {
         &self.nombre
+    }
+
+    /// Precio unitario de cada asiento del evento.
+    pub fn precio_asiento(&self) -> u64 {
+        self.precio_asiento
     }
 
     /// Devuelve el asiento con ese id, o `None` si no existe en el evento.
@@ -120,6 +134,7 @@ impl Evento {
             reservados,
             vendidos,
             ingresados,
+            precio_asiento: self.precio_asiento,
         }
     }
 

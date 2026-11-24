@@ -22,6 +22,7 @@
 - [05_protocolo_y_mocking_integrante1.md](desarrollo/05_protocolo_y_mocking_integrante1.md): Guía de protocolo y mocks.
 - [06_guia_concurrencia_benchmarks_integrante2.md](desarrollo/06_guia_concurrencia_benchmarks_integrante2.md): Guía inicial de concurrencia y benchmarks.
 - [07_guia_red_y_clientes_integrante3.md](desarrollo/07_guia_red_y_clientes_integrante3.md): Guía inicial de red y clientes.
+- [08_guia_demo_presentacion.md](desarrollo/08_guia_demo_presentacion.md): Guía operativa para las demos en vivo y la presentación final.
 
 ## Experimentos y Prompts
 

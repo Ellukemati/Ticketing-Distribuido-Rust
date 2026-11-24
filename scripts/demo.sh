@@ -89,10 +89,10 @@ done
 # --- Presentación --------------------------------------------------------------------------
 
 if [ -t 1 ]; then
-    NEGRITA=$'\033[1m'; VERDE=$'\033[32m'; ROJO=$'\033[31m'
-    AMARILLO=$'\033[33m'; GRIS=$'\033[90m'; RESET=$'\033[0m'
+    NEGRITA=$'\033[1;97m'; VERDE=$'\033[1;92m'; ROJO=$'\033[1;91m'
+    AMARILLO=$'\033[1;93m'; CIAN=$'\033[96m'; MAGENTA=$'\033[95m'; RESET=$'\033[0m'
 else
-    NEGRITA=""; VERDE=""; ROJO=""; AMARILLO=""; GRIS=""; RESET=""
+    NEGRITA=""; VERDE=""; ROJO=""; AMARILLO=""; CIAN=""; MAGENTA=""; RESET=""
 fi
 
 OKS=0
@@ -103,13 +103,13 @@ RESUMEN=()
 # Encabezado de un paso.
 titulo() {
     echo
-    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+    echo "${CIAN}════════════════════════════════════════════════════════════════════════${RESET}"
     echo "${NEGRITA}  $1${RESET}"
-    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+    echo "${CIAN}════════════════════════════════════════════════════════════════════════${RESET}"
 }
 
 # Explicación de lo que se está por mostrar.
-nota() { echo "${GRIS}$*${RESET}"; }
+nota() { echo "${CIAN}$*${RESET}"; }
 
 # Muestra el comando que se va a ejecutar, como si se lo hubiera tipeado.
 cmd() { echo "${AMARILLO}\$ $*${RESET}"; }
@@ -117,7 +117,8 @@ cmd() { echo "${AMARILLO}\$ $*${RESET}"; }
 # Espera ENTER (salvo en modo --auto o si no hay terminal).
 pausa() {
     if [ "$AUTO" -eq 0 ] && [ -t 0 ]; then
-        read -r -p "${NEGRITA}${AMARILLO}   ▶ [ENTER para continuar]${RESET} " _
+        sleep 0.15
+        read -r -p "${AMARILLO}   ▶ [ENTER para continuar]${RESET} " _
     fi
 }
 
@@ -254,13 +255,13 @@ limpiar() {
     wait 2>/dev/null
 }
 
-# Muestra en vivo, en gris, las peticiones que registran los nodos en sus logs.
+# Muestra en vivo, en magenta claro, las peticiones que registran los nodos en sus logs.
 iniciar_visor_peticiones() {
     [ "$PETICIONES" -eq 1 ] || return
     (
         tail -q -n 0 -F "$DEMO"/logs/nodo_*.log 2>/dev/null \
             | grep --line-buffered '^\[petición\]' \
-            | sed -u "s/^\[petición\] /${GRIS}   ▸ /; s/\$/${RESET}/"
+            | sed -u "s/^\[petición\] /${MAGENTA}   ▸ /; s/\$/${RESET}/"
     ) &
     pid_set visor $!
 }
@@ -506,9 +507,8 @@ correr_carga() {
 
 preparar() {
     titulo "PREPARACIÓN: servicios simulados y cluster de ${#IDS[@]} nodo(s)"
-    nota "Se abren dos ventanas de Terminal: una con el procesador de pagos (80 ms de latencia)"
-    nota "y otra con el servicio de mail, para seguir sus logs en vivo. Después se levantan los"
-    nota "nodos backend. Cada nodo es un proceso independiente con su propio WAL en disco."
+    nota "Se abren tres ventanas de Terminal: Mock Pagos (80 ms), Mock Mail y Cliente Analytics"
+    nota "en vivo. Después se levantan los nodos backend (cada uno en su propio proceso con WAL)."
     mostrar_topologia
 
     if [ "$COMPILAR" -eq 1 ]; then
@@ -584,14 +584,17 @@ camino_feliz() {
     mostrar_pedido "$lider" '{"tipo":"SugerirAsientos","evento_id":1,"cantidad":3}'
     pausa
 
-    nota "Comprar: reserva, cobra en el procesador de pagos, confirma y manda el mail."
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1,2,3],"cliente_id":7,"email":"hincha@fiuba.ar"}'
+    nota "Comprar en evento 1 (Final de Sudamericana - Boca Juniors vs Atlético Mineiro):"
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1,2,3],"cliente_id":7,"email":"hincha@fi.uba.ar"}'
     TICKET="$(grep -o '"tickets_ids":\["[^"]*"' <<<"$RESPUESTA" | sed 's/.*\["//; s/"//')"
-    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada (ticket $TICKET)"; else mal "la compra no se confirmó"; fi
+    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada en evento 1 (ticket $TICKET)"; else mal "la compra en evento 1 no se confirmó"; fi
+    nota "Comprar en evento 2 (Primavera Sound Buenos Aires, con precio distinto):"
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":2,"asientos":[1,2],"cliente_id":9,"email":"festival@fi.uba.ar"}'
+    if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada en evento 2"; else mal "la compra en evento 2 no se confirmó"; fi
     sleep 1
-    nota "El cobro quedó registrado en el procesador de pagos y el mail, en el servicio de mail:"
-    cmd "tail -n 1 target/demo/logs/pagos.jsonl"; tail -n 1 "$DEMO/logs/pagos.jsonl"
-    cmd "tail -n 1 target/demo/logs/mails.log"; tail -n 1 "$DEMO/logs/mails.log"
+    nota "Los cobros quedaron registrados en el procesador de pagos y los mails, en el servicio de mail:"
+    cmd "tail -n 2 target/demo/logs/pagos.jsonl"; tail -n 2 "$DEMO/logs/pagos.jsonl"
+    cmd "tail -n 2 target/demo/logs/mails.log"; tail -n 2 "$DEMO/logs/mails.log"
     pausa
 
     nota "Molinete: se presenta el ticket. La primera vez pasa; la segunda se deniega."
@@ -599,9 +602,10 @@ camino_feliz() {
     if grep -q '"permitido":true' <<<"$RESPUESTA"; then ok "primer ingreso permitido"; else mal "el primer ingreso no se permitió"; fi
     mostrar_pedido "$lider" "{\"tipo\":\"ValidarIngreso\",\"evento_id\":1,\"ticket_id\":\"$TICKET\",\"molinete_id\":2}"
     if grep -q '"permitido":false' <<<"$RESPUESTA"; then ok "segundo ingreso denegado"; else mal "el ticket entró dos veces"; fi
-    pausa
-
-    mostrar_analytics "Analytics: ventas e ingresos por evento, y contadores de cobros del nodo."
+    if [ "$ANALYTICS_EN_LINEA" -eq 1 ]; then
+        pausa
+        mostrar_analytics "Analytics: ventas e ingresos por evento, y contadores de cobros del nodo."
+    fi
     pausa
 }
 
@@ -673,7 +677,7 @@ fallas_externas() {
 
     nota "[MOCK MAIL] Bajando mock_mail: la compra se confirma igual (el mail se encola y reintenta)."
     detener mail
-    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[191],"cliente_id":10,"email":"hincha@fiuba.ar"}'
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[191],"cliente_id":10,"email":"hincha@fi.uba.ar"}'
     if grep -q '"exito":true' <<<"$RESPUESTA"; then ok "compra confirmada con el servicio de mail caído"; else mal "el mail caído rompió la compra"; fi
     nota "[MOCK MAIL] Levantando mock_mail nuevamente (la cola entrega el mail pendiente)..."
     iniciar_mail
@@ -703,7 +707,7 @@ lider_caido() {
     sleep 1
 
     nota "Disparando compra en vuelo de asientos [195, 196] al líder (nodo $nodo)..."
-    pedir "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[195,196],"cliente_id":50,"email":"failover@fiuba.ar"}' >/dev/null 2>&1 &
+    pedir "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[195,196],"cliente_id":50,"email":"failover@fi.uba.ar"}' >/dev/null 2>&1 &
     local pid_compra=$!
     sleep 0.5
 

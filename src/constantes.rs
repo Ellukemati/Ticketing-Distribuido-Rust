@@ -229,7 +229,7 @@ pub const ANCHO_SEPARADOR_CONSOLA: usize = 95;
 pub const EVENTO_DEFAULT_ID: u32 = 1;
 
 /// Nombre del evento inicial precargado en el mock.
-pub const EVENTO_DEFAULT_NOMBRE: &str = "Final de Campeonato - BestEffort Arena";
+pub const EVENTO_DEFAULT_NOMBRE: &str = "Final de Sudamericana - Boca Juniors vs Atlético Mineiro";
 
 /// Cantidad de filas por defecto en el estadio del mock de referencia.
 pub const EVENTO_DEFAULT_FILAS: u32 = 10;

@@ -9,7 +9,7 @@ use crate::protocolo::respuesta_pago_json::RespuestaPagoJson;
 use crate::protocolo::solicitud_pago_json::SolicitudPagoJson;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{create_dir_all, File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -45,11 +45,14 @@ impl ServidorMockPagos {
             let _ = create_dir_all(padre);
         }
 
-        println!("[MOCK PAGOS] Servidor escuchando en {}", direccion);
-        println!(
+        Self::imprimir_consola(&format!(
+            "[MOCK PAGOS] Servidor escuchando en {}",
+            direccion
+        ));
+        Self::imprimir_consola(&format!(
             "[MOCK PAGOS] Latencia: {}ms | Forzar rechazo: {} | Forzar error: {}",
             self.config.latencia_ms, self.config.forzar_rechazo, self.config.forzar_error
-        );
+        ));
 
         for stream in listener.incoming() {
             match stream {
@@ -166,7 +169,7 @@ impl ServidorMockPagos {
                 }
             };
 
-            println!("{log_consola}");
+            Self::imprimir_consola(&log_consola);
 
             if es_nueva {
                 Self::registrar_log(&config.ruta_log, &solicitud, &respuesta, &archivo_log);
@@ -176,6 +179,26 @@ impl ServidorMockPagos {
         }
 
         Ok(())
+    }
+
+    /// Imprime una línea de consola coloreada si stdout es una terminal interactiva.
+    fn imprimir_consola(linea: &str) {
+        if !io::stdout().is_terminal() {
+            println!("{linea}");
+            return;
+        }
+        let color = if linea.contains("-> APROBADO") {
+            "\x1b[1;92m"
+        } else if linea.contains("-> ERROR") {
+            "\x1b[1;91m"
+        } else if linea.contains("-> RECHAZADO") {
+            "\x1b[1;93m"
+        } else if linea.contains("REINTENTO") || linea.contains("CONSULTA") {
+            "\x1b[1;95m"
+        } else {
+            "\x1b[1;96m"
+        };
+        println!("{color}{linea}\x1b[0m");
     }
 
     fn escribir_respuesta(

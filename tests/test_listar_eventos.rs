@@ -12,7 +12,7 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
-use tp_besteffort::constantes::TTL_RESERVA_MS_DEFAULT;
+use tp_besteffort::constantes::{PRECIO_ASIENTO_DEFAULT, TTL_RESERVA_MS_DEFAULT};
 use tp_besteffort::dominio::{Evento, MotorReserva, ResumenEvento};
 use tp_besteffort::persistencia::{GestorWal, MotorConWal};
 use tp_besteffort::protocolo::{
@@ -52,6 +52,7 @@ fn resumen_nuevo(id: u32, nombre: &str, total: usize) -> ResumenEvento {
         reservados: 0,
         vendidos: 0,
         ingresados: 0,
+        precio_asiento: PRECIO_ASIENTO_DEFAULT,
     }
 }
 

@@ -87,10 +87,10 @@ done
 # --- Presentación --------------------------------------------------------------------------
 
 if [ -t 1 ]; then
-    NEGRITA=$'\033[1m'; VERDE=$'\033[32m'; ROJO=$'\033[31m'
-    AMARILLO=$'\033[33m'; GRIS=$'\033[90m'; RESET=$'\033[0m'
+    NEGRITA=$'\033[1;97m'; VERDE=$'\033[1;92m'; ROJO=$'\033[1;91m'
+    AMARILLO=$'\033[1;93m'; CIAN=$'\033[96m'; MAGENTA=$'\033[95m'; RESET=$'\033[0m'
 else
-    NEGRITA=""; VERDE=""; ROJO=""; AMARILLO=""; GRIS=""; RESET=""
+    NEGRITA=""; VERDE=""; ROJO=""; AMARILLO=""; CIAN=""; MAGENTA=""; RESET=""
 fi
 
 OKS=0
@@ -100,17 +100,18 @@ RESUMEN=()
 
 titulo() {
     echo
-    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+    echo "${CIAN}════════════════════════════════════════════════════════════════════════${RESET}"
     echo "${NEGRITA}  $1${RESET}"
-    echo "${NEGRITA}════════════════════════════════════════════════════════════════════════${RESET}"
+    echo "${CIAN}════════════════════════════════════════════════════════════════════════${RESET}"
 }
 
-nota() { echo "${GRIS}$*${RESET}"; }
+nota() { echo "${CIAN}$*${RESET}"; }
 cmd() { echo "${AMARILLO}\$ $*${RESET}"; }
 
 pausa() {
     if [ "$AUTO" -eq 0 ] && [ -t 0 ]; then
-        read -r -p "${NEGRITA}${AMARILLO}   ▶ [ENTER para continuar]${RESET} " _
+        sleep 0.15
+        read -r -p "${AMARILLO}   ▶ [ENTER para continuar]${RESET} " _
     fi
 }
 
@@ -295,7 +296,7 @@ iniciar_visor_peticiones() {
     (
         tail -q -n 0 -F "$DEMO"/logs/nodo_*.log 2>/dev/null \
             | grep --line-buffered '^\[petición\]' \
-            | sed -u "s/^\[petición\] /${GRIS}   ▸ /; s/\$/${RESET}/"
+            | sed -u "s/^\[petición\] /${MAGENTA}   ▸ /; s/\$/${RESET}/"
     ) &
     pid_set visor $!
 }
@@ -703,6 +704,17 @@ escenario_sobrecarga_aleatoria() {
     pausa
 }
 
+reportes() {
+    titulo "REPORTES IMPOSITIVOS (MULTI-EVENTO)"
+    nota "Proceso diario (ventas por evento con su precio) y proceso mensual (operaciones de pago):"
+    cmd "reporte_batch --tipo diario --fecha $(date -u +%F) --dir target/demo_multiples_eventos/datos"
+    "$BIN/reporte_batch" --tipo diario --fecha "$(date -u +%F)" --dir "$DEMO/datos"
+    echo
+    cmd "reporte_batch --tipo mensual --periodo $(date -u +%Y-%m) --dir target/demo_multiples_eventos/datos"
+    "$BIN/reporte_batch" --tipo mensual --periodo "$(date -u +%Y-%m)" --dir "$DEMO/datos"
+    pausa
+}
+
 resumen_final() {
     local linea
     titulo "RESUMEN"
@@ -734,4 +746,5 @@ case "$ESCENARIO" in
         ;;
 esac
 
+reportes
 resumen_final

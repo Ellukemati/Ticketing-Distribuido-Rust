@@ -350,12 +350,22 @@ impl ConfigRed {
                         ruta.display()
                     )
                 })?;
-            let evento = Evento::nuevo(id, nombre, filas, asientos_por_fila).map_err(|error| {
-                format!(
-                    "Evento inválido en [{nombre_seccion}] de '{}': {error}",
-                    ruta.display()
-                )
-            })?;
+            let mut evento =
+                Evento::nuevo(id, nombre, filas, asientos_por_fila).map_err(|error| {
+                    format!(
+                        "Evento inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+            if let Some(precio_texto) = seccion.get("precio") {
+                let precio: u64 = precio_texto.parse().map_err(|error| {
+                    format!(
+                        "precio inválido en [{nombre_seccion}] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+                evento = evento.con_precio(precio);
+            }
             resultado.push(evento);
         }
 
