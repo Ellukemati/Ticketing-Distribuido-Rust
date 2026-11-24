@@ -3,12 +3,24 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use tp_besteffort::cluster::{EstadoCluster, NodoPar};
-use tp_besteffort::dominio::MotorReservaMock;
+use tp_besteffort::concurrencia::MotorMutex;
+use tp_besteffort::constantes::{
+    EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
+    EVENTO_DEFAULT_NOMBRE,
+};
+use tp_besteffort::dominio::Evento;
 use tp_besteffort::protocolo::RespuestaServidor;
 use tp_besteffort::red::SesionCliente;
 
 fn nueva_sesion() -> SesionCliente {
-    SesionCliente::nuevo(Arc::new(MotorReservaMock::nuevo()))
+    let evento = Evento::nuevo(
+        EVENTO_DEFAULT_ID,
+        EVENTO_DEFAULT_NOMBRE,
+        EVENTO_DEFAULT_FILAS,
+        EVENTO_DEFAULT_ASIENTOS_POR_FILA,
+    )
+    .expect("Evento por defecto válido");
+    SesionCliente::nuevo(Arc::new(MotorMutex::nuevo(vec![evento])))
 }
 
 fn procesar(sesion: &SesionCliente, linea: &str) -> RespuestaServidor {

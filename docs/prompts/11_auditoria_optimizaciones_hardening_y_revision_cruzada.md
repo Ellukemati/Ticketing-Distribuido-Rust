@@ -101,7 +101,7 @@ tengo estos arreglos y revision del otro cliente. hace todo lo que te parezca bi
 1. **Micro-ventana y solapamiento en la barrera `promoviendo`:** `NodoControl::publicar_cambios` publicaba `RolNodo::Lider` antes de invocar al observador, y un `AtomicBool` podía apagarse prematuramente ante una oscilación `Lider -> Seguidor -> Lider`. **Corrección:** se invoca `al_cambiar_lider` *antes* de publicar en `self.publicado` y se cambió a `Arc<AtomicUsize>` (`fetch_add`/`fetch_sub`).
 2. **WAL del Follower sin rollback si falla `aplicar_ram()`:** se agregó `aplicar_replicado_con_offset` y `revertir_ultimo` en `MotorConWal::aplicar_registro_replicado_wal`.
 3. **Hilos detached sin cota en `ReplicadorCluster`:** ante un Follower en *blackhole*, spawnear un hilo por escritura podía agotar `RLIMIT_NPROC`. **Corrección:** se reemplazó por workers persistentes por par alimentados por `sync_channel(64)`.
-4. **Default peligroso de `puede_ingresar()` en `MotorReservaMock`:** se implementó explícitamente en `MotorReservaMock` para evitar escribir `MolineteIngreso` inválidos al WAL si se lo envuelve en `MotorConWal`.
+4. **Eliminación de `MotorReservaMock` legacy:** primero se corrigió su default de `puede_ingresar()` y luego, tras auditar si quedaba código residual de la semana 1, se eliminó `src/dominio/motor_reserva_mock.rs` migrando los 2 tests restantes (`test_red_sesion.rs` y `test_servidor_tcp_async.rs`) a `MotorMutex`.
 5. **Cola con espacios sin `\n` en `WalEvento::escanear_streaming`:** se marcó `texto.is_empty() && !termina_en_salto` como cola corrupta para truncarla físicamente al reabrir.
 
 ### Hallazgos corregidos tras la 2.ª revisión cruzada
