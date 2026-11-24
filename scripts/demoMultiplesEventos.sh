@@ -8,8 +8,13 @@
 # Uso:  ./scripts/demoMultiplesEventos.sh [--escenario NOMBRE] [--config ARCHIVO]
 #                                       [--clientes N] [--auto] [--sin-compilar]
 #                                       [--sin-peticiones] [--listar] [--ayuda]
+#                                       [--recuperacion-compra-huerfana]
 #   (sin --escenario)  corre compras-eventos-distintos
 #   --escenario NOMBRE  escenario a ejecutar (ver --listar)
+#   --recuperacion-compra-huerfana
+#                       atajo del escenario de failover + reconciliación de
+#                       compra huérfana (equivalente a
+#                       --escenario recuperacion-compra-huerfana)
 #   --config ARCHIVO    topología y cartelera (por defecto configs/cluster_5_nodos.ini)
 #   --clientes N        clientes por evento (default 40; en sobrecarga-aleatoria, si
 #                       N ≤ capacidad se usa capacidad+40 para forzar exceso)
@@ -27,6 +32,10 @@
 #       Más clientes que butacas en cada evento. Cada cliente elige un asiento al
 #       azar dentro de la capacidad. Ráfagas en paralelo (tormenta apilada entre
 #       eventos); sin sobreventa.
+#   recuperacion-compra-huerfana
+#       Ventas previas en el líder, mock_pagos lento (2 s), compra en vuelo y
+#       kill -9 al líder a mitad del cobro. El nuevo líder reconcilia la reserva
+#       huérfana (solo_consulta / idempotencia) sin cobrar doble.
 #
 # Compatible con Bash 3.2 (macOS). Los datos quedan en target/demo_multiples_eventos/
 # (no toca data/ ni target/demo/). Al terminar (o con Ctrl+C) apaga lo que levantó.
@@ -69,11 +78,14 @@ while [ $# -gt 0 ]; do
             CLIENTES_POR_EVENTO="$2"
             shift
             ;;
+        --recuperacion-compra-huerfana)
+            ESCENARIO="recuperacion-compra-huerfana"
+            ;;
         --ayuda | -h)
             awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"
             exit 0
             ;;
-        compras-eventos-distintos | sobrecarga-aleatoria)
+        compras-eventos-distintos | sobrecarga-aleatoria | recuperacion-compra-huerfana)
             ESCENARIO="$1"
             ;;
         *)
@@ -129,6 +141,9 @@ listar_escenarios() {
     echo "      Más clientes que butacas en cada evento de la cartelera."
     echo "      Cada cliente compra un asiento al azar dentro de la capacidad del evento."
     echo "      Ráfagas en paralelo (cientos de clientes apilados); sin sobreventa."
+    echo "  recuperacion-compra-huerfana  (también: --recuperacion-compra-huerfana)"
+    echo "      Ventas previas en el líder; luego caída del líder a mitad de un cobro"
+    echo "      lento. El nuevo líder reconcilia la compra huérfana sin cobro doble."
 }
 
 if [ "$SOLO_LISTAR" -eq 1 ]; then
@@ -412,8 +427,19 @@ iniciar_en_terminal() {
 }
 
 iniciar_pagos() {
-    iniciar_en_terminal pagos "Mock Pagos" \
-        "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms 80 --log "$DEMO/logs/pagos.jsonl"
+    local titulo="Mock Pagos"
+    local latencia="80"
+    case " $* " in
+        *" --forzar-rechazo "*) titulo="Mock Pagos (rechazo forzado)" ;;
+        *" --latencia-ms "*) titulo="Mock Pagos (latencia extendida)"; latencia="" ;;
+    esac
+    if [ -n "$latencia" ]; then
+        iniciar_en_terminal pagos "$titulo" \
+            "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --latencia-ms "$latencia" --log "$DEMO/logs/pagos.jsonl" "$@"
+    else
+        iniciar_en_terminal pagos "$titulo" \
+            "$BIN/mock_pagos" --puerto "$PUERTO_PAGOS" --log "$DEMO/logs/pagos.jsonl" "$@"
+    fi
 }
 
 iniciar_mail() {
@@ -425,6 +451,24 @@ iniciar_analytics() {
     local config_rel="${CONFIG#"$RAIZ"/}"
     iniciar_en_terminal analytics "Cliente Analytics" \
         "$BIN/cliente_analytics" --config "$config_rel" --limpiar
+}
+
+# Apaga el proceso registrado para `$1`. Puede no ser hijo de este script (otra terminal).
+detener() {
+    local clave="$1"
+    local pid i=0
+    pid="$(pid_get "$clave")"
+    if [ -n "$pid" ]; then
+        kill "$pid" 2>/dev/null
+        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 50 ]; do
+            sleep 0.1
+            i=$((i + 1))
+        done
+        kill -9 "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+    fi
+    pid_clear "$clave"
+    rm -f "$DEMO/pids/${clave}.pid"
 }
 
 pedir() {
@@ -463,6 +507,12 @@ mostrar_pedido() {
     RESPUESTA="$(pedir "$1" "$2")"
     echo "$RESPUESTA"
 }
+
+# Valor numérico de la primera aparición de una clave en un JSON (por la entrada estándar).
+numero_json() { grep -o "\"$1\":[0-9]*" | head -1 | cut -d: -f2; }
+
+# Entradas vendidas del evento 1, según el nodo `$1` (misma métrica que demo.sh paso 6).
+vendidas() { pedir "$1" '{"tipo":"ConsultarAnalytics"}' | numero_json entradas_vendidas; }
 
 # Extrae entradas_vendidas del bloque de analytics cuyo evento_id es `$2`.
 vendidas_evento() {
@@ -704,6 +754,142 @@ escenario_sobrecarga_aleatoria() {
     pausa
 }
 
+# Equivalente modular del paso 6 de demo.sh: ventas previas en el líder, compra en
+# vuelo con mock_pagos lento y kill -9; el nuevo líder reconcilia la huérfana.
+escenario_recuperacion_compra_huerfana() {
+    titulo "ESCENARIO: recuperación de compra huérfana (caída del líder a mitad del cobro)"
+    nota "1) Se concretan ventas en el líder (estado previo replicable)."
+    nota "2) mock_pagos con 2 s de latencia + compra en vuelo [195, 196] + kill -9 al líder."
+    nota "3) Elección de nuevo líder y reconciliación de la reserva huérfana (solo_consulta)."
+    if [ "${#IDS[@]}" -lt 2 ]; then
+        aviso "el cluster tiene un solo nodo: no hay otro que pueda ocupar el lugar del líder"
+        return
+    fi
+
+    local lider nodo inicio nuevo segundos ahora esperado_con_huerfana vendidas_antes
+    local evento_principal=1 asientos_huerfanos='[195,196]' delta_huerfana=2
+    local otro="" id puerto
+
+    lider="$(puerto_lider)"
+    if [ -z "$lider" ]; then
+        mal "no hay líder para el escenario de compra huérfana"
+        return
+    fi
+    nodo="$(nodo_del_puerto "$lider")"
+
+    # --- Ventas previas en el líder (requisito: estado con ventas antes de la caída) ---
+    nota "Ventas previas en el líder (nodo $nodo, puerto $lider) antes de simular la caída:"
+    mostrar_pedido "$lider" '{"tipo":"ListarEventos"}'
+    pausa
+
+    nota "Compra confirmada en evento 1 (asientos [1, 2, 3]):"
+    mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":1,"asientos":[1,2,3],"cliente_id":7,"email":"hincha@fi.uba.ar"}'
+    if [ "${#EVENTOS[@]}" -ge 2 ]; then
+        nota "Compra confirmada en evento 2 (asientos [1, 2]):"
+        mostrar_pedido "$lider" '{"tipo":"ReservarAsientos","evento_id":2,"asientos":[1,2],"cliente_id":9,"email":"festival@fi.uba.ar"}'
+    fi
+    sleep 0.5
+
+    vendidas_antes="$(vendidas_evento "$lider" "$evento_principal")"
+    vendidas_antes="${vendidas_antes:-0}"
+    if [ "$vendidas_antes" -lt 1 ]; then
+        mal "no quedaron ventas previas en el líder (evento $evento_principal: $vendidas_antes)"
+        return
+    fi
+    ok "líder con ventas previas en evento $evento_principal: $vendidas_antes entradas"
+    echo "Líder actual: nodo $nodo (puerto $lider), evento $evento_principal con $vendidas_antes vendidas."
+    pausa
+
+    # --- Compra en vuelo + caída del líder ---
+    nota "[MOCK PAGOS] Reiniciando mock_pagos con --latencia-ms 2000 para interceptar la compra en vuelo..."
+    detener pagos
+    iniciar_pagos --latencia-ms 2000
+    sleep 1
+
+    nota "Disparando compra en vuelo de asientos $asientos_huerfanos al líder (nodo $nodo)..."
+    pedir "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":$evento_principal,\"asientos\":$asientos_huerfanos,\"cliente_id\":50,\"email\":\"failover@fi.uba.ar\"}" >/dev/null 2>&1 &
+    local pid_compra=$!
+    sleep 0.5
+
+    cmd "kill -9 $(pid_get "nodo$nodo")   # el líder cae a mitad del cobro"
+    kill -9 "$(pid_get "nodo$nodo")" 2>/dev/null
+    wait "$(pid_get "nodo$nodo")" 2>/dev/null
+    pid_clear "nodo$nodo"
+    wait "$pid_compra" 2>/dev/null || true
+
+    inicio=$(date +%s)
+    nuevo="$(esperar_lider 40)"
+    if [ -z "$nuevo" ]; then
+        mal "no se eligió un nuevo líder"
+        detener pagos
+        iniciar_pagos
+        return
+    fi
+    segundos=$(( $(date +%s) - inicio ))
+    printf 'Nuevo líder: nodo %s (puerto %s), elegido en ~%s s.\n' "$(nodo_del_puerto "$nuevo")" "$nuevo" "$segundos"
+    ok "el cluster eligió un nuevo líder sin intervención (nodo $(nodo_del_puerto "$nuevo"))"
+
+    # Importante: NO reiniciar mock_pagos todavía. El nuevo líder publica Rol=Líder
+    # antes de terminar la barrera (SyncWal + ResolutorHuerfanas). El resolutor
+    # consulta con solo_consulta y mock_pagos aún tiene 2 s de latencia; si
+    # matamos el mock ahora, borramos el caché de idempotencia (TX de la compra
+    # en vuelo) y la consulta falla como Incierto → asientos quedan reservados.
+    esperado_con_huerfana=$((vendidas_antes + delta_huerfana))
+    nota "Esperando barrera de promoción (ResolutorHuerfanas + solo_consulta, latencia 2 s)..."
+    nota "mock_pagos sigue vivo con el caché de la compra en vuelo."
+    local limite_espera=$(($(date +%s) + 25)) nodo_nuevo
+    nodo_nuevo="$(nodo_del_puerto "$nuevo")"
+    ahora="$(vendidas_evento "$nuevo" "$evento_principal")"
+    ahora="${ahora:-0}"
+    while [ "$(date +%s)" -lt "$limite_espera" ] && [ "$ahora" -lt "$esperado_con_huerfana" ]; do
+        if grep -q '\[FAILOVER\] Huérfanas resueltas' "$DEMO/logs/nodo_${nodo_nuevo}.log" 2>/dev/null; then
+            # El resolutor ya imprimió; damos un instante a que el motor asiente.
+            sleep 0.3
+            ahora="$(vendidas_evento "$nuevo" "$evento_principal")"
+            ahora="${ahora:-0}"
+            break
+        fi
+        sleep 0.4
+        ahora="$(vendidas_evento "$nuevo" "$evento_principal")"
+        ahora="${ahora:-0}"
+    done
+
+    for id in "${IDS[@]}"; do
+        puerto="${PUERTO_CLIENTES[$id]}"
+        [ "$puerto" != "$nuevo" ] && [ "$puerto" != "$lider" ] && otro="$puerto"
+    done
+    if [ -n "$otro" ]; then
+        nota "Los demás nodos ya redirigen escrituras y analytics al nuevo líder:"
+        mostrar_pedido "$otro" '{"tipo":"ConsultarAnalytics"}'
+        pausa
+    fi
+
+    nota "¿El nuevo líder conservó las ventas anteriores Y confirmó la compra en vuelo $asientos_huerfanos?"
+    ahora="$(vendidas_evento "$nuevo" "$evento_principal")"
+    ahora="${ahora:-0}"
+    echo "Entradas vendidas (evento $evento_principal) vistas por el nuevo líder: $ahora"
+    echo "  (antes de la caída: $vendidas_antes; +$delta_huerfana de la compra en vuelo = $esperado_con_huerfana)."
+    if grep -q '\[FAILOVER\] Huérfanas resueltas' "$DEMO/logs/nodo_${nodo_nuevo}.log" 2>/dev/null; then
+        grep '\[FAILOVER\] Huérfanas resueltas' "$DEMO/logs/nodo_${nodo_nuevo}.log" | tail -1
+    fi
+    if [ "$ahora" = "$esperado_con_huerfana" ]; then
+        ok "failover completo: ventas previas conservadas y compra huérfana confirmada (solo_consulta)"
+    elif [ "$ahora" = "$vendidas_antes" ]; then
+        ok "las ventas previas se conservaron tras el failover ($ahora)"
+        aviso "la compra en vuelo aún no figura confirmada (esperadas $esperado_con_huerfana)"
+    else
+        aviso "ventas tras failover: $ahora (esperadas: $esperado_con_huerfana)"
+    fi
+
+    mostrar_pedido "$nuevo" '{"tipo":"ListarEventos"}'
+
+    # Recién ahora restauramos latencia normal (el caché de idempotencia ya no hace falta).
+    nota "[MOCK PAGOS] Restaurando mock_pagos con latencia normal (80 ms)..."
+    detener pagos
+    iniciar_pagos
+    pausa
+}
+
 reportes() {
     titulo "REPORTES IMPOSITIVOS (MULTI-EVENTO)"
     nota "Proceso diario (ventas por evento con su precio) y proceso mensual (operaciones de pago):"
@@ -739,6 +925,9 @@ case "$ESCENARIO" in
         ;;
     sobrecarga-aleatoria)
         escenario_sobrecarga_aleatoria
+        ;;
+    recuperacion-compra-huerfana)
+        escenario_recuperacion_compra_huerfana
         ;;
     *)
         echo "Escenario desconocido: $ESCENARIO (usar --listar)" >&2

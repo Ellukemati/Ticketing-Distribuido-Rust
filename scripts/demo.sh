@@ -728,10 +728,29 @@ lider_caido() {
     segundos="$(echo "$(date +%s.%N) - $inicio" | bc)"
     printf 'Nuevo líder: nodo %s (puerto %s), elegido en %.1f s.\n' "$(nodo_del_puerto "$nuevo")" "$nuevo" "$segundos"
     ok "el cluster eligió un nuevo líder sin intervención (nodo $(nodo_del_puerto "$nuevo"))"
-    # Damos un instante a que finalice la barrera de promoción (sincronizar_con_pares + ResolutorHuerfanas).
-    sleep 1
-    detener pagos
-    iniciar_pagos
+
+    # No reiniciar mock_pagos todavía: el Rol=Líder se publica antes de terminar
+    # SyncWal + ResolutorHuerfanas. Con --latencia-ms 2000 la consulta solo_consulta
+    # tarda ~2 s; si matamos el mock acá, borramos el caché de idempotencia y la
+    # huérfana queda como reserva pendiente.
+    local ahora esperado_con_huerfana nodo_nuevo limite_espera
+    esperado_con_huerfana=$((VENDIDAS_ANTES + 2))
+    nodo_nuevo="$(nodo_del_puerto "$nuevo")"
+    nota "Esperando barrera de promoción (ResolutorHuerfanas + solo_consulta) con mock_pagos intacto..."
+    limite_espera=$(($(date +%s) + 25))
+    ahora="$(vendidas "$nuevo")"
+    ahora="${ahora:-0}"
+    while [ "$(date +%s)" -lt "$limite_espera" ] && [ "$ahora" -lt "$esperado_con_huerfana" ]; do
+        if grep -q '\[FAILOVER\] Huérfanas resueltas' "$DEMO/logs/nodo_${nodo_nuevo}.log" 2>/dev/null; then
+            sleep 0.3
+            ahora="$(vendidas "$nuevo")"
+            ahora="${ahora:-0}"
+            break
+        fi
+        sleep 0.4
+        ahora="$(vendidas "$nuevo")"
+        ahora="${ahora:-0}"
+    done
 
     local otro="" id
     for id in "${IDS[@]}"; do
@@ -746,18 +765,22 @@ lider_caido() {
 
     mostrar_analytics "Analytics apuntando al nuevo líder:"
     nota "¿El nuevo líder conservó las ventas anteriores Y confirmó la compra en vuelo [195, 196]?"
-    local ahora esperado_con_huerfana
     ahora="$(vendidas "$nuevo")"
-    esperado_con_huerfana=$((VENDIDAS_ANTES + 2))
+    ahora="${ahora:-0}"
     echo "Entradas vendidas vistas por el nuevo líder: $ahora (antes de la caída: $VENDIDAS_ANTES; +2 de la compra en vuelo = $esperado_con_huerfana)."
     if [ "$ahora" = "$esperado_con_huerfana" ]; then
         ok "failover completo: ventas conservadas y compra en vuelo confirmada automáticamente (solo_consulta)"
     elif [ "$ahora" = "$VENDIDAS_ANTES" ]; then
         ok "las ventas previas se conservaron tras el failover ($ahora)"
+        aviso "la compra en vuelo aún no figura confirmada (esperadas $esperado_con_huerfana)"
     else
         aviso "ventas tras failover: $ahora (esperadas: $esperado_con_huerfana)"
     fi
     VENDIDAS_ANTES="$ahora"
+
+    nota "[MOCK PAGOS] Restaurando mock_pagos con latencia normal (80 ms)..."
+    detener pagos
+    iniciar_pagos
     pausa
 }
 
