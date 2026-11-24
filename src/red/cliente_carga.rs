@@ -1,12 +1,15 @@
 //! Cliente de carga: muchos clientes que actúan a la vez contra un nodo backend.
 
-use crate::constantes::{EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS};
+use crate::constantes::{
+    EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, MAX_HILOS_CLIENTE_CARGA,
+};
 use crate::protocolo::{
     IngresoRequestJson, ReservarRequestJson, RespuestaServidor, SolicitudCliente,
 };
 use crate::red::escenario_carga::EscenarioCarga;
 use crate::red::pedido_al_lider::pedir_al_lider;
 use crate::red::resultado_carga::ResultadoCarga;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -87,14 +90,18 @@ impl ClienteCarga {
             self.semilla
         };
 
-        // Usamos (Mutex<Option<bool>>, Condvar) en vez de Barrier para evitar deadlock si el SO
-        // rechaza crear algún hilo: en caso de error despertamos a los ya creados para que salgan.
+        // Pool acotado de hilos (hasta `MAX_HILOS_CLIENTE_CARGA`) sincronizados con
+        // `(Mutex<Option<bool>>, Condvar)`: despacha miles de clientes sin agotar `RLIMIT_NPROC`
+        // ni bloquear en `Barrier` si el SO rechaza crear un hilo.
+        let cantidad_hilos = self.clientes.min(MAX_HILOS_CLIENTE_CARGA);
         let compuerta = (Mutex::new(None::<bool>), Condvar::new());
+        let siguiente = AtomicUsize::new(0);
         type SalidaCliente = (Result<bool, String>, Duration);
         let salidas: Result<Vec<SalidaCliente>, String> = thread::scope(|s| {
-            let mut hilos = Vec::with_capacity(self.clientes);
-            for indice in 0..self.clientes {
+            let mut hilos = Vec::with_capacity(cantidad_hilos);
+            for numero_hilo in 0..cantidad_hilos {
                 let compuerta = &compuerta;
+                let siguiente = &siguiente;
                 let spawned = thread::Builder::new().spawn_scoped(s, move || {
                     let (lock, cvar) = compuerta;
                     let mut estado = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -104,11 +111,19 @@ impl ClienteCarga {
                     let ejecutar = *estado == Some(true);
                     drop(estado);
                     if !ejecutar {
-                        return (Err(String::from("ejecución cancelada")), Duration::ZERO);
+                        return Vec::new();
                     }
-                    let inicio = Instant::now();
-                    let resultado = self.un_cliente(escenario, indice, semilla);
-                    (resultado, inicio.elapsed())
+                    let mut locales = Vec::new();
+                    loop {
+                        let indice = siguiente.fetch_add(1, Ordering::Relaxed);
+                        if indice >= self.clientes {
+                            break;
+                        }
+                        let inicio = Instant::now();
+                        let resultado = self.un_cliente(escenario, indice, semilla);
+                        locales.push((resultado, inicio.elapsed()));
+                    }
+                    locales
                 });
                 match spawned {
                     Ok(hilo) => hilos.push(hilo),
@@ -120,7 +135,7 @@ impl ClienteCarga {
                             let _ = hilo.join();
                         }
                         return Err(format!(
-                            "No se pudo crear el hilo cliente #{indice}: {error}"
+                            "No se pudo crear el hilo worker #{numero_hilo} (probá con menos clientes): {error}"
                         ));
                     }
                 }
@@ -130,17 +145,17 @@ impl ClienteCarga {
             *lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(true);
             cvar.notify_all();
 
-            Ok(hilos
-                .into_iter()
-                .map(|hilo| {
-                    hilo.join().unwrap_or_else(|_| {
-                        (
-                            Err(String::from("un cliente entró en pánico")),
-                            Duration::ZERO,
-                        )
-                    })
-                })
-                .collect())
+            let mut todas = Vec::with_capacity(self.clientes);
+            for hilo in hilos {
+                match hilo.join() {
+                    Ok(locales) => todas.extend(locales),
+                    Err(_) => todas.push((
+                        Err(String::from("un cliente entró en pánico")),
+                        Duration::ZERO,
+                    )),
+                }
+            }
+            Ok(todas)
         });
 
         Ok(self.resumir(escenario, &salidas?))

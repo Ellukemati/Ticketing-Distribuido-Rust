@@ -61,6 +61,9 @@ pub const PAUSA_ERROR_ACCEPT_MS: u64 = 50;
 /// Capacidad máxima de la cola acotada de comandos por hilo dueño en `MotorMpsc`.
 pub const CAPACIDAD_BUZON_EVENTO: usize = 4_096;
 
+/// Cantidad máxima de hilos simultáneos que crea `ClienteCarga` para despachar ráfagas grandes.
+pub const MAX_HILOS_CLIENTE_CARGA: usize = 256;
+
 // ============================================================================
 // Cluster: plano de control
 // ============================================================================
