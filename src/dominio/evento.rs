@@ -20,7 +20,7 @@ use std::collections::HashMap;
 /// como libre, pero conserva su estado hasta que otro pedido lo toma o se invoca
 /// [`Evento::liberar_vencidos`]. Mientras eso no ocurra, el pedido original aún
 /// puede confirmar.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evento {
     id: u32,
     nombre: String,
