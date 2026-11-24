@@ -20,6 +20,7 @@ pub fn servir_compartida(sesion: Arc<SesionCliente>) -> SocketAddr {
     thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_io()
+            .enable_time()
             .build()
             .expect("crear el runtime");
         runtime.block_on(async move {

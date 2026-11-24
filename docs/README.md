@@ -10,6 +10,8 @@
 - [04_reglas_dominio.md](diseno/04_reglas_dominio.md): Reglas de reservas en 2 fases, TTL y "Sugerir N".
 - [05_diseno_variantes_concurrencia.md](diseno/05_diseno_variantes_concurrencia.md): Diseño de `MotorMutex` vs `MotorMpsc` y benchmark de concurrencia.
 - [06_guia_integracion_wal_backend.md](diseno/06_guia_integracion_wal_backend.md): Guía para integrar el WAL y failover en `nodo_backend` y `cluster`.
+- [07_diseno_plano_control_cluster.md](diseno/07_diseno_plano_control_cluster.md): Diseño del plano de control del cluster, heartbeats y elección Chang-Roberts.
+- [08_mejoras_y_limitaciones_conocidas.md](diseno/08_mejoras_y_limitaciones_conocidas.md): Cambios de diseño, mejoras aplicadas y limitaciones conocidas para el informe final.
 
 ## Guías de Desarrollo y Reuniones (`docs/desarrollo/`)
 

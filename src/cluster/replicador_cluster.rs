@@ -1,17 +1,21 @@
-//! Replicador semi-sincrónico del WAL con quórum de mayoría sobre el puerto de control.
+//! Replicador semi-sincrónico del WAL con quórum de mayoría y conexiones persistentes por par.
 
-use crate::cluster::conexion_control::enviar_esperando_ack;
-use crate::cluster::mensaje_control::MensajeControl;
+use crate::cluster::conexion_control::{conectar, leer_linea};
 use crate::cluster::nodo_par::NodoPar;
-use crate::constantes::TIMEOUT_REPLICACION_MS_DEFAULT;
+use crate::cluster::respuesta_control::RespuestaControl;
+use crate::cluster::trabajo_replicacion::TrabajoReplicacion;
+use crate::constantes::{CAPACIDAD_COLA_REPLICACION_PAR, TIMEOUT_REPLICACION_MS_DEFAULT};
 use crate::persistencia::{ErrorPersistencia, RegistroWalEvento, ReplicadorWal};
-use std::sync::mpsc;
+use std::io::{self, BufReader, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Envía cada [`RegistroWalEvento`] del Líder a los demás miembros y exige quórum de mayoría.
 ///
-/// # Política de Quórum
+/// # Política de Quórum y Conexiones Persistentes
 /// Para un cluster de $N$ nodos configurados, el quórum de mayoría es $\lfloor N/2 \rfloor + 1$.
 /// Como el Líder ya persistió el registro en su WAL local, necesita al menos
 /// `acks_requeridos = N / 2` ACKs de followers:
@@ -20,25 +24,30 @@ use std::time::Duration;
 /// - $N = 3$: 1 ACK (2 de 3; tolera 1 caída)
 /// - $N = 5$: 2 ACKs (3 de 5; tolera 2 caídas)
 ///
-/// Si no alcanza el quórum dentro de `timeout`, retorna `Err` para que `MotorConWal` aborte
-/// la operación y evite ventas sin respaldo ante particiones de red (*split-brain*).
+/// Cada par cuenta con un único hilo worker y una conexión TCP persistente con reconexión
+/// automática, alimentado por un `SyncSender` acotado (`64`). Esto evita
+/// crear hilos por escritura, amortiza el handshake TCP y retorna apenas se alcanza el quórum
+/// sin esperar el timeout de un par lento o caído.
 pub struct ReplicadorCluster {
-    pares: Vec<NodoPar>,
+    canales_pares: Vec<SyncSender<TrabajoReplicacion>>,
     acks_requeridos: usize,
     timeout: Duration,
 }
 
 impl ReplicadorCluster {
-    /// Crea un replicador con quórum de mayoría (`nodos.len() / 2` ACKs de followers).
+    /// Crea un replicador con quórum de mayoría (`nodos.len() / 2` ACKs de followers) y
+    /// lanza un worker con conexión persistente por cada par remoto.
     pub fn desde_nodos(id_propio: u32, nodos: &[NodoPar]) -> Self {
-        let pares: Vec<NodoPar> = nodos
-            .iter()
-            .filter(|nodo| nodo.id != id_propio)
-            .cloned()
-            .collect();
+        let mut canales_pares = Vec::new();
+        for nodo in nodos.iter().filter(|nodo| nodo.id != id_propio) {
+            let (tx, rx) = mpsc::sync_channel(CAPACIDAD_COLA_REPLICACION_PAR);
+            let direccion = nodo.direccion_cluster();
+            thread::spawn(move || ejecutar_worker_par(direccion, rx));
+            canales_pares.push(tx);
+        }
         let acks_requeridos = nodos.len() / 2;
         Self {
-            pares,
+            canales_pares,
             acks_requeridos,
             timeout: Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT),
         }
@@ -61,51 +70,146 @@ impl ReplicadorWal for ReplicadorCluster {
         if self.acks_requeridos == 0 {
             return Ok(());
         }
-        if self.pares.len() < self.acks_requeridos {
+        let total_pares = self.canales_pares.len();
+        if total_pares < self.acks_requeridos {
             return Err(ErrorPersistencia::Recuperacion(format!(
-                "Sin suficientes pares para quórum (requeridos {}, disponibles {})",
-                self.acks_requeridos,
-                self.pares.len()
+                "Sin suficientes pares para quórum (requeridos {}, disponibles {total_pares})",
+                self.acks_requeridos
             )));
         }
 
-        let mensaje = MensajeControl::SyncWal {
-            registro: registro.clone(),
-        };
-        let linea = mensaje
-            .a_linea_ndjson()
-            .map_err(|e| ErrorPersistencia::Serializacion(e.to_string()))?;
+        // Serializamos referenciando `registro` sin clonarlo.
+        let mut linea_raw = serde_json::to_string(&serde_json::json!({
+            "control": "SyncWal",
+            "registro": registro,
+        }))
+        .map_err(|e| ErrorPersistencia::Serializacion(e.to_string()))?;
+        linea_raw.push('\n');
+        let linea = Arc::new(linea_raw);
 
         let (tx, rx) = mpsc::channel();
         let timeout = self.timeout;
-        let acks_recibidos = thread::scope(|scope| {
-            for par in &self.pares {
-                let direccion = par.direccion_cluster();
-                let linea_ref = linea.as_str();
-                let tx_hilo = tx.clone();
-                scope.spawn(move || {
-                    let ok = enviar_esperando_ack(&direccion, linea_ref, timeout, timeout).is_ok();
-                    let _ = tx_hilo.send(ok);
-                });
-            }
-            drop(tx);
+        let limite = Instant::now() + timeout;
+        let mut confirmados = 0usize;
+        let mut respondidos = 0usize;
 
-            let mut confirmados = 0usize;
-            for ok in rx {
-                if ok {
+        for canal in &self.canales_pares {
+            let trabajo = TrabajoReplicacion {
+                linea: Arc::clone(&linea),
+                respuesta: tx.clone(),
+                timeout,
+                limite,
+            };
+            if canal.try_send(trabajo).is_err() {
+                // Cola llena o worker cerrado: el par no podrá responder a tiempo.
+                respondidos += 1;
+            }
+        }
+        drop(tx);
+
+        // Retornamos apenas se alcanza el quórum requerido (o es imposible alcanzarlo) sin
+        // quedar bloqueados esperando el timeout de un follower lento o colgado.
+        while confirmados < self.acks_requeridos && respondidos < total_pares {
+            let posibles_restantes = total_pares - respondidos;
+            if confirmados + posibles_restantes < self.acks_requeridos {
+                break;
+            }
+            let restante = limite.saturating_duration_since(Instant::now());
+            if restante.is_zero() {
+                break;
+            }
+            match rx.recv_timeout(restante) {
+                Ok(true) => {
                     confirmados += 1;
+                    respondidos += 1;
                 }
+                Ok(false) => {
+                    respondidos += 1;
+                }
+                Err(_) => break,
             }
-            confirmados
-        });
+        }
 
-        if acks_recibidos >= self.acks_requeridos {
+        if confirmados >= self.acks_requeridos {
             Ok(())
         } else {
             Err(ErrorPersistencia::Recuperacion(format!(
-                "Quórum de replicación no alcanzado para evento #{} seq {}: {acks_recibidos}/{} ACKs",
+                "Quórum de replicación no alcanzado para evento #{} seq {}: {confirmados}/{} ACKs",
                 registro.evento_id, registro.seq, self.acks_requeridos
             )))
         }
+    }
+}
+
+/// Bucle del worker dedicado a un Follower: mantiene una conexión TCP persistente, descarta
+/// trabajos cuyo deadline ya venció y reconecta automáticamente solo ante errores de transporte.
+fn ejecutar_worker_par(direccion: String, rx: Receiver<TrabajoReplicacion>) {
+    let mut conexion: Option<TcpStream> = None;
+    while let Ok(trabajo) = rx.recv() {
+        let restante = trabajo.limite.saturating_duration_since(Instant::now());
+        if restante.is_zero() {
+            let _ = trabajo.respuesta.send(false);
+            continue;
+        }
+        let ok = enviar_con_reconexion(
+            &mut conexion,
+            &direccion,
+            &trabajo.linea,
+            restante.min(trabajo.timeout),
+        );
+        let _ = trabajo.respuesta.send(ok);
+    }
+}
+
+/// Intenta enviar sobre la conexión persistente. Un rechazo de aplicación (`Ok(false)`, por
+/// ejemplo `SecuenciaInvalida`) mantiene abierto el socket sano; solo un error de transporte
+/// (`Err`) dispara reconexión y un único reintento.
+fn enviar_con_reconexion(
+    conexion: &mut Option<TcpStream>,
+    direccion: &str,
+    linea: &str,
+    timeout: Duration,
+) -> bool {
+    if let Some(stream) = conexion.as_mut() {
+        match enviar_y_esperar_ack_en_stream(stream, linea, timeout) {
+            Ok(confirmado) => return confirmado,
+            Err(_) => *conexion = None,
+        }
+    }
+
+    let Ok(mut nueva) = conectar(direccion, timeout) else {
+        return false;
+    };
+    let _ = nueva.set_nodelay(true);
+    match enviar_y_esperar_ack_en_stream(&mut nueva, linea, timeout) {
+        Ok(confirmado) => {
+            *conexion = Some(nueva);
+            confirmado
+        }
+        Err(_) => false,
+    }
+}
+
+/// Escribe una línea NDJSON en `stream` y lee la respuesta: `Ok(true)` si fue `Ack`,
+/// `Ok(false)` si el par respondió `RespuestaControl::Error` sobre un socket sano, o `Err`
+/// ante error de transporte / EOF / respuesta ilegible.
+fn enviar_y_esperar_ack_en_stream(
+    stream: &mut TcpStream,
+    linea: &str,
+    timeout: Duration,
+) -> io::Result<bool> {
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(linea.as_bytes())?;
+    stream.flush()?;
+
+    let respuesta = leer_linea(&mut BufReader::new(&*stream))?;
+    match respuesta.map(|l| RespuestaControl::desde_linea_ndjson(&l)) {
+        Some(Ok(RespuestaControl::Ack)) => Ok(true),
+        Some(Ok(RespuestaControl::Error { .. })) => Ok(false),
+        otra => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Respuesta de control inesperada: {otra:?}"),
+        )),
     }
 }

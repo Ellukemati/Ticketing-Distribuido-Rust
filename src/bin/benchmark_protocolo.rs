@@ -370,12 +370,13 @@ fn ejecutar_benchmark_tcp_proto(
         if let Ok((mut stream, _)) = listener.accept() {
             let _ = stream.set_nodelay(true);
             let mut header = [0u8; TAMANIO_HEADER_LONGITUD_BYTES];
+            let mut buf = Vec::new();
             while activo_server.load(Ordering::Relaxed) {
                 if stream.read_exact(&mut header).is_err() {
                     break;
                 }
                 let len = u32::from_be_bytes(header) as usize;
-                let mut buf = vec![0u8; len];
+                buf.resize(len, 0);
                 if stream.read_exact(&mut buf).is_err() {
                     break;
                 }
@@ -406,14 +407,15 @@ fn ejecutar_benchmark_tcp_proto(
 
     let conf = ConfiguracionBenchmark::estandar(nombre_escenario, iteraciones);
     let mut resp_header = [0u8; TAMANIO_HEADER_LONGITUD_BYTES];
+    let mut resp_buf = Vec::new();
 
     let resultado = RunnerBenchmark::ejecutar_secuencial(&conf, || {
         stream.write_all(&req_framed).unwrap();
 
         stream.read_exact(&mut resp_header).unwrap();
         let len = u32::from_be_bytes(resp_header) as usize;
-        let mut buf = vec![0u8; len];
-        stream.read_exact(&mut buf).unwrap();
+        resp_buf.resize(len, 0);
+        stream.read_exact(&mut resp_buf).unwrap();
 
         req_framed.len() + TAMANIO_HEADER_LONGITUD_BYTES + len
     });

@@ -45,7 +45,7 @@ impl ResolutorHuerfanas {
                 let cantidad = u64::try_from(huerfana.asientos.len()).unwrap_or(u64::MAX);
                 precio_por_asiento.saturating_mul(cantidad)
             };
-            let solicitud = SolicitudPagoJson::nuevo(
+            let solicitud = SolicitudPagoJson::consulta(
                 huerfana.transaccion_id.clone(),
                 huerfana.cliente_id,
                 huerfana.evento_id,

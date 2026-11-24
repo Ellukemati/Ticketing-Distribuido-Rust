@@ -55,6 +55,7 @@ pub struct NodoControl {
     enlace: Sender<MensajeControl>,
     reenviados: BTreeSet<(u64, u32)>,
     ronda_resuelta: u64,
+    seq_ronda: u64,
     vencimiento_eleccion: Option<Instant>,
     timeout_eleccion: Duration,
     proveedor_seq: ProveedorSeq,
@@ -77,6 +78,7 @@ impl NodoControl {
             enlace,
             reenviados: BTreeSet::new(),
             ronda_resuelta: 0,
+            seq_ronda: 0,
             vencimiento_eleccion: None,
             timeout_eleccion: Duration::from_millis(TIMEOUT_ELECCION_MS),
             proveedor_seq: Arc::new(|| 0),
@@ -215,12 +217,11 @@ impl NodoControl {
         (self.proveedor_seq)()
     }
 
-    /// Inicia una elección en la ronda siguiente, proponiendo `(mi_seq, id_propio)`.
+    /// Inicia una elección en la ronda siguiente, proponiendo `(seq_ronda, id_propio)`.
     fn iniciar_eleccion(&mut self) {
         let ronda = self.estado.ronda.saturating_add(1);
         self.adoptar_ronda(ronda);
-        let seq = self.mi_seq();
-        self.reenviar_eleccion(ronda, seq, self.estado.id_propio);
+        self.reenviar_eleccion(ronda, self.seq_ronda, self.estado.id_propio);
     }
 
     /// Inicia una elección si no hay líder conocido ni otra elección en curso.
@@ -237,10 +238,11 @@ impl NodoControl {
         }
     }
 
-    /// Pasa a una ronda más nueva: se olvida lo reenviado y arranca su temporizador.
+    /// Pasa a una ronda más nueva: congela `seq_ronda`, olvida lo reenviado y arranca su temporizador.
     /// El líder anterior se conserva hasta que llegue el `Coordinador` de la ronda.
     fn adoptar_ronda(&mut self, ronda: u64) {
         self.estado.ronda = ronda;
+        self.seq_ronda = self.mi_seq();
         self.reenviados.clear();
         self.vencimiento_eleccion = Some(Instant::now() + self.timeout_eleccion);
     }
@@ -258,7 +260,7 @@ impl NodoControl {
             self.adoptar_ronda(ronda);
         }
 
-        let propio = (self.mi_seq(), self.estado.id_propio);
+        let propio = (self.seq_ronda, self.estado.id_propio);
         let entrante = (mejor_seq, mejor_id);
         if entrante == propio && self.reenviados.contains(&propio) {
             if self.reenviados.last() == Some(&propio) {
@@ -334,11 +336,8 @@ impl NodoControl {
             return;
         }
 
-        *self
-            .publicado
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = self.estado.clone();
-
+        // Notificamos el cambio de líder ANTES de publicar `RolNodo::Lider` en `publicado` para
+        // que la barrera de promoción esté activa antes de que ningún hilo observe `es_lider()`.
         if self.estado.lider != anterior.lider {
             let lider = self
                 .estado
@@ -352,6 +351,11 @@ impl NodoControl {
                 observador(self.estado.lider, self.estado.rol);
             }
         }
+
+        *self
+            .publicado
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = self.estado.clone();
 
         if self.estado.rol != anterior.rol {
             if let Some(observador) = self.al_cambiar_rol.as_mut() {

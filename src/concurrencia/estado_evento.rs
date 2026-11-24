@@ -104,6 +104,17 @@ impl EstadoEvento {
         self.evento.liberar(pedido)
     }
 
+    /// Indica si `ticket_id` existe y todavía no fue utilizado, sin consumirlo.
+    ///
+    /// Permite a [`MotorConWal`](crate::persistencia::MotorConWal) verificar la validez del
+    /// ticket bajo su lock por evento y persistir/replicar en WAL **antes** de marcarlo como
+    /// usado en RAM (verdadero Write-Ahead).
+    pub fn puede_ingresar(&self, ticket_id: &str) -> bool {
+        self.tickets
+            .get(ticket_id)
+            .is_some_and(|ticket| !ticket.usado)
+    }
+
     /// Consume el ticket si existe y no se usó. Devuelve `false` si no existe o ya se usó.
     ///
     /// La comprobación, el marcado y la cuenta de ingresados son una sola operación sobre

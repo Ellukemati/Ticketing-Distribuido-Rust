@@ -17,6 +17,7 @@ use crate::protocolo::{
 };
 use crate::red::resumen_peticion::{resumir_respuesta, resumir_solicitud};
 use crate::red::traza_peticiones::TrazaPeticiones;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -28,9 +29,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// la época Unix, un origen común a todos los nodos y que sigue valiendo después de un
 /// reinicio, así los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
 ///
-/// Vinculada a un cluster (ver [`con_cluster`](Self::con_cluster)), la sesión solo
-/// procesa peticiones mientras el nodo local es líder; si no, responde
-/// [`RespuestaServidor::NoSoyLider`] con la dirección del líder conocido.
+/// Vinculada a un cluster (ver [`con_cluster`](Self::con_cluster)), los Followers atienden
+/// localmente consultas de solo lectura (`ConsultarEstado`, `ListarEventos`, `SugerirAsientos`)
+/// sobre su estado replicado, mientras que las escrituras (`ReservarAsientos`, `ValidarIngreso`)
+/// y `ConsultarAnalytics` solo se procesan en el Líder (y nunca mientras el Líder completa su
+/// catch-up de promoción); en otro caso responden [`RespuestaServidor::NoSoyLider`].
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
     pagos: Arc<dyn GestorPagos>,
@@ -39,6 +42,7 @@ pub struct SesionCliente {
     estadisticas: Arc<EstadisticasCompras>,
     orquestador: OrquestadorCompra,
     estado_cluster: Option<Arc<RwLock<EstadoCluster>>>,
+    promoviendo: Arc<AtomicUsize>,
     ultimo_pedido: Arc<Mutex<PedidoId>>,
     traza: Option<Arc<TrazaPeticiones>>,
 }
@@ -69,6 +73,7 @@ impl SesionCliente {
             registro,
             estadisticas,
             estado_cluster: None,
+            promoviendo: Arc::new(AtomicUsize::new(0)),
             ultimo_pedido: Arc::new(Mutex::new(0)),
             traza: None,
         }
@@ -156,15 +161,23 @@ impl SesionCliente {
     }
 
     /// Vincula la sesión a la copia del estado del cluster que publica
-    /// [`NodoControl`](crate::cluster::NodoControl), para que solo el líder procese
-    /// peticiones.
+    /// [`NodoControl`](crate::cluster::NodoControl), para que las escrituras y analytics solo
+    /// se procesen en el líder (mientras los Followers sirven consultas de solo lectura).
     pub fn con_cluster(mut self, estado: Arc<RwLock<EstadoCluster>>) -> Self {
         self.estado_cluster = Some(estado);
         self
     }
 
+    /// Vincula el contador de barrera de promoción: mientras sea `> 0`, el nuevo Líder
+    /// todavía está absorbiendo registros faltantes de sus pares y responde `NoSoyLider`
+    /// (sin dirección) a escrituras y analytics para evitar servir estado incompleto.
+    pub fn con_promoviendo(mut self, promoviendo: Arc<AtomicUsize>) -> Self {
+        self.promoviendo = promoviendo;
+        self
+    }
+
     /// Devuelve la redirección al líder si la sesión está en un cluster y el nodo
-    /// local no es líder.
+    /// local no es líder (o todavía está completando el catch-up de promoción).
     ///
     /// El lock de lectura se suelta antes de devolver: si el rol cambia mientras se
     /// ejecuta la petición, esta termina sobre el motor local.
@@ -174,13 +187,16 @@ impl SesionCliente {
             .as_ref()?
             .read()
             .unwrap_or_else(PoisonError::into_inner);
-        if estado.es_lider() {
-            return None;
+        if !estado.es_lider() {
+            return Some(RespuestaServidor::no_soy_lider(
+                estado.lider,
+                estado.direccion_clientes_lider(),
+            ));
         }
-        Some(RespuestaServidor::no_soy_lider(
-            estado.lider,
-            estado.direccion_clientes_lider(),
-        ))
+        if self.promoviendo.load(Ordering::Acquire) > 0 {
+            return Some(RespuestaServidor::no_soy_lider(estado.lider, None));
+        }
+        None
     }
 
     /// Asigna el siguiente identificador de pedido, único dentro de la sesión.
@@ -193,16 +209,17 @@ impl SesionCliente {
     /// Compra los asientos: reserva, cobra y confirma (o libera) con el orquestador.
     ///
     /// El monto es provisorio: el precio por asiento por la cantidad de asientos.
-    fn reservar(&self, solicitud: &ReservarRequestJson) -> RespuestaServidor {
+    fn reservar(&self, solicitud: ReservarRequestJson) -> RespuestaServidor {
         let compra = self.nuevo_pedido().and_then(|pedido| {
+            let monto = monto_total(solicitud.asientos.len());
             let mut compra = SolicitudCompra::nuevo(
                 pedido,
                 solicitud.evento_id,
-                solicitud.asientos.clone(),
+                solicitud.asientos,
                 solicitud.cliente_id,
-                monto_total(solicitud.asientos.len()),
+                monto,
             );
-            compra.email = solicitud.email.clone();
+            compra.email = solicitud.email;
             let resultado = self.orquestador.comprar(&compra, ahora_unix_ms())?;
             Ok((compra.transaccion_id(), resultado))
         });
@@ -242,7 +259,7 @@ impl SesionCliente {
     fn analytics(&self) -> RespuestaServidor {
         match self.motor.listar_eventos(ahora_unix_ms()) {
             Ok(resumenes) => RespuestaServidor::Analytics(AnalyticsResponseJson::nuevo(
-                resumenes.iter().map(evento_analytics_json).collect(),
+                resumenes.into_iter().map(evento_analytics_json).collect(),
                 compras_analytics_json(&self.estadisticas.resumen()),
             )),
             Err(error) => RespuestaServidor::error(error.to_string()),
@@ -286,15 +303,23 @@ impl SesionCliente {
         }
     }
 
-    /// Ejecuta una solicitud ya deserializada contra el motor de reservas, o responde
-    /// la redirección al líder si el nodo pertenece a un cluster y no es líder.
+    /// Ejecuta una solicitud ya deserializada contra el motor de reservas.
+    ///
+    /// En modo cluster, las consultas de solo lectura (`ConsultarEstado`, `ListarEventos` y
+    /// `SugerirAsientos`) se atienden localmente en cualquier nodo (Líder o Follower); las
+    /// escrituras (`ReservarAsientos`, `ValidarIngreso`) y `ConsultarAnalytics` requieren que
+    /// el nodo local sea Líder activo y no esté en barrera de promoción.
     pub fn procesar_solicitud(&self, solicitud: SolicitudCliente) -> RespuestaServidor {
-        // El estado lo contesta cualquier nodo, sea o no el líder: no se redirige.
-        if matches!(solicitud, SolicitudCliente::ConsultarEstado) {
-            return self.estado_nodo();
-        }
-        if let Some(redireccion) = self.redireccion() {
-            return redireccion;
+        let requiere_lider = matches!(
+            solicitud,
+            SolicitudCliente::ReservarAsientos(_)
+                | SolicitudCliente::ValidarIngreso(_)
+                | SolicitudCliente::ConsultarAnalytics
+        );
+        if requiere_lider {
+            if let Some(redireccion) = self.redireccion() {
+                return redireccion;
+            }
         }
 
         match solicitud {
@@ -305,7 +330,7 @@ impl SesionCliente {
                 .listar_eventos(ahora_unix_ms())
                 .map(|resumenes| {
                     RespuestaServidor::EventosListados(ListarEventosResponseJson::nuevo(
-                        resumenes.iter().map(evento_resumen_json).collect(),
+                        resumenes.into_iter().map(evento_resumen_json).collect(),
                     ))
                 })
                 .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
@@ -323,7 +348,7 @@ impl SesionCliente {
                     ))
                 })
                 .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
-            SolicitudCliente::ReservarAsientos(solicitud) => self.reservar(&solicitud),
+            SolicitudCliente::ReservarAsientos(solicitud) => self.reservar(solicitud),
             SolicitudCliente::ValidarIngreso(solicitud) => self
                 .motor
                 .validar_ingreso(
@@ -361,11 +386,11 @@ fn ahora_unix_ms() -> u64 {
 /// Traduce el resumen de un evento del dominio al mensaje de la cartelera.
 ///
 /// Las cantidades pasan de `usize` a `u64`, que siempre alcanza.
-fn evento_resumen_json(resumen: &ResumenEvento) -> EventoResumenJson {
+fn evento_resumen_json(resumen: ResumenEvento) -> EventoResumenJson {
     let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
     EventoResumenJson::nuevo(
         resumen.evento_id,
-        resumen.nombre.clone(),
+        resumen.nombre,
         a_u64(resumen.total),
         a_u64(resumen.libres),
         a_u64(resumen.reservados),
@@ -374,11 +399,11 @@ fn evento_resumen_json(resumen: &ResumenEvento) -> EventoResumenJson {
 }
 
 /// Traduce el estado de un evento del dominio a sus métricas de analytics.
-fn evento_analytics_json(resumen: &ResumenEvento) -> EventoAnalyticsJson {
+fn evento_analytics_json(resumen: ResumenEvento) -> EventoAnalyticsJson {
     let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
     EventoAnalyticsJson {
         evento_id: resumen.evento_id,
-        nombre: resumen.nombre.clone(),
+        nombre: resumen.nombre,
         asientos_totales: a_u64(resumen.total),
         asientos_libres: a_u64(resumen.libres),
         asientos_reservados: a_u64(resumen.reservados),

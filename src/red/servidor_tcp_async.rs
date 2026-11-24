@@ -1,24 +1,31 @@
 //! Servidor TCP asíncrono que atiende una tarea Tokio por conexión.
 
-use crate::constantes::MAX_BYTES_LINEA_SOLICITUD;
+use crate::constantes::{
+    MAX_BYTES_LINEA_SOLICITUD, MAX_CONEXIONES_CLIENTES, PAUSA_ERROR_ACCEPT_MS,
+    TIMEOUT_IO_CLIENTE_SEGUNDOS,
+};
 use crate::protocolo::RespuestaServidor;
 use crate::red::sesion_cliente::SesionCliente;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
+use tokio::time::{sleep, timeout};
 
 /// Listener TCP asíncrono que crea una tarea Tokio por cada conexión de cliente.
 ///
 /// Se puede detener desde cualquier hilo con [`ServidorTcpAsync::detener`]: `servir`
 /// espera a la vez el próximo `accept` y la señal de detención, y termina en cuanto
-/// llega la señal.
+/// llega la señal. Acota las conexiones simultáneas con un [`Semaphore`] y aplica
+/// timeouts de lectura/escritura por conexión.
 pub struct ServidorTcpAsync {
     listener: TcpListener,
     sesion: Arc<SesionCliente>,
     detencion: watch::Sender<bool>,
+    semaforo_conexiones: Arc<Semaphore>,
 }
 
 impl ServidorTcpAsync {
@@ -32,6 +39,7 @@ impl ServidorTcpAsync {
             listener,
             sesion,
             detencion,
+            semaforo_conexiones: Arc::new(Semaphore::new(MAX_CONEXIONES_CLIENTES)),
         })
     }
 
@@ -43,22 +51,36 @@ impl ServidorTcpAsync {
     /// Acepta conexiones y crea una tarea Tokio por cada una, hasta que se llame a
     /// [`ServidorTcpAsync::detener`].
     ///
-    /// Las conexiones ya aceptadas siguen atendiéndose en sus tareas hasta que el
-    /// cliente las cierre. El listener se cierra recién cuando se descarta el servidor.
+    /// Los errores transitorios en `accept()` se registran sin tumbar el servidor. Las
+    /// conexiones ya aceptadas siguen atendiéndose en sus tareas hasta que el cliente las
+    /// cierre o venza su timeout.
     pub async fn servir(&self) -> io::Result<()> {
         let mut detencion = self.detencion.subscribe();
         loop {
-            tokio::select! {
+            let aceptada = tokio::select! {
                 biased;
                 _ = detencion.wait_for(|detenido| *detenido) => return Ok(()),
-                aceptada = self.listener.accept() => {
-                    let (conexion, _) = aceptada?;
-                    let sesion = Arc::clone(&self.sesion);
-                    tokio::spawn(async move {
-                        let _ = atender_conexion(conexion, sesion).await;
-                    });
+                aceptada = self.listener.accept() => aceptada,
+            };
+            let (conexion, _) = match aceptada {
+                Ok(par) => par,
+                Err(error) => {
+                    eprintln!("[RED] Error transitorio en accept(): {error}");
+                    sleep(Duration::from_millis(PAUSA_ERROR_ACCEPT_MS)).await;
+                    continue;
                 }
-            }
+            };
+            let Ok(permiso) = Arc::clone(&self.semaforo_conexiones).try_acquire_owned() else {
+                eprintln!(
+                    "[RED] Límite de conexiones activas ({MAX_CONEXIONES_CLIENTES}) alcanzado"
+                );
+                continue;
+            };
+            let sesion = Arc::clone(&self.sesion);
+            tokio::spawn(async move {
+                let _permiso = permiso;
+                let _ = atender_conexion(conexion, sesion).await;
+            });
         }
     }
 
@@ -69,13 +91,20 @@ impl ServidorTcpAsync {
 }
 
 async fn atender_conexion(conexion: TcpStream, sesion: Arc<SesionCliente>) -> io::Result<()> {
+    let timeout_io = Duration::from_secs(TIMEOUT_IO_CLIENTE_SEGUNDOS);
+    let _ = conexion.set_nodelay(true);
     let (lectura, mut escritura) = conexion.into_split();
     let mut lector = BufReader::new(lectura);
 
-    while let Some(linea) = leer_linea_acotada(&mut lector).await? {
-        let respuesta = match String::from_utf8(linea) {
+    while let Some(mut linea) = timeout(timeout_io, leer_linea_acotada(&mut lector))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Timeout de lectura del cliente"))??
+    {
+        while matches!(linea.last(), Some(b'\r' | b'\n')) {
+            linea.pop();
+        }
+        let mut respuesta = match String::from_utf8(linea) {
             Ok(linea) => {
-                let linea = linea.trim_end_matches(['\r', '\n']).to_owned();
                 let sesion = Arc::clone(&sesion);
                 tokio::task::spawn_blocking(move || sesion.procesar_linea(&linea))
                     .await
@@ -85,9 +114,15 @@ async fn atender_conexion(conexion: TcpStream, sesion: Arc<SesionCliente>) -> io
             }
             Err(_) => serializar_error("La solicitud debe estar codificada en UTF-8"),
         };
-        escritura.write_all(respuesta.as_bytes()).await?;
-        escritura.write_all(b"\n").await?;
-        escritura.flush().await?;
+        respuesta.push('\n');
+        timeout(timeout_io, async {
+            escritura.write_all(respuesta.as_bytes()).await?;
+            escritura.flush().await
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(io::ErrorKind::TimedOut, "Timeout de escritura al cliente")
+        })??;
     }
 
     Ok(())
@@ -96,7 +131,7 @@ async fn atender_conexion(conexion: TcpStream, sesion: Arc<SesionCliente>) -> io
 async fn leer_linea_acotada(
     lector: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
 ) -> io::Result<Option<Vec<u8>>> {
-    let mut linea = Vec::with_capacity(MAX_BYTES_LINEA_SOLICITUD);
+    let mut linea = Vec::with_capacity(256);
 
     loop {
         let (cantidad, contiene_salto, excede_maximo) = {
