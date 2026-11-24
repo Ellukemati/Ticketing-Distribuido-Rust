@@ -39,9 +39,46 @@ Guía rápida para ejecutar y explicar las demos en vivo del sistema **BestEffor
 | **3. Ticket repetido** | 100 molinetes presentando el mismo ticket en paralelo. | Entra exactamente 1, los otros 99 son denegados. |
 | **4. Carga** | 150 clientes simultáneos comprando asientos distintos con cobro real (80 ms). | Concurrencia real sin bloquear el servidor (`Tokio` + `MotorMutex`), ráfaga visible en `Mock Pagos` y `Cliente Analytics`. |
 | **5. Fallas externas** | `Mock Pagos` rechazando cobros y `Mock Mail` fallando los primeros envíos. | Un rechazo de pago libera los asientos; la falla de mail **no** frena la compra y el worker asíncrono reintenta hasta enviar. |
-| **6. Caída del líder en medio de una compra** | `Mock Pagos` lento (2 s), compra en vuelo y `kill -9` al líder a los 0,5 s. | Elección de nuevo líder en anillo, `Cliente Analytics` cambia solo al nuevo puerto líder, y en `Mock Pagos` aparece `REINTENTO (Idempotente)` cuando el nuevo líder reconcilia la compra huérfana y la confirma sin cobrar doble. |
+| **6. Caída del líder en medio de una compra** | `Mock Pagos` lento (2 s), compra en vuelo y `kill -9` al líder a los 0,5 s. | Elección de nuevo líder en anillo, `Cliente Analytics` cambia solo al nuevo puerto líder, y en `Mock Pagos` aparece `REINTENTO (Idempotente)` cuando el nuevo líder reconcilia la compra huérfana y la confirma sin cobrar doble. Ver detalle abajo. |
 | **7. Reinicio con WAL** | El nodo caído vuelve a arrancar. | Reconstruye su estado desde disco (`WAL`) y se sincroniza con el cluster. |
-| **8. Reportes impositivos** | Proceso batch `reporte_batch` diario y mensual. | Desglose de ventas e ingresos por evento (con los dos precios) y resumen de operaciones de pago por estado. |
+| **8. Reportes impositivos** | Proceso batch `reporte_batch` diario y mensual. | Desglose por evento y por estado de pago. Puede ir **2 entradas atrás** del Analytics tras el Paso 6 (limitación conocida; ver abajo). |
+
+### Paso 6 en detalle: failover + compra huérfana
+
+Objetivo: mostrar que una compra a mitad de cobro **no se pierde ni se cobra dos veces** cuando cae el líder.
+
+Secuencia que ejecuta el script:
+
+1. El líder ya tiene ventas (pasos 1–5). En `config.ini` típico: ~158 entradas en el evento 1 antes de la caída.
+2. Se reinicia `Mock Pagos` con `--latencia-ms 2000`.
+3. Se dispara una compra en vuelo de asientos `[195, 196]` y a los ~0,5 s se hace `kill -9` al líder (cae mientras el cobro aún no respondió).
+4. El anillo elige nuevo líder. `Cliente Analytics` sigue solo al nuevo puerto.
+5. El nuevo líder corre `ResolutorHuerfanas`: consulta `mock_pagos` con `solo_consulta`. Si el cobro ya estaba aprobado en el caché de idempotencia, confirma la reserva (`VentaConfirmada` en el WAL) sin volver a debitar → en Mock Pagos se ve `REINTENTO (Idempotente)`.
+6. Recién **después** de esa reconciliación el script restaura la latencia normal del mock. Si se matara `mock_pagos` antes, se borraría el caché y la huérfana quedaría en `reservados` (no confirmada).
+
+Qué señalar en vivo:
+
+- Antes: Analytics del evento 1 en **N** (ej. 158).
+- Después: Analytics en **N+2** (ej. 160) y log `[FAILOVER] Huérfanas resueltas … 1 confirmada(s)`.
+- No hay sobreventa: `[195, 196]` no se habían vendido antes.
+
+### Paso 8 vs Analytics tras una huérfana (limitación conocida)
+
+Tras el Paso 6 es normal que:
+
+- **Cliente Analytics / verificación del script** muestren las entradas de la huérfana (ej. 160).
+- **`reporte_batch` diario** cuente dos entradas menos en el evento 1 (ej. 158).
+
+No es un fallo del script ni de la recuperación del cluster. Son dos caminos de persistencia distintos:
+
+| Camino | Qué actualiza el failover | Efecto |
+| :--- | :--- | :--- |
+| Motor + WAL (`ResolutorHuerfanas` → `confirmar_reserva`) | Inventario y log de operaciones del nodo | Analytics y recovery ven la venta |
+| `RegistroComprasBatch` (callbacks del `OrquestadorCompra`) | Archivos `ventas_….jsonl` / `pagos_….jsonl` | El resolutor **no** pasa por el orquestador, así que el reporte impositivo no anota esas +2 |
+
+Cómo explicarlo en la presentación (una frase): *“El estado de negocio se recuperó por WAL; el batch impositivo solo registra compras del orquestador, no las confirmaciones del resolutor de huérfanas.”*
+
+Eso **no** afecta la elección de líder ni el reinicio con WAL del Paso 7: la recuperación del sistema lee el WAL, no los JSONL del batch.
 
 ## 3. Demo multi-evento y sobrecarga (`scripts/demoMultiplesEventos.sh`)
 
@@ -53,9 +90,27 @@ Ideal para cerrar si sobran 2–3 minutos (usa `configs/cluster_5_nodos.ini` por
 
 # Escenario 2: más clientes que butacas eligiendo asientos al azar en ambos eventos
 ./scripts/demoMultiplesEventos.sh --sin-compilar sobrecarga-aleatoria
+
+# Escenario 3: caída del líder a mitad de una compra (equivalente al Paso 6 de demo.sh)
+./scripts/demoMultiplesEventos.sh --sin-compilar --recuperacion-compra-huerfana
 ```
 
-Al finalizar cualquiera de los dos escenarios, el script verifica cero sobreventa por evento y ejecuta los reportes batch diario y mensual sobre ambos eventos.
+Al finalizar cualquiera de los escenarios, el script ejecuta los reportes batch diario y mensual sobre ambos eventos. En los de carga, además verifica cero sobreventa por evento.
+
+### Escenario `--recuperacion-compra-huerfana` (Paso 6 modular)
+
+Misma semántica que el Paso 6 de `demo.sh`, pero aislada (sin los pasos 1–5). Ideal para ensayar el failover en 1–2 minutos.
+
+Qué demuestra, en orden:
+
+1. **Ventas previas en el líder** (asientos `[1,2,3]` del evento 1 y `[1,2]` del evento 2), para que el failover parta de un estado con ventas reales.
+2. **Reinicio de `Mock Pagos` con 2 s de latencia**, disparo de una compra en vuelo (`[195,196]`) y `kill -9` al líder a los 0,5 s.
+3. **Elección de nuevo líder** en el anillo; `Cliente Analytics` sigue solo al nuevo puerto.
+4. **Reconciliación de la compra huérfana**: el script **espera** a que termine `ResolutorHuerfanas` *sin* reiniciar aún `Mock Pagos` (el caché de idempotencia debe seguir vivo). En `Mock Pagos` aparece `REINTENTO (Idempotente)` y el nuevo líder confirma la reserva sin cobrar doble. Recién después se restaura la latencia normal del mock.
+
+Qué señalar: ventas previas visibles en analytics → caída del líder → cambio de puerto líder en analytics → `REINTENTO (Idempotente)` en Mock Pagos → entradas del evento 1 = previas + 2.
+
+Al final, el reporte batch puede mostrar menos entradas que Analytics por la misma limitación del Paso 8 (el resolutor no alimenta `RegistroComprasBatch`). El inventario y el WAL sí quedan consistentes.
 
 ## 4. Probar peticiones manuales en vivo (en medio de la demo, SOLO HACER SI ES NECESARIO)
 
