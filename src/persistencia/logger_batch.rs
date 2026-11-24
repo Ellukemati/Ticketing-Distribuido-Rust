@@ -4,19 +4,20 @@ use crate::constantes::{PREFIJO_LOG_PAGOS, PREFIJO_LOG_VENTAS};
 use crate::persistencia::error_persistencia::ErrorPersistencia;
 use crate::persistencia::registro_pago_batch::RegistroPagoBatch;
 use crate::persistencia::registro_venta_diaria::RegistroVentaDiaria;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// Genera los logs `data/ventas_YYYY_MM_DD.jsonl` y `data/pagos_YYYY_MM.jsonl` en formato NDJSON.
 ///
 /// Usa un `Mutex` independiente para ventas y otro para pagos (nunca adquiridos en simultáneo),
-/// garantizando escrituras atómicas por línea y ausencia total de deadlocks.
+/// manteniendo el descriptor `File` abierto mientras no cambie la fecha/mes y saneando cualquier
+/// cola truncada (línea final sin `\n` tras un `kill -9`) antes de escribir en modo append.
 pub struct LoggerBatch {
     directorio: PathBuf,
-    lock_ventas: Mutex<()>,
-    lock_pagos: Mutex<()>,
+    ventas_abierto: Mutex<Option<(PathBuf, File)>>,
+    pagos_abierto: Mutex<Option<(PathBuf, File)>>,
 }
 
 impl LoggerBatch {
@@ -26,8 +27,8 @@ impl LoggerBatch {
         fs::create_dir_all(&directorio)?;
         Ok(Self {
             directorio,
-            lock_ventas: Mutex::new(()),
-            lock_pagos: Mutex::new(()),
+            ventas_abierto: Mutex::new(None),
+            pagos_abierto: Mutex::new(None),
         })
     }
 
@@ -59,8 +60,8 @@ impl LoggerBatch {
         let mut linea = serde_json::to_string(registro)?;
         linea.push('\n');
 
-        let _guard = self.lock_ventas.lock()?;
-        Self::append_sincronizado(&ruta, linea.as_bytes())?;
+        let mut guard = self.ventas_abierto.lock()?;
+        Self::append_con_cache(&mut guard, &ruta, linea.as_bytes())?;
         Ok(ruta)
     }
 
@@ -74,17 +75,68 @@ impl LoggerBatch {
         let mut linea = serde_json::to_string(registro)?;
         linea.push('\n');
 
-        let _guard = self.lock_pagos.lock()?;
-        Self::append_sincronizado(&ruta, linea.as_bytes())?;
+        let mut guard = self.pagos_abierto.lock()?;
+        Self::append_con_cache(&mut guard, &ruta, linea.as_bytes())?;
         Ok(ruta)
     }
 
-    /// Abre el archivo en modo append, escribe los bytes y sincroniza a disco.
-    fn append_sincronizado(ruta: &Path, datos: &[u8]) -> Result<(), ErrorPersistencia> {
-        let mut archivo = OpenOptions::new().create(true).append(true).open(ruta)?;
-        archivo.write_all(datos)?;
-        archivo.flush()?;
-        archivo.sync_data()?;
+    /// Reutiliza el `File` cacheado si coincide con `ruta`; de lo contrario sanea colas truncadas
+    /// en `ruta`, abre el archivo y persiste `datos` con `sync_data`.
+    fn append_con_cache(
+        cache: &mut Option<(PathBuf, File)>,
+        ruta: &Path,
+        datos: &[u8],
+    ) -> Result<(), ErrorPersistencia> {
+        let necesita_abrir = cache.as_ref().is_none_or(|(actual, _)| actual != ruta);
+        if necesita_abrir {
+            Self::sanear_cola_truncada(ruta)?;
+            let archivo = OpenOptions::new().create(true).append(true).open(ruta)?;
+            *cache = Some((ruta.to_path_buf(), archivo));
+        }
+        if let Some((_, archivo)) = cache.as_mut() {
+            if let Err(error) = archivo
+                .write_all(datos)
+                .and_then(|()| archivo.flush())
+                .and_then(|()| archivo.sync_data())
+            {
+                *cache = None;
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Si el archivo existe y termina con una línea sin `\n` (por ejemplo tras `kill -9`),
+    /// trunca esa cola incompleta hasta el último `\n` válido para no corromper futuras escrituras.
+    fn sanear_cola_truncada(ruta: &Path) -> Result<(), ErrorPersistencia> {
+        if !ruta.exists() {
+            return Ok(());
+        }
+        let archivo = File::open(ruta)?;
+        let mut lector = BufReader::new(archivo);
+        let mut linea = Vec::new();
+        let mut offset_valido = 0u64;
+        let mut tuvo_cola = false;
+
+        loop {
+            linea.clear();
+            let n = lector.read_until(b'\n', &mut linea)?;
+            if n == 0 {
+                break;
+            }
+            if linea.ends_with(b"\n") {
+                offset_valido = offset_valido.saturating_add(n as u64);
+            } else {
+                tuvo_cola = true;
+                break;
+            }
+        }
+
+        if tuvo_cola {
+            let trunc = OpenOptions::new().write(true).open(ruta)?;
+            trunc.set_len(offset_valido)?;
+            trunc.sync_data()?;
+        }
         Ok(())
     }
 }

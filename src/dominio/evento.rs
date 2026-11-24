@@ -27,6 +27,8 @@ pub struct Evento {
     asientos: Vec<Asiento>,
     /// Asientos (ordenados por id) de cada pedido que tiene reserva o compra en curso.
     pedidos: HashMap<PedidoId, Vec<u32>>,
+    /// Cantidad de asientos vendidos, mantenida en $O(1)$ para acelerar `contar_por_estado`.
+    vendidos: usize,
 }
 
 impl Evento {
@@ -60,6 +62,7 @@ impl Evento {
             nombre: nombre.into(),
             asientos,
             pedidos: HashMap::new(),
+            vendidos: 0,
         })
     }
 
@@ -81,24 +84,29 @@ impl Evento {
     /// Cuenta los asientos como `(libres, reservados, vendidos)` en el instante `ahora`.
     ///
     /// Una reserva vencida se cuenta como libre. La suma siempre da el total de asientos.
+    /// Complejidad $O(|\text{pedidos}|)$ en lugar de recorrer toda la grilla de asientos.
     pub fn contar_por_estado(&self, ahora: u64) -> (usize, usize, usize) {
-        let mut libres = 0;
-        let mut reservados = 0;
-        let mut vendidos = 0;
-        for asiento in &self.asientos {
-            match asiento.estado() {
-                EstadoAsiento::Vendido { .. } => vendidos += 1,
-                _ if asiento.esta_libre(ahora) => libres += 1,
-                _ => reservados += 1,
+        let mut reservados = 0usize;
+        for ids in self.pedidos.values() {
+            if let Some(&primero) = ids.first() {
+                if let Some(asiento) = self.asiento(primero) {
+                    if let EstadoAsiento::Reservado { vence, .. } = asiento.estado() {
+                        if *vence > ahora {
+                            reservados += ids.len();
+                        }
+                    }
+                }
             }
         }
+        let vendidos = self.vendidos;
+        let libres = self.asientos.len().saturating_sub(vendidos + reservados);
         (libres, reservados, vendidos)
     }
 
     /// Resume la disponibilidad del evento en el instante `ahora`.
     ///
-    /// Recorre los asientos una sola vez (ver [`Evento::contar_por_estado`]), así que el
-    /// resumen es una foto consistente: `libres + reservados + vendidos == total`.
+    /// Calcula los contadores en $O(|\text{pedidos}|)$ (ver [`Evento::contar_por_estado`]), así que
+    /// el resumen es una foto consistente: `libres + reservados + vendidos == total`.
     ///
     /// `ingresados` es la cantidad de entradas ya usadas en un molinete. El evento no la
     /// conoce (los tickets no viven acá), así que la aporta quien los administra.
@@ -133,24 +141,48 @@ impl Evento {
         if n == 0 {
             return Err(ErrorReserva::CantidadInvalida);
         }
-
-        if let Some(asientos) = self.buscar_racha(n, ahora) {
-            return Ok(Sugerencia {
-                asientos,
-                tipo: TipoSugerencia::Contigua,
-            });
+        if n > self.asientos.len() {
+            return Err(ErrorReserva::SinDisponibilidad(n));
         }
 
-        let asientos: Vec<u32> = self
-            .asientos
-            .iter()
-            .filter(|a| a.esta_libre(ahora))
-            .map(|a| a.id)
-            .take(n)
-            .collect();
-        if asientos.len() == n {
+        // Una sola pasada $O(N)$: detecta la primera racha contigua de largo `n` sin alocar
+        // hasta confirmarla, y a la vez junta hasta `n` libres para el fallback no contiguo.
+        let mut fallback = Vec::with_capacity(n);
+        let mut fila_actual = 0u32;
+        let mut inicio_racha = 0usize;
+        let mut largo_racha = 0usize;
+
+        for (indice, asiento) in self.asientos.iter().enumerate() {
+            if asiento.fila != fila_actual {
+                fila_actual = asiento.fila;
+                largo_racha = 0;
+            }
+            if asiento.esta_libre(ahora) {
+                if largo_racha == 0 {
+                    inicio_racha = indice;
+                }
+                largo_racha += 1;
+                if largo_racha == n {
+                    let asientos = self.asientos[inicio_racha..inicio_racha + n]
+                        .iter()
+                        .map(|a| a.id)
+                        .collect();
+                    return Ok(Sugerencia {
+                        asientos,
+                        tipo: TipoSugerencia::Contigua,
+                    });
+                }
+                if fallback.len() < n {
+                    fallback.push(asiento.id);
+                }
+            } else {
+                largo_racha = 0;
+            }
+        }
+
+        if fallback.len() == n {
             Ok(Sugerencia {
-                asientos,
+                asientos: fallback,
                 tipo: TipoSugerencia::NoContigua,
             })
         } else {
@@ -228,6 +260,7 @@ impl Evento {
             for &id in &ids {
                 self.transicionar(id, EstadoAsiento::Vendido { pedido })?;
             }
+            self.vendidos += ids.len();
         }
         Ok(ids)
     }
@@ -265,31 +298,6 @@ impl Evento {
         Ok(liberados)
     }
 
-    /// Primera racha de `n` asientos libres consecutivos de una misma fila, si existe.
-    ///
-    /// Recorre los asientos una sola vez (están ordenados por fila y columna) y
-    /// reinicia la racha al cambiar de fila o al encontrar un asiento ocupado.
-    fn buscar_racha(&self, n: usize, ahora: u64) -> Option<Vec<u32>> {
-        // Una racha nunca supera el total de asientos: evita reservar memoria de más con `n` enorme.
-        let mut racha = Vec::with_capacity(n.min(self.asientos.len()));
-        let mut fila_actual = 0;
-        for asiento in &self.asientos {
-            if asiento.fila != fila_actual {
-                racha.clear();
-                fila_actual = asiento.fila;
-            }
-            if asiento.esta_libre(ahora) {
-                racha.push(asiento.id);
-                if racha.len() == n {
-                    return Some(racha);
-                }
-            } else {
-                racha.clear();
-            }
-        }
-        None
-    }
-
     /// Ordena los ids de una solicitud y rechaza las vacías o con asientos repetidos.
     fn ordenar_solicitud(asientos_ids: &[u32]) -> Result<Vec<u32>, ErrorReserva> {
         if asientos_ids.is_empty() {
@@ -315,10 +323,11 @@ impl Evento {
         ordenados: &[u32],
         ahora: u64,
     ) -> Result<Option<u64>, ErrorReserva> {
-        let asientos = ordenados
-            .iter()
-            .map(|&id| self.asiento(id).ok_or(ErrorReserva::AsientoInexistente(id)))
-            .collect::<Result<Vec<_>, _>>()?;
+        for &id in ordenados {
+            if self.asiento(id).is_none() {
+                return Err(ErrorReserva::AsientoInexistente(id));
+            }
+        }
 
         match self.estado_pedido(pedido)? {
             Some(EstadoAsiento::Vendido { .. }) => {
@@ -338,8 +347,12 @@ impl Evento {
             _ => {}
         }
 
-        if let Some(ocupado) = asientos.iter().find(|a| !a.esta_libre(ahora)) {
-            return Err(ErrorReserva::AsientoNoDisponible(ocupado.id));
+        for &id in ordenados {
+            if let Some(asiento) = self.asiento(id) {
+                if !asiento.esta_libre(ahora) {
+                    return Err(ErrorReserva::AsientoNoDisponible(asiento.id));
+                }
+            }
         }
         Ok(None)
     }

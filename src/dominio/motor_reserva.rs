@@ -81,6 +81,14 @@ pub trait MotorReserva: Send + Sync {
     /// Es idempotente, pero falla si el pedido ya fue confirmado.
     fn liberar_reserva(&self, evento_id: u32, pedido: PedidoId) -> Result<(), ErrorReserva>;
 
+    /// Consulta sin mutar si un ticket existe y aún no fue utilizado en `evento_id`.
+    ///
+    /// Permite a capas de persistencia Write-Ahead validar el ticket antes de escribir y replicar
+    /// en el WAL y recién después consumirlo en memoria.
+    fn puede_ingresar(&self, _evento_id: u32, _ticket_id: &str) -> Result<bool, ErrorReserva> {
+        Ok(true)
+    }
+
     /// Valida un ticket en molinete y lo consume atómicamente evitando reingresos.
     ///
     /// Devuelve `false` si el ticket no existe, es de otro evento o ya se usó.

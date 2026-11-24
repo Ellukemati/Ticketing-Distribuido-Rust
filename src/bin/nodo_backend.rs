@@ -1,7 +1,9 @@
 //! Punto de entrada del nodo backend de venta y validación de tickets.
 
 use std::env;
-use std::sync::Arc;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 use tp_besteffort::cluster::{
@@ -19,7 +21,7 @@ use tp_besteffort::constantes::{
 };
 use tp_besteffort::dominio::{Evento, MotorReserva, PedidoId};
 use tp_besteffort::persistencia::{
-    GestorWal, LoggerBatch, MotorConWal, RegistroComprasBatch, ReplicadorWal,
+    GestorWal, LoggerBatch, MotorConWal, RegistroComprasBatch, ReplicadorWal, ResolutorHuerfanas,
 };
 use tp_besteffort::red::{
     AplicadorWalNodo, ConfigRed, MotorRecuperado, ServidorTcpAsync, SesionCliente, TrazaPeticiones,
@@ -62,6 +64,9 @@ type MotorInicial = (
     String,
 );
 
+/// Resultado de armar la sesión del nodo al arrancar.
+type SesionInicial = (SesionCliente, Option<Arc<MotorConWal>>, String);
+
 /// Arma el motor de reservas del nodo y devuelve también el `MotorConWal` (si está activo),
 /// el último pedido ya usado y una descripción del arranque.
 ///
@@ -70,8 +75,9 @@ type MotorInicial = (
 /// Con `--sin-wal` el estado vive solo en memoria.
 fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
     let eventos = catalogo_eventos()?;
+    let ttl_ms = config.ttl_reserva_segundos.saturating_mul(1_000);
     if !config.usar_wal {
-        let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(eventos));
+        let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(eventos).con_ttl_ms(ttl_ms));
         return Ok((motor, None, 0, String::from("sin WAL")));
     }
 
@@ -88,7 +94,8 @@ fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
             (Some(Arc::new(rep)), format!(", quórum {acks} ACK(s)"))
         };
 
-    let recuperado = MotorRecuperado::desde_wal_con_replicador(Arc::new(wal), eventos, replicador)?;
+    let recuperado =
+        MotorRecuperado::desde_wal_con_opciones(Arc::new(wal), eventos, replicador, ttl_ms)?;
     let descripcion = format!(
         "WAL en {directorio} ({} registros recuperados, {} reservas en vuelo{desc_quorum})",
         recuperado.registros_aplicados,
@@ -108,9 +115,7 @@ fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
 /// Con `--sin-pagos` las compras no se cobran y se confirman en el acto. Con `--sin-mail`
 /// las compras confirmadas no mandan ningún mail. Con `--sin-batch` no se anotan para los
 /// reportes impositivos.
-fn crear_sesion(
-    config: &ConfigRed,
-) -> Result<(SesionCliente, Option<Arc<MotorConWal>>, String), String> {
+fn crear_sesion(config: &ConfigRed) -> Result<SesionInicial, String> {
     let (motor, motor_wal, ultimo_pedido, wal) = crear_motor(config)?;
     let sesion = SesionCliente::nuevo(motor).con_ultimo_pedido(ultimo_pedido);
     let (sesion, cobros) = con_cobros(sesion, config);
@@ -233,46 +238,147 @@ fn iniciar_cluster(
 
     let id_propio = estado.id_propio;
     let miembros_sync = estado.miembros.clone();
+    let miembros_gap = estado.miembros.clone();
     let estado_monitor = estado.clone();
     let (mut nodo, eventos) = NodoControl::sobre_tcp(estado);
     let publicado = nodo.estado_publicado();
+    let promoviendo = Arc::new(AtomicUsize::new(0));
+    let cobrar_failover = config.cobrar;
+    let dir_pagos_failover = config.direccion_pagos.clone();
+    let timeout_cobro_failover = Duration::from_millis(config.timeout_cobro_ms);
 
     let mut servidor_control = ServidorControl::nuevo(&direccion_control, eventos.clone())?;
     if let Some(motor_wal) = motor_wal {
         let wal_seq = Arc::clone(motor_wal.wal());
-        let aplicador: Arc<dyn AplicadorWal> = Arc::new(AplicadorWalNodo::nuevo(
-            motor_wal,
-            sesion.contador_pedidos(),
-        ));
-        servidor_control = servidor_control.con_aplicador_wal(Arc::clone(&aplicador));
+        let motor_gap = Arc::clone(&motor_wal);
+        let motor_failover = Arc::clone(&motor_wal);
+        let contador_gap = sesion.contador_pedidos();
+        let contador_sync = sesion.contador_pedidos();
+        let publicado_gap = Arc::clone(&publicado);
+        let sincronizando_gap = Arc::new(AtomicBool::new(false));
+        let disparador_gap: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if sincronizando_gap
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let lider_id = publicado_gap
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .lider;
+            let Some(id_lider) = lider_id else {
+                sincronizando_gap.store(false, Ordering::Release);
+                return;
+            };
+            if id_lider == id_propio {
+                sincronizando_gap.store(false, Ordering::Release);
+                return;
+            }
+            let Some(par_lider) = miembros_gap.get(&id_lider) else {
+                sincronizando_gap.store(false, Ordering::Release);
+                return;
+            };
+            let direccion_lider = par_lider.direccion_cluster();
+            let aplicador_gap =
+                AplicadorWalNodo::nuevo(Arc::clone(&motor_gap), Arc::clone(&contador_gap));
+            let flag_fin = Arc::clone(&sincronizando_gap);
+            thread::spawn(move || {
+                let _ = catch_unwind(AssertUnwindSafe(|| {
+                    let timeout = Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT);
+                    match SincronizadorWal::sincronizar_con_lider(
+                        &direccion_lider,
+                        &aplicador_gap,
+                        timeout,
+                    ) {
+                        Ok(n) if n > 0 => {
+                            println!(
+                                "[SYNC] Catch-up reactivo por gap desde líder #{id_lider}: {n} registros aplicados"
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "[SYNC] Falló catch-up reactivo con líder #{id_lider}: {err}"
+                            );
+                        }
+                    }
+                }));
+                flag_fin.store(false, Ordering::Release);
+            });
+        });
+
+        let aplicador_control: Arc<dyn AplicadorWal> = Arc::new(
+            AplicadorWalNodo::nuevo(Arc::clone(&motor_wal), sesion.contador_pedidos())
+                .con_disparador_gap(disparador_gap),
+        );
+        // Aplicador sin disparador_gap para las rutinas de `SincronizadorWal` (evita recursión).
+        let aplicador_sync: Arc<dyn AplicadorWal> =
+            Arc::new(AplicadorWalNodo::nuevo(motor_wal, contador_sync));
+        let promoviendo_obs = Arc::clone(&promoviendo);
+        servidor_control = servidor_control.con_aplicador_wal(aplicador_control);
         nodo = nodo
             .con_proveedor_seq(Arc::new(move || wal_seq.total_seq()))
             .con_observador_lider(move |lider_id, rol| {
-                let aplicador_clon = Arc::clone(&aplicador);
+                let aplicador_clon = Arc::clone(&aplicador_sync);
                 let timeout = Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT);
                 if rol == RolNodo::Lider {
+                    promoviendo_obs.fetch_add(1, Ordering::AcqRel);
+                    let promoviendo_hilo = Arc::clone(&promoviendo_obs);
+                    let motor_hilo = Arc::clone(&motor_failover);
+                    let dir_pagos_hilo = dir_pagos_failover.clone();
                     let direcciones_pares: Vec<String> = miembros_sync
                         .values()
                         .filter(|par| par.id != id_propio)
                         .map(|par| par.direccion_cluster())
                         .collect();
                     thread::spawn(move || {
-                        let n = SincronizadorWal::sincronizar_con_pares(
-                            &direcciones_pares,
-                            aplicador_clon.as_ref(),
-                            timeout,
-                        );
-                        if n > 0 {
-                            println!(
-                                "[SYNC] Nuevo líder #{id_propio} absorbió {n} registros faltantes de los pares"
+                        let _ = catch_unwind(AssertUnwindSafe(|| {
+                            let n = SincronizadorWal::sincronizar_con_pares(
+                                &direcciones_pares,
+                                aplicador_clon.as_ref(),
+                                timeout,
                             );
-                        }
+                            if n > 0 {
+                                println!(
+                                    "[SYNC] Nuevo líder #{id_propio} absorbió {n} registros faltantes de los pares"
+                                );
+                            }
+                            if cobrar_failover {
+                                let a_resolver = motor_hilo.huerfanas_activas();
+                                if !a_resolver.is_empty() {
+                                    let pagos = GestorPagosTcp::nuevo(
+                                        dir_pagos_hilo,
+                                        timeout_cobro_failover,
+                                    );
+                                    let resumen = ResolutorHuerfanas::resolver(
+                                        &a_resolver,
+                                        motor_hilo.as_ref(),
+                                        &pagos,
+                                    );
+                                    if !resumen.confirmadas.is_empty()
+                                        || !resumen.liberadas.is_empty()
+                                    {
+                                        println!(
+                                            "[FAILOVER] Huérfanas resueltas por líder #{id_propio}: {} confirmada(s), {} liberada(s), {} pendiente(s)",
+                                            resumen.confirmadas.len(),
+                                            resumen.liberadas.len(),
+                                            resumen.pendientes.len()
+                                        );
+                                    }
+                                }
+                            }
+                        }));
+                        promoviendo_hilo.fetch_sub(1, Ordering::AcqRel);
                     });
                     return;
                 }
                 let Some(id_lider) = lider_id else {
                     return;
                 };
+                if id_lider == id_propio {
+                    return;
+                }
                 let Some(par_lider) = miembros_sync.get(&id_lider) else {
                     return;
                 };
@@ -302,14 +408,15 @@ fn iniciar_cluster(
     monitor.iniciar();
     nodo.iniciar();
 
-    let sesion = Arc::new(sesion.con_cluster(publicado));
+    let sesion = Arc::new(sesion.con_cluster(publicado).con_promoviendo(promoviendo));
     let resultado = servir_clientes(sesion, direccion_clientes, descripcion);
     drop(parada_monitor);
     drop(eventos);
     resultado
 }
 
-/// Inicia el runtime Tokio y el servidor asíncrono de tareas por conexión.
+/// Inicia el runtime Tokio y el servidor asíncrono de tareas por conexión, con apagado
+/// ordenado ante `SIGINT` (`Ctrl+C`) y `SIGTERM`.
 fn servir_clientes(
     sesion: Arc<SesionCliente>,
     direccion: String,
@@ -317,15 +424,38 @@ fn servir_clientes(
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_io()
+        .enable_time()
         .build()
         .map_err(|error| format!("No se pudo crear el runtime Tokio: {error}"))?;
 
     runtime.block_on(async move {
-        let servidor = ServidorTcpAsync::nuevo(&direccion, sesion).await?;
+        let servidor = Arc::new(ServidorTcpAsync::nuevo(&direccion, sesion).await?);
+        let servidor_senales = Arc::clone(&servidor);
+        tokio::spawn(async move {
+            esperar_senal_apagado().await;
+            println!("[NODO BACKEND] Señal de apagado recibida; cerrando limpiamente...");
+            servidor_senales.detener();
+        });
         println!("[NODO BACKEND] {descripcion} | escuchando en {direccion}");
         servidor
             .servir()
             .await
             .map_err(|error| format!("El servidor async finalizó con error: {error}"))
     })
+}
+
+/// Espera una señal del sistema operativo (`SIGINT` o `SIGTERM` en Unix) para apagar el nodo.
+async fn esperar_senal_apagado() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

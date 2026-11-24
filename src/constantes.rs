@@ -49,6 +49,18 @@ pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
 /// Tamaño máximo, en bytes, de una línea NDJSON recibida por el nodo backend.
 pub const MAX_BYTES_LINEA_SOLICITUD: usize = 64 * 1024;
 
+/// Límite de conexiones TCP simultáneas atendidas por el servidor de clientes.
+pub const MAX_CONEXIONES_CLIENTES: usize = 1_024;
+
+/// Timeout máximo, en segundos, por lectura o escritura en una conexión de cliente.
+pub const TIMEOUT_IO_CLIENTE_SEGUNDOS: u64 = 60;
+
+/// Pausa breve, en milisegundos, tras un error transitorio en `accept()` (`EMFILE`, `ECONNRESET`).
+pub const PAUSA_ERROR_ACCEPT_MS: u64 = 50;
+
+/// Capacidad máxima de la cola acotada de comandos por hilo dueño en `MotorMpsc`.
+pub const CAPACIDAD_BUZON_EVENTO: usize = 4_096;
+
 // ============================================================================
 // Cluster: plano de control
 // ============================================================================
@@ -94,6 +106,18 @@ pub const TIMEOUT_REPLICACION_MS_DEFAULT: u64 = 500;
 /// Cantidad máxima de registros WAL enviados en un único lote de respuesta `RegistrosSync`.
 pub const MAX_REGISTROS_SYNC_LOTE: usize = 64;
 
+/// Presupuesto máximo, en bytes serializados, de un lote `RegistrosSync` (por debajo de `64 KiB`).
+pub const PRESUPUESTO_BYTES_SYNC: usize = 48 * 1024;
+
+/// Capacidad máxima de la cola acotada de replicación por par en `ReplicadorCluster`.
+pub const CAPACIDAD_COLA_REPLICACION_PAR: usize = 64;
+
+/// Máximo de conexiones TCP simultáneas aceptadas en el puerto de control del cluster.
+pub const MAX_CONEXIONES_CONTROL: usize = 128;
+
+/// Timeout de inactividad, en segundos, para conexiones persistentes en el puerto de control.
+pub const TIMEOUT_INACTIVIDAD_CONTROL_SEGUNDOS: u64 = 60;
+
 /// Límite de lotes solicitados en una sesión de catch-up para evitar bucles infinitos.
 pub const MAX_RONDAS_SYNC_INICIAL: usize = 512;
 
@@ -116,6 +140,12 @@ pub const RUTA_DATOS_BENCHMARK_PROTOCOLOS_CSV: &str =
 
 /// Latencia de red artificial simulada por omisión en el servicio de pagos (en milisegundos).
 pub const LATENCIA_MS_PAGOS_DEFAULT: u64 = 30;
+
+/// Timeout de lectura/escritura por conexión de cliente en los servidores mock (en segundos).
+pub const TIMEOUT_CONEXION_MOCK_SEGUNDOS: u64 = 30;
+
+/// Tope máximo de entradas en el caché de idempotencia de `ServidorMockPagos`.
+pub const MAX_ENTRADAS_CACHE_IDEMPOTENCIA: usize = 100_000;
 
 // ============================================================================
 // Simulación del Mock de Mail

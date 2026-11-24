@@ -22,7 +22,7 @@ use tp_besteffort::dominio::{
 /// Duración por omisión de la pausa que abre la ventana de la carrera en cada defecto.
 const VENTANA_DE_CARRERA: Duration = Duration::from_millis(5);
 
-/// Motor con la misma estructura que `MotorReservaMock` y un [`Defecto`] a elección.
+/// Motor en memoria con un [`Defecto`] de concurrencia deliberado a elección.
 pub struct MotorReservaRoto {
     defecto: Defecto,
     ventana: Duration,

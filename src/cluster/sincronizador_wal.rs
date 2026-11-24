@@ -59,7 +59,9 @@ impl SincronizadorWal {
             }
         }
 
-        Ok(total_aplicados)
+        Err(format!(
+            "Catch-up incompleto tras {MAX_RONDAS_SYNC_INICIAL} rondas ({total_aplicados} registros aplicados)"
+        ))
     }
 
     /// Consulta a cada par vivo sus registros faltantes respecto al progreso local y los aplica.

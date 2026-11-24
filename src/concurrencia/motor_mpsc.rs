@@ -4,7 +4,7 @@
 
 use crate::concurrencia::comando_evento::ComandoEvento;
 use crate::concurrencia::estado_evento::EstadoEvento;
-use crate::constantes::TTL_RESERVA_MS_DEFAULT;
+use crate::constantes::{CAPACIDAD_BUZON_EVENTO, TTL_RESERVA_MS_DEFAULT};
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::evento::Evento;
 use crate::dominio::motor_reserva::MotorReserva;
@@ -14,22 +14,20 @@ use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::thread::{self, JoinHandle};
 
 /// Motor de reservas donde cada evento tiene un hilo que es el único dueño de su estado.
 ///
 /// Los llamadores no tocan el [`EstadoEvento`]: le mandan un [`ComandoEvento`] al dueño por un
-/// canal y esperan la respuesta por otro. La exclusión mutua sale de que el dueño atiende un
-/// mensaje a la vez, en orden de llegada (FIFO). El catálogo se fija al construirlo.
+/// canal acotado (`sync_channel`) y esperan la respuesta por otro. La exclusión mutua sale de que
+/// el dueño atiende un mensaje a la vez, en orden de llegada (FIFO). El catálogo se fija al construirlo.
 ///
-/// **Sin deadlock:** el dueño nunca espera a un llamador (solo responde por un canal sin
-/// límite, cuyo envío no bloquea). Los llamadores esperan al dueño, pero el dueño no espera a
-/// nadie, así que no hay ciclo de espera.
-///
-/// La cola de cada dueño no tiene límite: bajo sobrecarga puede crecer y consumir memoria.
+/// **Sin deadlock:** el dueño nunca espera a un llamador (solo responde por un canal dedicado
+/// cuyo envío no bloquea). Los llamadores esperan al dueño, pero el dueño no espera a nadie,
+/// así que no hay ciclo de espera.
 pub struct MotorMpsc {
-    duenos: HashMap<u32, Sender<ComandoEvento>>,
+    duenos: HashMap<u32, SyncSender<ComandoEvento>>,
     hilos: Vec<JoinHandle<()>>,
 }
 
@@ -51,12 +49,17 @@ impl MotorMpsc {
     /// estados tienen el mismo id, queda el último, con la misma salvedad que en
     /// [`nuevo`](Self::nuevo).
     pub fn desde_estados(estados: Vec<EstadoEvento>) -> Self {
+        Self::desde_estados_con_ttl(estados, TTL_RESERVA_MS_DEFAULT)
+    }
+
+    /// Igual que [`desde_estados`](Self::desde_estados), configurando el TTL (en ms) de reservas.
+    pub fn desde_estados_con_ttl(estados: Vec<EstadoEvento>, ttl_ms: u64) -> Self {
         let mut duenos = HashMap::new();
         let mut hilos = Vec::with_capacity(estados.len());
         for estado in estados {
             let evento_id = estado.evento().id();
-            let (emisor, buzon) = mpsc::channel();
-            hilos.push(thread::spawn(move || atender(estado, buzon)));
+            let (emisor, buzon) = mpsc::sync_channel(CAPACIDAD_BUZON_EVENTO);
+            hilos.push(thread::spawn(move || atender(estado, buzon, ttl_ms)));
             duenos.insert(evento_id, emisor);
         }
         Self { duenos, hilos }
@@ -79,7 +82,7 @@ impl MotorMpsc {
 }
 
 /// Bucle del hilo dueño: atiende un comando a la vez hasta que se cierran todos los emisores.
-fn atender(mut estado: EstadoEvento, buzon: Receiver<ComandoEvento>) {
+fn atender(mut estado: EstadoEvento, buzon: Receiver<ComandoEvento>, ttl_ms: u64) {
     while let Ok(comando) = buzon.recv() {
         // Si el llamador abandonó la espera, el envío de la respuesta falla y no hay a
         // quién avisar: se ignora.
@@ -100,18 +103,19 @@ fn atender(mut estado: EstadoEvento, buzon: Receiver<ComandoEvento>) {
                 ahora,
                 respuesta,
             } => {
-                let _ = respuesta.send(estado.reservar(
-                    pedido,
-                    &asientos,
-                    ahora,
-                    TTL_RESERVA_MS_DEFAULT,
-                ));
+                let _ = respuesta.send(estado.reservar(pedido, &asientos, ahora, ttl_ms));
             }
             ComandoEvento::Confirmar { pedido, respuesta } => {
                 let _ = respuesta.send(estado.confirmar(pedido));
             }
             ComandoEvento::Liberar { pedido, respuesta } => {
                 let _ = respuesta.send(estado.liberar(pedido));
+            }
+            ComandoEvento::PuedeIngresar {
+                ticket_id,
+                respuesta,
+            } => {
+                let _ = respuesta.send(estado.puede_ingresar(&ticket_id));
             }
             ComandoEvento::ValidarIngreso {
                 ticket_id,
@@ -128,7 +132,7 @@ fn atender(mut estado: EstadoEvento, buzon: Receiver<ComandoEvento>) {
 /// Devuelve `CanalCerrado` si el dueño ya no recibe mensajes o si se pierde sin responder
 /// (por ejemplo, porque entró en pánico).
 fn enviar_y_esperar<T>(
-    dueno: &Sender<ComandoEvento>,
+    dueno: &SyncSender<ComandoEvento>,
     comando: impl FnOnce(Sender<T>) -> ComandoEvento,
 ) -> Result<T, ErrorReserva> {
     let (respuesta, espera) = mpsc::channel();
@@ -153,14 +157,20 @@ impl Drop for MotorMpsc {
 }
 
 impl MotorReserva for MotorMpsc {
-    /// Le pide el resumen a cada dueño de a uno: manda el comando, espera la respuesta y
-    /// recién después pasa al siguiente. No retiene nada mientras espera.
+    /// Envía el pedido de resumen en paralelo (fan-out) a todos los hilos dueños y luego
+    /// recolecta sus respuestas ordenadas por `evento_id`.
     fn listar_eventos(&self, ahora: u64) -> Result<Vec<ResumenEvento>, ErrorReserva> {
-        let mut resumenes = Vec::with_capacity(self.duenos.len());
+        let mut esperas = Vec::with_capacity(self.duenos.len());
         for dueno in self.duenos.values() {
-            resumenes.push(enviar_y_esperar(dueno, |respuesta| {
-                ComandoEvento::Resumir { ahora, respuesta }
-            })?);
+            let (respuesta, espera) = mpsc::channel();
+            dueno
+                .send(ComandoEvento::Resumir { ahora, respuesta })
+                .map_err(|_| ErrorReserva::CanalCerrado)?;
+            esperas.push(espera);
+        }
+        let mut resumenes = Vec::with_capacity(esperas.len());
+        for espera in esperas {
+            resumenes.push(espera.recv().map_err(|_| ErrorReserva::CanalCerrado)?);
         }
         resumenes.sort_unstable_by_key(|resumen| resumen.evento_id);
         Ok(resumenes)
@@ -212,6 +222,17 @@ impl MotorReserva for MotorMpsc {
         })?
     }
 
+    /// Consulta sin consumir si el ticket existe y todavía no se usó en `evento_id`.
+    fn puede_ingresar(&self, evento_id: u32, ticket_id: &str) -> Result<bool, ErrorReserva> {
+        match self.duenos.get(&evento_id) {
+            Some(dueno) => enviar_y_esperar(dueno, |respuesta| ComandoEvento::PuedeIngresar {
+                ticket_id: ticket_id.to_owned(),
+                respuesta,
+            }),
+            None => Ok(false),
+        }
+    }
+
     /// Un evento inexistente devuelve `Ok(false)`, igual que un ticket que no existe.
     fn validar_ingreso(
         &self,
@@ -244,7 +265,7 @@ mod tests {
     /// Canal1: si el dueño ya no recibe mensajes, el pedido falla con `CanalCerrado`.
     #[test]
     fn canal1_un_dueno_que_ya_no_recibe_devuelve_canal_cerrado() {
-        let (emisor, buzon) = mpsc::channel();
+        let (emisor, buzon) = mpsc::sync_channel(4);
         drop(buzon);
 
         assert_eq!(
@@ -257,7 +278,7 @@ mod tests {
     /// queda esperando para siempre: recibe `CanalCerrado`.
     #[test]
     fn canal2_un_dueno_que_muere_sin_responder_devuelve_canal_cerrado() {
-        let (emisor, buzon) = mpsc::channel::<ComandoEvento>();
+        let (emisor, buzon) = mpsc::sync_channel::<ComandoEvento>(4);
         let dueno = thread::spawn(move || {
             // Recibe el comando y lo descarta sin contestar: se suelta su canal de respuesta.
             let _ = buzon.recv();

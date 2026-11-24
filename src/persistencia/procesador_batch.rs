@@ -19,8 +19,8 @@ use std::thread;
 /// - Acota los hilos de trabajo a `std::thread::available_parallelism()` repartiendo los archivos
 ///   en bloques (*chunks*) dentro de `std::thread::scope`, evitando crear cientos de hilos si
 ///   hay muchos archivos de entrada.
-/// - Cada archivo se lee en streaming reutilizando un único `String` (`read_line`), sin estado
-///   compartido mutable ni locks.
+/// - Cada archivo se lee en streaming reutilizando un único buffer de bytes (`read_until`),
+///   tolerando una última línea truncada por `kill -9`, sin estado compartido mutable ni locks.
 pub struct ProcesadorBatch;
 
 impl ProcesadorBatch {
@@ -139,31 +139,14 @@ impl ProcesadorBatch {
     }
 
     /// Fase Map en streaming de un archivo de ventas diario.
+    ///
+    /// Tolera una última línea truncada o corrupta (por ejemplo, tras `kill -9` a mitad de
+    /// escritura), mientras que corrupción intermedia devuelve [`ErrorPersistencia::Deserializacion`].
     fn map_archivo_ventas(ruta: &Path, fecha: &str) -> Result<ReporteDiario, ErrorPersistencia> {
-        let archivo = File::open(ruta)?;
-        let mut lector = BufReader::new(archivo);
         let mut reporte = ReporteDiario::vacio(fecha);
         reporte.archivos_procesados = 1;
 
-        let mut linea = String::new();
-        let mut num_linea: usize = 0;
-        loop {
-            linea.clear();
-            if lector.read_line(&mut linea)? == 0 {
-                break;
-            }
-            num_linea += 1;
-            let texto = linea.trim();
-            if texto.is_empty() {
-                continue;
-            }
-            let venta: RegistroVentaDiaria = serde_json::from_str(texto).map_err(|error| {
-                ErrorPersistencia::Deserializacion {
-                    linea: num_linea,
-                    detalle: error.to_string(),
-                }
-            })?;
-
+        Self::recorrer_jsonl_tolerante_cola(ruta, |venta: RegistroVentaDiaria| {
             let entradas = u64::try_from(venta.asientos.len()).unwrap_or(u64::MAX);
             reporte.ventas_totales = reporte.ventas_totales.saturating_add(1);
             reporte.entradas_totales = reporte.entradas_totales.saturating_add(entradas);
@@ -179,50 +162,84 @@ impl ProcesadorBatch {
             resumen.ventas_concretadas = resumen.ventas_concretadas.saturating_add(1);
             resumen.entradas_vendidas = resumen.entradas_vendidas.saturating_add(entradas);
             resumen.recaudacion_total = resumen.recaudacion_total.saturating_add(venta.monto);
-        }
+        })?;
 
         Ok(reporte)
     }
 
     /// Fase Map en streaming de un archivo de pagos mensual.
+    ///
+    /// Tolera una última línea truncada o corrupta y evita alocar `String` por línea cuando la
+    /// clave de estado ya existe en el mapa.
     fn map_archivo_pagos(ruta: &Path, periodo: &str) -> Result<ReporteMensual, ErrorPersistencia> {
-        let archivo = File::open(ruta)?;
-        let mut lector = BufReader::new(archivo);
         let mut reporte = ReporteMensual::vacio(periodo);
         reporte.archivos_procesados = 1;
 
-        let mut linea = String::new();
-        let mut num_linea: usize = 0;
-        loop {
-            linea.clear();
-            if lector.read_line(&mut linea)? == 0 {
-                break;
-            }
-            num_linea += 1;
-            let texto = linea.trim();
-            if texto.is_empty() {
-                continue;
-            }
-            let pago: RegistroPagoBatch = serde_json::from_str(texto).map_err(|error| {
-                ErrorPersistencia::Deserializacion {
-                    linea: num_linea,
-                    detalle: error.to_string(),
-                }
-            })?;
-
+        Self::recorrer_jsonl_tolerante_cola(ruta, |pago: RegistroPagoBatch| {
             let clave_estado = nombre_estado_pago(&pago.estado);
             reporte.operaciones_totales = reporte.operaciones_totales.saturating_add(1);
             reporte.monto_total_general = reporte.monto_total_general.saturating_add(pago.monto);
 
-            let resumen = reporte
-                .por_estado
-                .entry(clave_estado.to_owned())
-                .or_default();
-            resumen.cantidad_operaciones = resumen.cantidad_operaciones.saturating_add(1);
-            resumen.monto_total = resumen.monto_total.saturating_add(pago.monto);
-        }
+            if let Some(resumen) = reporte.por_estado.get_mut(clave_estado) {
+                resumen.cantidad_operaciones = resumen.cantidad_operaciones.saturating_add(1);
+                resumen.monto_total = resumen.monto_total.saturating_add(pago.monto);
+            } else {
+                let resumen = reporte
+                    .por_estado
+                    .entry(clave_estado.to_owned())
+                    .or_default();
+                resumen.cantidad_operaciones = resumen.cantidad_operaciones.saturating_add(1);
+                resumen.monto_total = resumen.monto_total.saturating_add(pago.monto);
+            }
+        })?;
 
         Ok(reporte)
+    }
+
+    /// Lee un archivo NDJSON en streaming tolerando únicamente una cola final truncada o corrupta.
+    fn recorrer_jsonl_tolerante_cola<T: serde::de::DeserializeOwned>(
+        ruta: &Path,
+        mut al_leer: impl FnMut(T),
+    ) -> Result<(), ErrorPersistencia> {
+        let archivo = File::open(ruta)?;
+        let mut lector = BufReader::new(archivo);
+        let mut linea_bytes = Vec::new();
+        let mut num_linea: usize = 0;
+        let mut error_pendiente: Option<(usize, String)> = None;
+
+        loop {
+            linea_bytes.clear();
+            if lector.read_until(b'\n', &mut linea_bytes)? == 0 {
+                break;
+            }
+            num_linea += 1;
+
+            if let Some((linea_err, detalle)) = error_pendiente.take() {
+                return Err(ErrorPersistencia::Deserializacion {
+                    linea: linea_err,
+                    detalle,
+                });
+            }
+
+            let texto = match std::str::from_utf8(&linea_bytes) {
+                Ok(s) => s.trim(),
+                Err(error) => {
+                    error_pendiente = Some((num_linea, format!("UTF-8 inválido: {error}")));
+                    continue;
+                }
+            };
+            if texto.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<T>(texto) {
+                Ok(valor) => al_leer(valor),
+                Err(error) => {
+                    error_pendiente = Some((num_linea, error.to_string()));
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// Busca archivos `.jsonl` con el prefijo indicado o con nombre exacto si `nombre_exacto` está presente.

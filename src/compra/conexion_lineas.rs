@@ -16,13 +16,30 @@ use std::time::Duration;
 ///
 /// El `timeout` se aplica a cada paso por separado: conectar, escribir y leer.
 pub fn abrir(direccion: &str, timeout: Duration, servicio: &str) -> Result<TcpStream, String> {
-    let resuelta = direccion
+    let direcciones: Vec<_> = direccion
         .to_socket_addrs()
         .map_err(|error| format!("Dirección del {servicio} inválida {direccion}: {error}"))?
-        .next()
-        .ok_or_else(|| format!("La dirección del {servicio} {direccion} no se resuelve"))?;
-    let conexion = TcpStream::connect_timeout(&resuelta, timeout)
-        .map_err(|error| format!("No se pudo conectar con el {servicio}: {error}"))?;
+        .collect();
+    if direcciones.is_empty() {
+        return Err(format!(
+            "La dirección del {servicio} {direccion} no se resuelve"
+        ));
+    }
+    let mut ultimo_error = String::new();
+    let mut conexion_ok = None;
+    for resuelta in direcciones {
+        match TcpStream::connect_timeout(&resuelta, timeout) {
+            Ok(conexion) => {
+                conexion_ok = Some(conexion);
+                break;
+            }
+            Err(error) => {
+                ultimo_error = format!("No se pudo conectar con el {servicio}: {error}");
+            }
+        }
+    }
+    let conexion = conexion_ok.ok_or(ultimo_error)?;
+    let _ = conexion.set_nodelay(true);
     conexion
         .set_read_timeout(Some(timeout))
         .and_then(|()| conexion.set_write_timeout(Some(timeout)))

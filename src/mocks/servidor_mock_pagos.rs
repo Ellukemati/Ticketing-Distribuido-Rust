@@ -1,23 +1,29 @@
 //! Servidor TCP para la simulación del procesador de pagos.
 
-use crate::constantes::HOST_LOCAL_ESCUCHA;
+use crate::constantes::{
+    HOST_LOCAL_ESCUCHA, MAX_BYTES_LINEA_SOLICITUD, MAX_ENTRADAS_CACHE_IDEMPOTENCIA,
+    TIMEOUT_CONEXION_MOCK_SEGUNDOS,
+};
 use crate::mocks::configuracion_mock_pagos::ConfiguracionMockPagos;
 use crate::protocolo::respuesta_pago_json::RespuestaPagoJson;
 use crate::protocolo::solicitud_pago_json::SolicitudPagoJson;
-use std::collections::HashMap;
-use std::fs::{create_dir_all, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{create_dir_all, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
+
+/// Caché de idempotencia acotado con desalojo FIFO para conservar las transacciones recientes.
+type CacheIdempotencia = (HashMap<String, RespuestaPagoJson>, VecDeque<String>);
 
 /// Servidor independiente de mocking para el sistema externo de transacciones de pago.
 pub struct ServidorMockPagos {
     config: ConfiguracionMockPagos,
-    cache_idempotencia: Arc<Mutex<HashMap<String, RespuestaPagoJson>>>,
-    lock_log: Arc<Mutex<()>>,
+    cache_idempotencia: Arc<Mutex<CacheIdempotencia>>,
+    archivo_log: Arc<Mutex<Option<File>>>,
 }
 
 impl ServidorMockPagos {
@@ -25,8 +31,8 @@ impl ServidorMockPagos {
     pub fn nuevo(config: ConfiguracionMockPagos) -> Self {
         Self {
             config,
-            cache_idempotencia: Arc::new(Mutex::new(HashMap::new())),
-            lock_log: Arc::new(Mutex::new(())),
+            cache_idempotencia: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))),
+            archivo_log: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -50,9 +56,9 @@ impl ServidorMockPagos {
                 Ok(stream) => {
                     let config = self.config.clone();
                     let cache = Arc::clone(&self.cache_idempotencia);
-                    let lock_log = Arc::clone(&self.lock_log);
+                    let archivo_log = Arc::clone(&self.archivo_log);
                     thread::spawn(move || {
-                        if let Err(e) = Self::atender_cliente(stream, config, cache, lock_log) {
+                        if let Err(e) = Self::atender_cliente(stream, config, cache, archivo_log) {
                             eprintln!("[MOCK PAGOS] Error atendiendo conexión: {}", e);
                         }
                     });
@@ -67,20 +73,36 @@ impl ServidorMockPagos {
     }
 
     fn atender_cliente(
-        mut stream: TcpStream,
+        stream: TcpStream,
         config: ConfiguracionMockPagos,
-        cache: Arc<Mutex<HashMap<String, RespuestaPagoJson>>>,
-        lock_log: Arc<Mutex<()>>,
+        cache: Arc<Mutex<CacheIdempotencia>>,
+        archivo_log: Arc<Mutex<Option<File>>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let timeout = Duration::from_secs(TIMEOUT_CONEXION_MOCK_SEGUNDOS);
         let _ = stream.set_nodelay(true);
-        let stream_clone = stream.try_clone()?;
-        let mut lector = BufReader::new(stream_clone);
+        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_write_timeout(Some(timeout));
+        let mut lector = BufReader::new(stream);
         let mut linea = String::new();
+        let limite = u64::try_from(MAX_BYTES_LINEA_SOLICITUD)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
 
-        while lector.read_line(&mut linea)? > 0 {
+        loop {
+            linea.clear();
+            let leidos = lector.by_ref().take(limite).read_line(&mut linea)?;
+            if leidos == 0 {
+                break;
+            }
+            if leidos > MAX_BYTES_LINEA_SOLICITUD && !linea.ends_with('\n') {
+                let respuesta =
+                    RespuestaPagoJson::rechazada("INVALID", "Solicitud supera el tamaño máximo");
+                Self::escribir_respuesta(lector.get_mut(), &respuesta)?;
+                break;
+            }
+
             let linea_recibida = linea.trim();
             if linea_recibida.is_empty() {
-                linea.clear();
                 continue;
             }
 
@@ -91,7 +113,11 @@ impl ServidorMockPagos {
                         "[MOCK PAGOS] Formato JSON inválido recibido: '{}' (Error: {})",
                         linea_recibida, err
                     );
-                    linea.clear();
+                    let respuesta = RespuestaPagoJson::rechazada(
+                        "INVALID",
+                        format!("Solicitud JSON inválida: {err}"),
+                    );
+                    Self::escribir_respuesta(lector.get_mut(), &respuesta)?;
                     continue;
                 }
             };
@@ -100,81 +126,118 @@ impl ServidorMockPagos {
                 thread::sleep(Duration::from_millis(config.latencia_ms));
             }
 
-            // Se resuelve idempotencia bajo el lock del caché y se suelta antes del I/O a disco.
-            let (respuesta, es_nueva) = {
+            // Se resuelve idempotencia bajo el lock del caché sin hacer I/O ni `println!` dentro.
+            let (respuesta, es_nueva, log_consola) = {
                 let mut guard = cache
                     .lock()
                     .map_err(|_| "Lock de caché de idempotencia envenenado")?;
-                if let Some(previo) = guard.get(&solicitud.transaccion_id) {
+                let (mapa, orden) = &mut *guard;
+                if let Some(previo) = mapa.get(&solicitud.transaccion_id) {
                     let mut reintento = previo.clone();
                     reintento.fue_reintento_idempotente = true;
-                    println!(
+                    let msg = format!(
                         "[MOCK PAGOS] Tx #{} | REINTENTO (Idempotente) -> {:?} previo confirmado",
                         solicitud.transaccion_id, previo.estado
                     );
-                    (reintento, false)
+                    (reintento, false, msg)
+                } else if solicitud.solo_consulta {
+                    let msg = format!(
+                        "[MOCK PAGOS] Tx #{} | CONSULTA -> NO REGISTRADA (no se ejecuta cobro)",
+                        solicitud.transaccion_id
+                    );
+                    (
+                        RespuestaPagoJson::rechazada(
+                            &solicitud.transaccion_id,
+                            "Transacción no registrada en pagos",
+                        ),
+                        false,
+                        msg,
+                    )
                 } else {
-                    let res = Self::resolver_cobro(&config, &solicitud);
-                    guard.insert(solicitud.transaccion_id.clone(), res.clone());
-                    (res, true)
+                    let (res, msg) = Self::resolver_cobro(&config, &solicitud);
+                    if mapa.len() >= MAX_ENTRADAS_CACHE_IDEMPOTENCIA {
+                        if let Some(antigua) = orden.pop_front() {
+                            mapa.remove(&antigua);
+                        }
+                    }
+                    orden.push_back(solicitud.transaccion_id.clone());
+                    mapa.insert(solicitud.transaccion_id.clone(), res.clone());
+                    (res, true, msg)
                 }
             };
 
+            println!("{log_consola}");
+
             if es_nueva {
-                Self::registrar_log(&config.ruta_log, &solicitud, &respuesta, &lock_log);
+                Self::registrar_log(&config.ruta_log, &solicitud, &respuesta, &archivo_log);
             }
 
-            let mut respuesta_json = serde_json::to_string(&respuesta)?;
-            respuesta_json.push('\n');
-            stream.write_all(respuesta_json.as_bytes())?;
-            stream.flush()?;
-
-            linea.clear();
+            Self::escribir_respuesta(lector.get_mut(), &respuesta)?;
         }
 
+        Ok(())
+    }
+
+    fn escribir_respuesta(
+        stream: &mut TcpStream,
+        respuesta: &RespuestaPagoJson,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut respuesta_json = serde_json::to_string(respuesta)?;
+        respuesta_json.push('\n');
+        stream.write_all(respuesta_json.as_bytes())?;
+        stream.flush()?;
         Ok(())
     }
 
     fn resolver_cobro(
         config: &ConfiguracionMockPagos,
         solicitud: &SolicitudPagoJson,
-    ) -> RespuestaPagoJson {
+    ) -> (RespuestaPagoJson, String) {
         if config.forzar_error {
-            println!(
-                "[MOCK PAGOS] Tx #{} | Cliente {} | ${} -> ERROR: Falla técnica forzada por flag ({}ms)",
-                solicitud.transaccion_id,
-                solicitud.cliente_id,
-                solicitud.monto,
-                config.latencia_ms
-            );
-            RespuestaPagoJson::error_servicio(&solicitud.transaccion_id)
+            (
+                RespuestaPagoJson::error_servicio(&solicitud.transaccion_id),
+                format!(
+                    "[MOCK PAGOS] Tx #{} | Cliente {} | ${} -> ERROR: Falla técnica forzada por flag ({}ms)",
+                    solicitud.transaccion_id,
+                    solicitud.cliente_id,
+                    solicitud.monto,
+                    config.latencia_ms
+                ),
+            )
         } else if config.forzar_rechazo {
-            println!(
-                "[MOCK PAGOS] Tx #{} | Cliente {} | ${} -> RECHAZADO: Fondos insuficientes forzado por flag ({}ms)",
-                solicitud.transaccion_id,
-                solicitud.cliente_id,
-                solicitud.monto,
-                config.latencia_ms
-            );
-            RespuestaPagoJson::rechazada(
-                &solicitud.transaccion_id,
-                "Fondos insuficientes en la cuenta",
+            (
+                RespuestaPagoJson::rechazada(
+                    &solicitud.transaccion_id,
+                    "Fondos insuficientes en la cuenta",
+                ),
+                format!(
+                    "[MOCK PAGOS] Tx #{} | Cliente {} | ${} -> RECHAZADO: Fondos insuficientes forzado por flag ({}ms)",
+                    solicitud.transaccion_id,
+                    solicitud.cliente_id,
+                    solicitud.monto,
+                    config.latencia_ms
+                ),
             )
         } else {
-            println!(
-                "[MOCK PAGOS] Tx #{} | Cliente {} | ${} -> APROBADO ({}ms)",
-                solicitud.transaccion_id, solicitud.cliente_id, solicitud.monto, config.latencia_ms
-            );
-            RespuestaPagoJson::aprobada(&solicitud.transaccion_id, false)
+            (
+                RespuestaPagoJson::aprobada(&solicitud.transaccion_id, false),
+                format!(
+                    "[MOCK PAGOS] Tx #{} | Cliente {} | ${} -> APROBADO ({}ms)",
+                    solicitud.transaccion_id,
+                    solicitud.cliente_id,
+                    solicitud.monto,
+                    config.latencia_ms
+                ),
+            )
         }
     }
 
-    /// Persiste la operación de pago en NDJSON bajo su propio `Mutex` fuera del lock del caché.
+    /// Persiste la operación de pago en NDJSON reutilizando el archivo abierto bajo su `Mutex`.
     fn registrar_log(
         ruta_log: &str,
         solicitud: &SolicitudPagoJson,
         respuesta: &RespuestaPagoJson,
-        lock_log: &Mutex<()>,
+        archivo_log: &Mutex<Option<File>>,
     ) {
         let registro = serde_json::json!({
             "transaccion_id": solicitud.transaccion_id,
@@ -185,10 +248,15 @@ impl ServidorMockPagos {
             "mensaje": respuesta.mensaje
         });
         let linea = format!("{registro}\n");
-        if let Ok(_guard) = lock_log.lock() {
-            if let Ok(mut archivo) = OpenOptions::new().create(true).append(true).open(ruta_log) {
-                let _ = archivo.write_all(linea.as_bytes());
-                let _ = archivo.flush();
+        let mut guard = archivo_log.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            if let Ok(archivo) = OpenOptions::new().create(true).append(true).open(ruta_log) {
+                *guard = Some(archivo);
+            }
+        }
+        if let Some(archivo) = guard.as_mut() {
+            if archivo.write_all(linea.as_bytes()).is_err() || archivo.flush().is_err() {
+                *guard = None;
             }
         }
     }

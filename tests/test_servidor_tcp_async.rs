@@ -3,14 +3,28 @@
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tp_besteffort::constantes::MAX_BYTES_LINEA_SOLICITUD;
-use tp_besteffort::dominio::MotorReservaMock;
+use tp_besteffort::concurrencia::MotorMutex;
+use tp_besteffort::constantes::{
+    EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
+    EVENTO_DEFAULT_NOMBRE, MAX_BYTES_LINEA_SOLICITUD,
+};
+use tp_besteffort::dominio::Evento;
 use tp_besteffort::protocolo::RespuestaServidor;
 use tp_besteffort::red::{ServidorTcpAsync, SesionCliente};
 
+fn nuevo_motor() -> Arc<MotorMutex> {
+    let evento = Evento::nuevo(
+        EVENTO_DEFAULT_ID,
+        EVENTO_DEFAULT_NOMBRE,
+        EVENTO_DEFAULT_FILAS,
+        EVENTO_DEFAULT_ASIENTOS_POR_FILA,
+    )
+    .expect("Evento por defecto válido");
+    Arc::new(MotorMutex::nuevo(vec![evento]))
+}
+
 async fn iniciar_servidor() -> std::net::SocketAddr {
-    let motor = Arc::new(MotorReservaMock::nuevo());
-    let sesion = Arc::new(SesionCliente::nuevo(motor));
+    let sesion = Arc::new(SesionCliente::nuevo(nuevo_motor()));
     let servidor = ServidorTcpAsync::nuevo("127.0.0.1:0", sesion)
         .await
         .expect("Crear servidor");
@@ -66,8 +80,7 @@ async fn test_servidor_async_atiende_varias_solicitudes_en_la_misma_conexion() {
 
 #[tokio::test]
 async fn test_servidor_async_deja_de_servir_al_detenerlo() {
-    let motor = Arc::new(MotorReservaMock::nuevo());
-    let sesion = Arc::new(SesionCliente::nuevo(motor));
+    let sesion = Arc::new(SesionCliente::nuevo(nuevo_motor()));
     let servidor = Arc::new(
         ServidorTcpAsync::nuevo("0.0.0.0:0", sesion)
             .await
@@ -87,8 +100,7 @@ async fn test_servidor_async_deja_de_servir_al_detenerlo() {
 
 #[tokio::test]
 async fn test_servidor_async_detenido_antes_de_servir_termina_en_el_acto() {
-    let motor = Arc::new(MotorReservaMock::nuevo());
-    let sesion = Arc::new(SesionCliente::nuevo(motor));
+    let sesion = Arc::new(SesionCliente::nuevo(nuevo_motor()));
     let servidor = ServidorTcpAsync::nuevo("127.0.0.1:0", sesion)
         .await
         .expect("Crear servidor");

@@ -1,6 +1,6 @@
 //! Gestor concurrente de Sharded WAL (un archivo y lock independiente por evento).
 
-use crate::constantes::PREFIJO_WAL_EVENTO;
+use crate::constantes::{PREFIJO_WAL_EVENTO, PRESUPUESTO_BYTES_SYNC};
 use crate::persistencia::error_persistencia::ErrorPersistencia;
 use crate::persistencia::registro_wal_evento::RegistroWalEvento;
 use crate::persistencia::tipo_operacion_wal::TipoOperacionWal;
@@ -76,6 +76,33 @@ impl GestorWal {
         guard.registrar(timestamp, transaccion_id, tipo)
     }
 
+    /// Persiste una nueva mutación y devuelve el registro junto con el offset previo en bytes,
+    /// permitiendo revertirla con [`revertir_ultimo`](Self::revertir_ultimo) si falla el quórum.
+    pub fn registrar_con_offset(
+        &self,
+        evento_id: u32,
+        timestamp: u64,
+        transaccion_id: impl Into<String>,
+        tipo: TipoOperacionWal,
+    ) -> Result<(RegistroWalEvento, u64), ErrorPersistencia> {
+        let wal = self.obtener_o_abrir_wal(evento_id)?;
+        let mut guard = wal.lock()?;
+        guard.registrar_con_offset(timestamp, transaccion_id, tipo)
+    }
+
+    /// Revierte el último registro escrito en el WAL de `evento_id` truncando hasta
+    /// `offset_previo` y restaurando `ultimo_seq` a `seq_previo`.
+    pub fn revertir_ultimo(
+        &self,
+        evento_id: u32,
+        offset_previo: u64,
+        seq_previo: u64,
+    ) -> Result<(), ErrorPersistencia> {
+        let wal = self.obtener_o_abrir_wal(evento_id)?;
+        let mut guard = wal.lock()?;
+        guard.truncar_hasta(offset_previo, seq_previo)
+    }
+
     /// Persiste en disco un registro replicado desde el Líder (operación idempotente por `seq`).
     ///
     /// Devuelve `Ok(true)` si el registro era nuevo y se persistió, o `Ok(false)` si ya existía.
@@ -88,6 +115,17 @@ impl GestorWal {
         guard.aplicar_replicado(registro)
     }
 
+    /// Igual que [`aplicar_replicado`](Self::aplicar_replicado), devolviendo `Ok(Some(offset_previo))`
+    /// cuando el registro era nuevo para permitir revertirlo si falla la mutación en RAM.
+    pub fn aplicar_replicado_con_offset(
+        &self,
+        registro: &RegistroWalEvento,
+    ) -> Result<Option<u64>, ErrorPersistencia> {
+        let wal = self.obtener_o_abrir_wal(registro.evento_id)?;
+        let mut guard = wal.lock()?;
+        guard.aplicar_replicado_con_offset(registro)
+    }
+
     /// Devuelve el último número de secuencia persistido para `evento_id` (`0` si no hay registros).
     pub fn ultimo_seq(&self, evento_id: u32) -> Result<u64, ErrorPersistencia> {
         let wal = self.obtener_o_abrir_wal(evento_id)?;
@@ -95,23 +133,30 @@ impl GestorWal {
         Ok(guard.ultimo_seq())
     }
 
-    /// Lee todos los registros válidos del WAL de `evento_id` desde disco.
+    /// Lee todos los registros válidos del WAL de `evento_id` desde disco bajo su `Mutex`.
     pub fn leer_evento(&self, evento_id: u32) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
         let ruta = self.ruta_wal_evento(evento_id);
-        WalEvento::leer_registros_desde_ruta(ruta)
+        if !ruta.exists() {
+            return Ok(Vec::new());
+        }
+        let wal = self.obtener_o_abrir_wal(evento_id)?;
+        let guard = wal.lock()?;
+        guard.leer_todos()
     }
 
-    /// Devuelve todos los registros del WAL de `evento_id` con `seq > desde_seq`.
+    /// Devuelve todos los registros del WAL de `evento_id` con `seq > desde_seq` en streaming.
     pub fn leer_desde_seq(
         &self,
         evento_id: u32,
         desde_seq: u64,
     ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
-        let registros = self.leer_evento(evento_id)?;
-        Ok(registros
-            .into_iter()
-            .filter(|registro| registro.seq > desde_seq)
-            .collect())
+        let ruta = self.ruta_wal_evento(evento_id);
+        if !ruta.exists() {
+            return Ok(Vec::new());
+        }
+        let wal = self.obtener_o_abrir_wal(evento_id)?;
+        let guard = wal.lock()?;
+        guard.leer_desde_seq(desde_seq)
     }
 
     /// Devuelve el mapa `{ evento_id -> ultimo_seq }` de todos los eventos presentes en disco.
@@ -132,7 +177,9 @@ impl GestorWal {
             .unwrap_or(0)
     }
 
-    /// Recolecta hasta `max_registros` registros faltantes respecto a `progreso_remoto`.
+    /// Recolecta hasta `max_registros` registros faltantes respecto a `progreso_remoto`,
+    /// respetando además un presupuesto de bytes serializados (`48 KiB`) para no exceder el
+    /// límite de línea de control (`64 KiB`).
     pub fn registros_faltantes(
         &self,
         progreso_remoto: &HashMap<u32, u64>,
@@ -140,14 +187,25 @@ impl GestorWal {
     ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
         let eventos = self.listar_eventos_en_disco()?;
         let mut faltantes = Vec::new();
+        let mut bytes_acumulados: usize = 0;
+
         for evento_id in eventos {
             if faltantes.len() >= max_registros {
                 break;
             }
             let desde = progreso_remoto.get(&evento_id).copied().unwrap_or(0);
             let del_evento = self.leer_desde_seq(evento_id, desde)?;
-            let restantes = max_registros.saturating_sub(faltantes.len());
-            faltantes.extend(del_evento.into_iter().take(restantes));
+            for registro in del_evento {
+                if faltantes.len() >= max_registros {
+                    break;
+                }
+                let tam = serde_json::to_string(&registro).map_or(256, |s| s.len() + 2);
+                if !faltantes.is_empty() && bytes_acumulados + tam > PRESUPUESTO_BYTES_SYNC {
+                    return Ok(faltantes);
+                }
+                bytes_acumulados += tam;
+                faltantes.push(registro);
+            }
         }
         Ok(faltantes)
     }

@@ -409,8 +409,10 @@ camino_feliz() {
     lider="$(puerto_lider)"
     puerto_replica="$(puerto_no_lider "$lider")"
     if [ "$puerto_replica" != "$lider" ]; then
-        nota "Un cliente le habla a un nodo que NO es el líder: el nodo le dice quién lo es."
+        nota "Consultas de solo lectura (ListarEventos) las sirve cualquier réplica localmente:"
         mostrar_pedido "$puerto_replica" '{"tipo":"ListarEventos"}'
+        nota "En cambio, escrituras y analytics en una réplica redirigen al líder (NoSoyLider):"
+        mostrar_pedido "$puerto_replica" '{"tipo":"ConsultarAnalytics"}'
         pausa
     fi
 
@@ -550,8 +552,8 @@ lider_caido() {
         [ "$puerto" != "$nuevo" ] && [ "$puerto" != "$lider" ] && otro="$puerto"
     done
     if [ -n "$otro" ]; then
-        nota "Los demás nodos ya redirigen al nuevo líder:"
-        mostrar_pedido "$otro" '{"tipo":"ListarEventos"}'
+        nota "Los demás nodos ya redirigen escrituras y analytics al nuevo líder:"
+        mostrar_pedido "$otro" '{"tipo":"ConsultarAnalytics"}'
         pausa
     fi
 

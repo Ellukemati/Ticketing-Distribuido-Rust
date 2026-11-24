@@ -62,9 +62,10 @@ impl ReconstructorWal {
                     recibido: registro.evento_id,
                 });
             }
-            if registro.seq <= ultimo_seq {
+            let seq_esperada = ultimo_seq.saturating_add(1);
+            if registro.seq != seq_esperada {
                 return Err(ErrorPersistencia::SecuenciaInvalida {
-                    esperada: ultimo_seq,
+                    esperada: seq_esperada,
                     recibida: registro.seq,
                 });
             }

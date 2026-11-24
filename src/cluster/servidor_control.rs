@@ -5,11 +5,17 @@ use crate::cluster::conexion_control::leer_linea;
 use crate::cluster::evento_control::EventoControl;
 use crate::cluster::mensaje_control::MensajeControl;
 use crate::cluster::respuesta_control::RespuestaControl;
+use crate::constantes::{
+    MAX_CONEXIONES_CONTROL, TIMEOUT_INACTIVIDAD_CONTROL_SEGUNDOS, TIMEOUT_REPLICACION_MS_DEFAULT,
+};
 use std::io::{self, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 /// Servidor del puerto de control de un nodo, con un hilo por conexión entrante.
 ///
@@ -26,6 +32,7 @@ pub struct ServidorControl {
     listener: TcpListener,
     eventos: Sender<EventoControl>,
     aplicador_wal: Option<Arc<dyn AplicadorWal>>,
+    conexiones_activas: Arc<AtomicUsize>,
 }
 
 impl ServidorControl {
@@ -42,6 +49,7 @@ impl ServidorControl {
             listener,
             eventos,
             aplicador_wal: None,
+            conexiones_activas: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -56,7 +64,8 @@ impl ServidorControl {
         self.listener.local_addr()
     }
 
-    /// Acepta conexiones indefinidamente y atiende cada una en un hilo propio.
+    /// Acepta conexiones indefinidamente y atiende cada una en un hilo propio, acotando la
+    /// concurrencia a un máximo de `128` conexiones simultáneas.
     pub fn servir(&self) {
         for conexion in self.listener.incoming() {
             let conexion = match conexion {
@@ -66,11 +75,28 @@ impl ServidorControl {
                     continue;
                 }
             };
+            let previas = self.conexiones_activas.fetch_add(1, Ordering::AcqRel);
+            if previas >= MAX_CONEXIONES_CONTROL {
+                self.conexiones_activas.fetch_sub(1, Ordering::AcqRel);
+                eprintln!(
+                    "[CONTROL] Límite de conexiones simultáneas alcanzado; conexión rechazada"
+                );
+                continue;
+            }
             let eventos = self.eventos.clone();
             let aplicador = self.aplicador_wal.clone();
-            thread::spawn(move || {
-                let _ = atender_conexion(conexion, &eventos, aplicador.as_deref());
-            });
+            let activas = Arc::clone(&self.conexiones_activas);
+            if thread::Builder::new()
+                .spawn(move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let _ = atender_conexion(conexion, &eventos, aplicador.as_deref());
+                    }));
+                    activas.fetch_sub(1, Ordering::AcqRel);
+                })
+                .is_err()
+            {
+                self.conexiones_activas.fetch_sub(1, Ordering::AcqRel);
+            }
         }
     }
 }
@@ -81,7 +107,11 @@ fn atender_conexion(
     eventos: &Sender<EventoControl>,
     aplicador_wal: Option<&dyn AplicadorWal>,
 ) -> io::Result<()> {
+    let timeout_lectura = Duration::from_secs(TIMEOUT_INACTIVIDAD_CONTROL_SEGUNDOS);
+    let timeout_escritura = Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT.saturating_mul(4));
     let _ = conexion.set_nodelay(true);
+    let _ = conexion.set_read_timeout(Some(timeout_lectura));
+    let _ = conexion.set_write_timeout(Some(timeout_escritura));
     let mut lector = BufReader::new(conexion.try_clone()?);
     let mut escritor = conexion;
 
@@ -101,7 +131,9 @@ fn atender_conexion(
                     Ok(()) => RespuestaControl::Ack,
                     Err(mensaje) => RespuestaControl::Error { mensaje },
                 },
-                None => RespuestaControl::Ack,
+                None => RespuestaControl::Error {
+                    mensaje: String::from("Nodo sin aplicador WAL configurado"),
+                },
             },
             MensajeControl::PedirSync { progreso } => match aplicador_wal {
                 Some(aplicador) => {
