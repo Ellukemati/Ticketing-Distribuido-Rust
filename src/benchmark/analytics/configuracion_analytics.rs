@@ -12,8 +12,10 @@ use crate::constantes::{ANALYTICS_ASIENTOS_POR_FILA, BENCH_MAX_ASIENTOS_POR_PEDI
 /// pedido) para medir el impacto del historial de ventas sobre las consultas.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConfiguracionAnalytics {
-    /// Motor que se mide (`Mutex` o `Mpsc`).
+    /// Motor que se mide (`Mutex`, `Mpsc` o `Desacoplado`).
     pub variante: Variante,
+    /// TTL de [`CacheAnalytics`](crate::concurrencia::CacheAnalytics) en ms; `0` consulta directo al motor.
+    pub cache_ms: u64,
     /// Asientos del evento, redondeados hacia arriba a filas completas.
     pub asientos: u32,
     /// Ventas confirmadas (un asiento por pedido) precargadas antes de la ventana medida.
@@ -31,7 +33,7 @@ pub struct ConfiguracionAnalytics {
 }
 
 impl ConfiguracionAnalytics {
-    /// Arma y valida una configuración sin ventas confirmadas previas.
+    /// Arma y valida una configuración sin ventas confirmadas previas ni caché de analytics.
     pub fn nuevo(
         variante: Variante,
         asientos: u32,
@@ -63,6 +65,7 @@ impl ConfiguracionAnalytics {
         }
         Ok(Self {
             variante,
+            cache_ms: 0,
             asientos,
             vendidas_previas: 0,
             hilos,
@@ -71,6 +74,22 @@ impl ConfiguracionAnalytics {
             duracion_ms,
             semilla: 1,
         })
+    }
+
+    /// Envuelve el motor con [`CacheAnalytics`](crate::concurrencia::CacheAnalytics) de vigencia
+    /// `cache_ms` milisegundos (`0` desactiva la caché).
+    pub fn con_cache_ms(mut self, cache_ms: u64) -> Self {
+        self.cache_ms = cache_ms;
+        self
+    }
+
+    /// Etiqueta legible de la variante (por ejemplo `desacoplado` o `desacoplado+cache(250ms)`).
+    pub fn etiqueta_variante(&self) -> String {
+        if self.cache_ms == 0 {
+            self.variante.nombre().to_owned()
+        } else {
+            format!("{}+cache({}ms)", self.variante.nombre(), self.cache_ms)
+        }
     }
 
     /// Precarga `vendidas_previas` ventas confirmadas (de un asiento por pedido) antes de medir.

@@ -164,6 +164,7 @@ fn s8_hay_una_seccion_por_escenario_y_cantidad_de_llamadas() {
 fn s9_las_filas_se_ordenan_por_hilos_y_con_los_mismos_hilos_mutex_va_antes_que_mpsc() {
     let md = resumen(&[
         fila(&[("variante", "mpsc"), ("hilos", "16")]),
+        fila(&[("variante", "desacoplado"), ("hilos", "4")]),
         fila(&[("variante", "mpsc"), ("hilos", "4")]),
         fila(&[("variante", "mutex"), ("hilos", "16")]),
         fila(&[("variante", "mutex"), ("hilos", "4")]),
@@ -176,6 +177,7 @@ fn s9_las_filas_se_ordenan_por_hilos_y_con_los_mismos_hilos_mutex_va_antes_que_m
         "| referencia | 1 | 1 |",
         "| mutex | 4 | 2 |",
         "| mpsc | 4 | 1 |",
+        "| desacoplado | 4 | 1 |",
         "| mutex | 16 | 1 |",
         "| mpsc | 16 | 1 |",
     ]

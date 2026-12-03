@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Corre el benchmark de concurrencia (MotorMutex, MotorMpsc y la referencia) y lo resume.
+# Corre el benchmark de concurrencia (MotorMutex, MotorMpsc, MotorDesacoplado y la referencia) y lo resume.
 #
 # Cada corrida es un proceso aparte (`benchmark_concurrencia`) envuelto en `/usr/bin/time -v`.
 # Los datos crudos quedan en un CSV (una fila por corrida) y el resumen con promedio,
@@ -13,6 +13,7 @@
 #
 # Variables de entorno (opcionales):
 #   REPETICIONES  repeticiones por combinación (todo y una: 5; rapido: 3)
+#   VARIANTES     motores concurrentes a medir (por omisión "mutex mpsc desacoplado")
 #   HILOS         hilos a probar en "todo" (por omisión "1 4 16 64")
 #   LLAMADAS      cantidades de llamadas en "todo" (por omisión "100 1000 100000")
 #   SALIDA        carpeta donde se guardan el CSV y el resumen
@@ -24,7 +25,7 @@ BENCH="$RAIZ/target/release/benchmark_concurrencia"
 RESUMIR="$RAIZ/target/release/resumir_benchmark"
 
 uso() {
-    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 fallar() {
@@ -45,10 +46,11 @@ preparar() {
 # La referencia es de un solo hilo, así que solo se mide con 1.
 combinaciones() {
     local escenario llamadas variante hilos
+    local variantes="${VARIANTES:-mutex mpsc desacoplado}"
     for escenario in e1 e2; do
         for llamadas in $LLAMADAS; do
             echo "referencia $escenario 1 $llamadas"
-            for variante in mutex mpsc; do
+            for variante in $variantes; do
                 for hilos in $HILOS; do
                     echo "$variante $escenario $hilos $llamadas"
                 done

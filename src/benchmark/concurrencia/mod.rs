@@ -1,4 +1,4 @@
-//! Benchmark de concurrencia: compara `MotorMutex` y `MotorMpsc` contra una referencia.
+//! Benchmark de concurrencia: compara `MotorMutex`, `MotorMpsc` y `MotorDesacoplado` contra una referencia.
 //!
 //! Una corrida es un proceso (`benchmark_concurrencia`) que mide una combinación de
 //! variante, escenario, hilos y llamadas, verifica las invariantes de consistencia y emite
