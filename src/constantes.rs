@@ -308,6 +308,9 @@ pub const ANALYTICS_ASIENTOS_POR_FILA: u32 = 20;
 /// Identificador del único evento del benchmark de analytics.
 pub const ANALYTICS_EVENTO_ID: u32 = 1;
 
+/// Cantidad de ventas confirmadas de un asiento precargadas en el escenario de estadio avanzado.
+pub const ANALYTICS_VENDIDAS_PREVIAS_DEFAULT: u32 = 40_000;
+
 /// Cantidad máxima de latencias que guarda cada hilo (las demás solo se cuentan).
 ///
 /// Un lector sin pausa puede hacer millones de consultas por segundo: guardar todas las

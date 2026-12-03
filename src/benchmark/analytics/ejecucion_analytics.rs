@@ -10,10 +10,10 @@ use super::resultado_analytics::ResultadoAnalytics;
 use crate::benchmark::concurrencia::{
     Azar, Barreras, ConsumoVentana, ErrorBenchmark, MuestraRecursos, Variante,
 };
-use crate::concurrencia::{MotorMpsc, MotorMutex};
+use crate::concurrencia::{EstadoEvento, MotorMpsc, MotorMutex};
 use crate::constantes::{
     ANALYTICS_ASIENTOS_POR_FILA, ANALYTICS_EVENTO_ID, BENCH_AHORA, BENCH_BITS_CONTADOR_PEDIDO,
-    BENCH_MAX_ASIENTOS_POR_PEDIDO,
+    BENCH_MAX_ASIENTOS_POR_PEDIDO, TTL_RESERVA_MS_DEFAULT,
 };
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::evento::Evento;
@@ -36,7 +36,7 @@ pub fn medir(config: &ConfiguracionAnalytics) -> Result<ResultadoAnalytics, Erro
     ejecutar(config, motor.as_ref())
 }
 
-/// Crea el motor de la variante con su único evento, recién creado.
+/// Crea el motor de la variante con su único evento y las ventas confirmadas precargadas.
 fn crear_motor(config: &ConfiguracionAnalytics) -> Result<Box<dyn MotorReserva>, ErrorBenchmark> {
     let evento = Evento::nuevo(
         ANALYTICS_EVENTO_ID,
@@ -44,9 +44,15 @@ fn crear_motor(config: &ConfiguracionAnalytics) -> Result<Box<dyn MotorReserva>,
         config.filas(),
         ANALYTICS_ASIENTOS_POR_FILA,
     )?;
+    let mut estado = EstadoEvento::nuevo(evento);
+    for asiento in 1..=config.vendidas_previas {
+        let pedido = u64::from(asiento);
+        estado.reservar(pedido, &[asiento], BENCH_AHORA, TTL_RESERVA_MS_DEFAULT)?;
+        estado.confirmar(pedido)?;
+    }
     match config.variante {
-        Variante::Mutex => Ok(Box::new(MotorMutex::nuevo(vec![evento]))),
-        Variante::Mpsc => Ok(Box::new(MotorMpsc::nuevo(vec![evento]))),
+        Variante::Mutex => Ok(Box::new(MotorMutex::desde_estados(vec![estado]))),
+        Variante::Mpsc => Ok(Box::new(MotorMpsc::desde_estados(vec![estado]))),
         Variante::Referencia => Err(ErrorBenchmark::Argumentos(
             "la referencia no se puede medir con lectores".to_owned(),
         )),
@@ -113,7 +119,7 @@ pub fn ejecutar(
         Ok::<_, ErrorBenchmark>((recoger(vendedores)?, recoger(lectores)?, duracion, consumo))
     })?;
 
-    verificar(motor, &vendedores, &lectores)?;
+    verificar(motor, config, &vendedores, &lectores)?;
     Ok(ResultadoAnalytics::construir(
         config,
         duracion,
@@ -138,9 +144,11 @@ fn en_la_ventana(
     registro.ok()
 }
 
-/// Vendedor: reserva un bloque de asientos al azar y lo libera, hasta que se pide detener.
+/// Vendedor: reserva un bloque de asientos libres al azar y lo libera, hasta que se pide detener.
 ///
-/// Termina siempre el ciclo en curso, así que al final no queda ninguna reserva sin liberar.
+/// Opera sobre los asientos posteriores a `vendidas_previas` para que el nivel de conflictos sea
+/// comparable con y sin ventas precargadas. Termina siempre el ciclo en curso, así que al final
+/// no queda ninguna reserva sin liberar.
 fn vender(
     motor: &dyn MotorReserva,
     config: &ConfiguracionAnalytics,
@@ -152,10 +160,12 @@ fn vender(
         Azar::nuevo(config.semilla ^ (hilo as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut registro = RegistroHilo::default();
     let mut contador = 0u64;
+    let disponibles = capacidad.saturating_sub(config.vendidas_previas);
 
     while !detener.load(Ordering::Relaxed) {
         let k = 1 + azar.menor_que(BENCH_MAX_ASIENTOS_POR_PEDIDO) as u32;
-        let primero = 1 + azar.menor_que(u64::from(capacidad.saturating_sub(k) + 1)) as u32;
+        let offset = azar.menor_que(u64::from(disponibles.saturating_sub(k) + 1)) as u32;
+        let primero = config.vendidas_previas + 1 + offset;
         let asientos: Vec<u32> = (primero..primero + k).collect();
         contador += 1;
         let pedido = ((hilo as u64 + 1) << BENCH_BITS_CONTADOR_PEDIDO) | contador;
@@ -212,6 +222,7 @@ fn consultar(
 /// en cero, y eso es justamente lo que se mide.
 fn verificar(
     motor: &dyn MotorReserva,
+    config: &ConfiguracionAnalytics,
     vendedores: &[RegistroHilo],
     lectores: &[RegistroHilo],
 ) -> Result<(), ErrorBenchmark> {
@@ -222,11 +233,16 @@ fn verificar(
     {
         return Err(ErrorBenchmark::InvariantesRotos(detalle));
     }
+    let vendidos_esperados = config.vendidas_previas as usize;
     for resumen in motor.listar_eventos(BENCH_AHORA)? {
-        // Todo lo que se reservó se liberó: el evento tiene que quedar como empezó.
-        if resumen.libres != resumen.total || resumen.reservados != 0 || resumen.vendidos != 0 {
+        // Todo lo que se reservó durante la ventana se liberó: solo quedan las ventas previas.
+        let libres_esperados = resumen.total.saturating_sub(vendidos_esperados);
+        if resumen.libres != libres_esperados
+            || resumen.reservados != 0
+            || resumen.vendidos != vendidos_esperados
+        {
             return Err(ErrorBenchmark::InvariantesRotos(format!(
-                "el evento no quedó vacío al terminar: {resumen:?}"
+                "el evento no volvió al estado inicial al terminar: {resumen:?}"
             )));
         }
     }

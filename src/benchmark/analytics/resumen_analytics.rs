@@ -8,18 +8,21 @@ use std::collections::BTreeMap;
 /// Corridas de un mismo tamaño de evento, por (orden de la variante, lectores, pausa).
 type PorCombinacion<'a> = BTreeMap<(usize, usize, u64), Vec<&'a ResultadoAnalytics>>;
 
-/// Arma las tablas, una por tamaño de evento, con la mediana de las repeticiones de cada
-/// combinación y cuánto cae la venta respecto de la misma variante sin lectores.
+/// Arma las tablas, una por escenario `(tamaño, vendidas_previas)`, con la mediana de las
+/// repeticiones de cada combinación y cuánto cae la venta respecto de la misma variante sin lectores.
 pub fn resumir(resultados: &[ResultadoAnalytics]) -> String {
-    let mut por_tamano: BTreeMap<u32, PorCombinacion<'_>> = BTreeMap::new();
+    let mut por_escenario: BTreeMap<(u32, u32), PorCombinacion<'_>> = BTreeMap::new();
     for resultado in resultados {
         let clave = (
             orden(resultado.config.variante),
             resultado.config.lectores,
             resultado.config.pausa_lector_us,
         );
-        por_tamano
-            .entry(resultado.config.capacidad())
+        por_escenario
+            .entry((
+                resultado.config.capacidad(),
+                resultado.config.vendidas_previas,
+            ))
             .or_default()
             .entry(clave)
             .or_default()
@@ -35,8 +38,14 @@ pub fn resumir(resultados: &[ResultadoAnalytics]) -> String {
          hilos dividida por la duración de la ventana.\n",
         resultados.len()
     ));
-    for (asientos, combinaciones) in &por_tamano {
-        salida.push_str(&format!("\n## Evento de {asientos} asientos\n\n"));
+    for ((asientos, vendidas_previas), combinaciones) in &por_escenario {
+        if *vendidas_previas == 0 {
+            salida.push_str(&format!("\n## Evento de {asientos} asientos\n\n"));
+        } else {
+            salida.push_str(&format!(
+                "\n## Evento de {asientos} asientos ({vendidas_previas} vendidas previas)\n\n"
+            ));
+        }
         salida.push_str(&tabla(combinaciones));
     }
     salida

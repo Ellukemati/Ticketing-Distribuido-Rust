@@ -17,10 +17,18 @@ use tp_besteffort::benchmark::analytics::{
 use tp_besteffort::benchmark::concurrencia::{ErrorBenchmark, Variante};
 use tp_besteffort::constantes::{
     ANALYTICS_DURACION_MS_DEFAULT, ANALYTICS_HILOS_DEFAULT, ANALYTICS_REPETICIONES_DEFAULT,
+    ANALYTICS_VENDIDAS_PREVIAS_DEFAULT,
 };
 
-/// Tamaños de evento que se miden.
-const ASIENTOS: [u32; 2] = [200, 50_000];
+/// Escenarios `(asientos, vendidas_previas)` que se miden.
+///
+/// Incluye un evento grande con 40.000 ventas confirmadas (un asiento por pedido) para medir
+/// el costo de las consultas cuando el historial de ventas es grande.
+const ESCENARIOS: [(u32, u32); 3] = [
+    (200, 0),
+    (50_000, 0),
+    (50_000, ANALYTICS_VENDIDAS_PREVIAS_DEFAULT),
+];
 
 /// Lectores y pausa entre consultas (en microsegundos) de cada combinación.
 ///
@@ -87,16 +95,19 @@ fn numero<T: std::str::FromStr>(opcion: &str, valor: &str) -> Result<T, ErrorBen
 fn combinaciones(opciones: &Opciones) -> Result<Vec<ConfiguracionAnalytics>, ErrorBenchmark> {
     let mut configuraciones = Vec::new();
     for variante in [Variante::Mutex, Variante::Mpsc] {
-        for asientos in ASIENTOS {
+        for (asientos, vendidas_previas) in ESCENARIOS {
             for (lectores, pausa) in LECTORES {
-                configuraciones.push(ConfiguracionAnalytics::nuevo(
-                    variante,
-                    asientos,
-                    opciones.hilos,
-                    lectores,
-                    pausa,
-                    opciones.duracion_ms,
-                )?);
+                configuraciones.push(
+                    ConfiguracionAnalytics::nuevo(
+                        variante,
+                        asientos,
+                        opciones.hilos,
+                        lectores,
+                        pausa,
+                        opciones.duracion_ms,
+                    )?
+                    .con_vendidas_previas(vendidas_previas)?,
+                );
             }
         }
     }
@@ -116,10 +127,11 @@ fn correr(opciones: &Opciones) -> Result<Vec<ResultadoAnalytics>, ErrorBenchmark
             let semilla = u64::try_from(repeticion).unwrap_or(0) + 1;
             let config = ConfiguracionAnalytics { semilla, ..*config };
             eprintln!(
-                "[{}/{total}] {} | {} asientos | {} lectores, pausa {} µs",
+                "[{}/{total}] {} | {} asientos ({} vendidas previas) | {} lectores, pausa {} µs",
                 resultados.len() + 1,
                 config.variante.nombre(),
                 config.capacidad(),
+                config.vendidas_previas,
                 config.lectores,
                 config.pausa_lector_us
             );

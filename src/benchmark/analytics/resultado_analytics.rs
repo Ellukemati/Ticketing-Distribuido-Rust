@@ -67,17 +67,18 @@ impl ResultadoAnalytics {
 
     /// Nombres de las columnas de [`ResultadoAnalytics::a_csv`].
     pub fn encabezado_csv() -> &'static str {
-        "variante,asientos,hilos,lectores,pausa_lector_us,duracion_s,ventas_ops_s,\
-         ventas_p50_ns,ventas_p99_ns,consultas_s,consulta_p50_ns,consulta_p99_ns,\
+        "variante,asientos,vendidas_previas,hilos,lectores,pausa_lector_us,duracion_s,\
+         ventas_ops_s,ventas_p50_ns,ventas_p99_ns,consultas_s,consulta_p50_ns,consulta_p99_ns,\
          cpu_ventana_ms,rss_pico_ventana_kb"
     }
 
     /// Una línea de CSV, sin saltos de línea, con las columnas de `encabezado_csv`.
     pub fn a_csv(&self) -> String {
         format!(
-            "{},{},{},{},{},{:.6},{:.2},{},{},{:.2},{},{},{},{}",
+            "{},{},{},{},{},{},{:.6},{:.2},{},{},{:.2},{},{},{},{}",
             self.config.variante.nombre(),
             self.config.capacidad(),
+            self.config.vendidas_previas,
             self.config.hilos,
             self.config.lectores,
             self.config.pausa_lector_us,
