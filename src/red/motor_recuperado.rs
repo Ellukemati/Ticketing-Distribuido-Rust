@@ -1,6 +1,6 @@
 //! Arranque del nodo con persistencia: recupera el estado del WAL y arma el motor que lo usa.
 
-use crate::concurrencia::MotorMutex;
+use crate::concurrencia::MotorDesacoplado;
 use crate::constantes::TTL_RESERVA_MS_DEFAULT;
 use crate::dominio::{Evento, MotorReserva, PedidoId};
 use crate::persistencia::{
@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// tickets emitidos y cuáles ya entraron por un molinete); un evento sin registros en el WAL
 /// arranca vacío. El motor devuelto escribe en el WAL cada operación antes de confirmarla.
 pub struct MotorRecuperado {
-    /// Motor de reservas listo para servir: un `MotorMutex` envuelto en un [`MotorConWal`].
+    /// Motor de reservas listo para servir: un [`MotorDesacoplado`] envuelto en un [`MotorConWal`].
     pub motor: Arc<dyn MotorReserva>,
     /// Referencia concreta al [`MotorConWal`] para aplicar registros replicados en Followers.
     pub motor_wal: Arc<MotorConWal>,
@@ -69,7 +69,7 @@ impl MotorRecuperado {
         }
 
         let motor_en_memoria =
-            Arc::new(MotorMutex::desde_estados(estados).con_ttl_ms(ttl_reserva_ms));
+            Arc::new(MotorDesacoplado::desde_estados(estados).con_ttl_ms(ttl_reserva_ms));
         let motor_wal = Arc::new(match replicador {
             Some(rep) => MotorConWal::con_replicador(motor_en_memoria, wal, rep),
             None => MotorConWal::nuevo(motor_en_memoria, wal),

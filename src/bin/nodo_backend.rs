@@ -13,7 +13,7 @@ use tp_besteffort::cluster::{
 use tp_besteffort::compra::{
     ConfiguracionColaMail, GestorPagosTcp, NotificadorMailEnCola, NotificadorMailTcp,
 };
-use tp_besteffort::concurrencia::MotorMutex;
+use tp_besteffort::concurrencia::MotorDesacoplado;
 use tp_besteffort::constantes::{
     HOST_LOCAL_ESCUCHA, PREFIJO_LOG_MAILS_FALLIDOS_NODO, TIMEOUT_REPLICACION_MS_DEFAULT,
 };
@@ -64,7 +64,8 @@ fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
     let eventos = config.eventos.clone();
     let ttl_ms = config.ttl_reserva_segundos.saturating_mul(1_000);
     if !config.usar_wal {
-        let motor: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(eventos).con_ttl_ms(ttl_ms));
+        let motor: Arc<dyn MotorReserva> =
+            Arc::new(MotorDesacoplado::nuevo(eventos).con_ttl_ms(ttl_ms));
         return Ok((motor, None, 0, String::from("sin WAL")));
     }
 
