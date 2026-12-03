@@ -290,3 +290,31 @@ asientos_por_fila = 20
     assert!(error_seccion.contains("Falta la sección [evento_9]"));
     assert!(error_dimension.contains("Evento inválido en [evento_1]"));
 }
+
+#[test]
+fn test_config_red_cache_analytics_se_configura_por_ini_y_cli() {
+    let ruta = crear_configuracion(
+        r#"
+[nodo_backend]
+cache_analytics_ms = 400
+"#,
+    );
+    let args = |extra: &[&str]| -> Vec<String> {
+        ["nodo_backend", "--config", ruta.as_str()]
+            .into_iter()
+            .chain(extra.iter().copied())
+            .map(String::from)
+            .collect()
+    };
+
+    let del_ini = ConfigRed::desde_argumentos(&args(&[])).expect("Leer configuración");
+    let por_cli = ConfigRed::desde_argumentos(&args(&["--cache-analytics-ms", "0"]))
+        .expect("Leer configuración");
+    let invalido = ConfigRed::desde_argumentos(&args(&["--cache-analytics-ms", "abc"]))
+        .expect_err("Valor inválido");
+    fs::remove_file(&ruta).expect("Borrar archivo INI temporal");
+
+    assert_eq!(del_ini.cache_analytics_ms, 400);
+    assert_eq!(por_cli.cache_analytics_ms, 0);
+    assert!(invalido.contains("Valor inválido para --cache-analytics-ms"));
+}

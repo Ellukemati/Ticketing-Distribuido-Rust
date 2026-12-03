@@ -116,6 +116,9 @@ impl ClienteAnalytics {
             compras.entradas_vendidas,
             compras.recaudacion,
         ));
+        if let Some(edad_ms) = analytics.edad_ms {
+            texto.push_str(&format!("Foto del inventario: hace {edad_ms} ms\n"));
+        }
         texto
     }
 }

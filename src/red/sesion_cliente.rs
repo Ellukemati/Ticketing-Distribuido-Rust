@@ -6,6 +6,7 @@ use crate::compra::{
     NotificadorMailSinEnvio, OrquestadorCompra, RegistroCompras, RegistroComprasMultiple,
     RegistroComprasSinRegistro, ResultadoCompra, ResumenCompras, SolicitudCompra,
 };
+use crate::concurrencia::CacheAnalytics;
 use crate::constantes::PRECIO_ASIENTO_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
@@ -20,15 +21,18 @@ use crate::red::traza_peticiones::TrazaPeticiones;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Adaptador entre el protocolo de red y un motor de reservas compartido.
 ///
-/// Sugerir asientos y validar ingresos van directo al motor. Una compra pasa por el
-/// [`OrquestadorCompra`], que reserva, cobra, confirma o libera y avisa por mail. El pedido
-/// que exige el motor lo numera la sesión. El tiempo (`ahora`) se mide en milisegundos desde
-/// la época Unix, un origen común a todos los nodos y que sigue valiendo después de un
-/// reinicio, así los vencimientos guardados en el WAL se pueden comparar al recuperarlos.
+/// Sugerir asientos y validar ingresos van directo al motor. Las consultas de cartelera
+/// (`ListarEventos`) y métricas (`ConsultarAnalytics`) pasan por [`CacheAnalytics`], que
+/// puede reutilizar una foto reciente para no bloquear las operaciones del evento bajo carga
+/// de lectores. Una compra pasa por el [`OrquestadorCompra`], que reserva, cobra, confirma o
+/// libera y avisa por mail. El pedido que exige el motor lo numera la sesión. El tiempo
+/// (`ahora`) se mide en milisegundos desde la época Unix, un origen común a todos los nodos y
+/// que sigue valiendo después de un reinicio, así los vencimientos guardados en el WAL se
+/// pueden comparar al recuperarlos.
 ///
 /// Vinculada a un cluster (ver [`con_cluster`](Self::con_cluster)), los Followers atienden
 /// localmente consultas de solo lectura (`ConsultarEstado`, `ListarEventos`, `SugerirAsientos`)
@@ -37,6 +41,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// catch-up de promoción); en otro caso responden [`RespuestaServidor::NoSoyLider`].
 pub struct SesionCliente {
     motor: Arc<dyn MotorReserva>,
+    cache_analytics: CacheAnalytics,
     pagos: Arc<dyn GestorPagos>,
     notificador: Arc<dyn NotificadorMail>,
     registro: Arc<dyn RegistroCompras>,
@@ -53,15 +58,19 @@ pub struct SesionCliente {
 impl SesionCliente {
     /// Crea una sesión que delega las operaciones de negocio en el motor indicado.
     ///
-    /// Sin un gestor de pagos real (ver [`con_pagos`](Self::con_pagos)) las compras no
-    /// se cobran: se confirman en el acto. Sin un notificador (ver
-    /// [`con_notificador`](Self::con_notificador)) no se manda ningún mail, y sin un registro
-    /// (ver [`con_registro`](Self::con_registro)) no se anota ninguna compra.
+    /// Por defecto la caché de analytics está desactivada (`Duration::ZERO`, lectura directa)
+    /// para facilitar pruebas deterministas; en producción se activa con
+    /// [`con_cache_analytics`](Self::con_cache_analytics). Sin un gestor de pagos real (ver
+    /// [`con_pagos`](Self::con_pagos)) las compras no se cobran: se confirman en el acto. Sin un
+    /// notificador (ver [`con_notificador`](Self::con_notificador)) no se manda ningún mail, y
+    /// sin un registro (ver [`con_registro`](Self::con_registro)) no se anota ninguna compra.
     pub fn nuevo(motor: Arc<dyn MotorReserva>) -> Self {
         let pagos: Arc<dyn GestorPagos> = Arc::new(GestorPagosSinCobro);
         let notificador: Arc<dyn NotificadorMail> = Arc::new(NotificadorMailSinEnvio);
         let registro: Arc<dyn RegistroCompras> = Arc::new(RegistroComprasSinRegistro);
         let estadisticas = Arc::new(EstadisticasCompras::default());
+        let cache_analytics =
+            CacheAnalytics::nuevo(Arc::clone(&motor), Duration::ZERO, ahora_unix_ms());
         Self {
             orquestador: Self::armar_orquestador(
                 &motor,
@@ -71,6 +80,7 @@ impl SesionCliente {
                 &estadisticas,
             ),
             motor,
+            cache_analytics,
             pagos,
             notificador,
             registro,
@@ -81,6 +91,13 @@ impl SesionCliente {
             traza: None,
             precios_eventos: HashMap::new(),
         }
+    }
+
+    /// Configura el tiempo de vida de la foto cacheada para `ConsultarAnalytics` y
+    /// `ListarEventos`, capturando una primera foto síncrona si `ttl > 0`.
+    pub fn con_cache_analytics(mut self, ttl: Duration) -> Self {
+        self.cache_analytics = CacheAnalytics::nuevo(Arc::clone(&self.motor), ttl, ahora_unix_ms());
+        self
     }
 
     /// Configura el mapa de precios unitarios por identificador de evento.
@@ -271,14 +288,21 @@ impl SesionCliente {
 
     /// Arma la respuesta de analytics: las métricas de cada evento y los contadores del nodo.
     ///
+    /// Lee la foto desde [`CacheAnalytics`] para no bloquear las operaciones sobre los eventos.
     /// La recaudación de un evento es el precio por asiento por las entradas vendidas, igual
     /// que el monto que se cobra en cada compra.
     fn analytics(&self) -> RespuestaServidor {
-        match self.motor.listar_eventos(ahora_unix_ms()) {
-            Ok(resumenes) => RespuestaServidor::Analytics(AnalyticsResponseJson::nuevo(
-                resumenes.into_iter().map(evento_analytics_json).collect(),
-                compras_analytics_json(&self.estadisticas.resumen()),
-            )),
+        match self.cache_analytics.obtener(ahora_unix_ms()) {
+            Ok(foto) => {
+                let mut respuesta = AnalyticsResponseJson::nuevo(
+                    foto.resumenes.iter().map(evento_analytics_json).collect(),
+                    compras_analytics_json(&self.estadisticas.resumen()),
+                );
+                if self.cache_analytics.esta_activa() {
+                    respuesta = respuesta.con_edad_ms(foto.edad_ms());
+                }
+                RespuestaServidor::Analytics(respuesta)
+            }
             Err(error) => RespuestaServidor::error(error.to_string()),
         }
     }
@@ -343,11 +367,11 @@ impl SesionCliente {
             SolicitudCliente::ConsultarEstado => self.estado_nodo(),
             SolicitudCliente::ConsultarAnalytics => self.analytics(),
             SolicitudCliente::ListarEventos => self
-                .motor
-                .listar_eventos(ahora_unix_ms())
-                .map(|resumenes| {
+                .cache_analytics
+                .obtener(ahora_unix_ms())
+                .map(|foto| {
                     RespuestaServidor::EventosListados(ListarEventosResponseJson::nuevo(
-                        resumenes.into_iter().map(evento_resumen_json).collect(),
+                        foto.resumenes.iter().map(evento_resumen_json).collect(),
                     ))
                 })
                 .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),
@@ -403,11 +427,11 @@ fn ahora_unix_ms() -> u64 {
 /// Traduce el resumen de un evento del dominio al mensaje de la cartelera.
 ///
 /// Las cantidades pasan de `usize` a `u64`, que siempre alcanza.
-fn evento_resumen_json(resumen: ResumenEvento) -> EventoResumenJson {
+fn evento_resumen_json(resumen: &ResumenEvento) -> EventoResumenJson {
     let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
     EventoResumenJson::nuevo(
         resumen.evento_id,
-        resumen.nombre,
+        resumen.nombre.clone(),
         a_u64(resumen.total),
         a_u64(resumen.libres),
         a_u64(resumen.reservados),
@@ -416,11 +440,11 @@ fn evento_resumen_json(resumen: ResumenEvento) -> EventoResumenJson {
 }
 
 /// Traduce el estado de un evento del dominio a sus métricas de analytics.
-fn evento_analytics_json(resumen: ResumenEvento) -> EventoAnalyticsJson {
+fn evento_analytics_json(resumen: &ResumenEvento) -> EventoAnalyticsJson {
     let a_u64 = |cantidad: usize| u64::try_from(cantidad).unwrap_or(u64::MAX);
     EventoAnalyticsJson {
         evento_id: resumen.evento_id,
-        nombre: resumen.nombre,
+        nombre: resumen.nombre.clone(),
         asientos_totales: a_u64(resumen.total),
         asientos_libres: a_u64(resumen.libres),
         asientos_reservados: a_u64(resumen.reservados),

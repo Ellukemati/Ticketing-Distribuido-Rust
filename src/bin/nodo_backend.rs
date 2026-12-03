@@ -110,8 +110,14 @@ fn crear_sesion(config: &ConfigRed) -> Result<SesionInicial, String> {
         .map(|evento| (evento.id(), evento.precio_asiento()))
         .collect();
     let sesion = SesionCliente::nuevo(motor)
+        .con_cache_analytics(Duration::from_millis(config.cache_analytics_ms))
         .con_precios_eventos(precios_eventos)
         .con_ultimo_pedido(ultimo_pedido);
+    let cache_analytics = if config.cache_analytics_ms == 0 {
+        String::from("sin caché analytics")
+    } else {
+        format!("caché analytics {} ms", config.cache_analytics_ms)
+    };
     let (sesion, cobros) = con_cobros(sesion, config);
     let (sesion, mails) = con_mails(sesion, config)?;
     let (sesion, batch) = con_batch(sesion, config)?;
@@ -119,7 +125,7 @@ fn crear_sesion(config: &ConfigRed) -> Result<SesionInicial, String> {
     Ok((
         sesion,
         motor_wal,
-        format!("{wal}; {cobros}; {mails}; {batch}; {traza}"),
+        format!("{wal}; {cache_analytics}; {cobros}; {mails}; {batch}; {traza}"),
     ))
 }
 

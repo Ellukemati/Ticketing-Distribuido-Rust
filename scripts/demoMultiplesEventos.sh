@@ -645,6 +645,8 @@ escenario_compras_eventos_distintos() {
         pid_clear "carga$evento"
     done
 
+    # Espera a que venza el TTL de la foto cacheada de analytics (250 ms por defecto).
+    sleep 0.35
     echo
     nota "Verificación de inventario por evento (analytics del líder):"
     for evento in "${EVENTOS[@]}"; do
