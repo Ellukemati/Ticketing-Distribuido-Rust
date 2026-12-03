@@ -155,7 +155,7 @@ fn repetir_un_pedido_ya_vendido_no_cobra_de_nuevo() {
 
     let repetida = orquestador.comprar(&solicitud(1, &[1, 2]), AHORA);
 
-    assert_eq!(repetida, Err(ErrorReserva::PedidoYaConfirmado(1)));
+    assert_eq!(repetida, Err(ErrorReserva::AsientoNoDisponible(1)));
     assert_eq!(gestor.cobros_recibidos().len(), 1);
 }
 

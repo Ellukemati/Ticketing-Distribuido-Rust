@@ -103,7 +103,7 @@ fn dif2_mpsc_responde_igual_que_la_referencia() {
 
 #[test]
 fn dif3_la_secuencia_produce_todas_las_clases_de_respuesta() {
-    const ESPERADAS: [&str; 19] = [
+    const ESPERADAS: [&str; 17] = [
         "Sugerencia/Ok:Contigua",
         "Sugerencia/Ok:NoContigua",
         "Sugerencia/Err:CantidadInvalida",
@@ -112,7 +112,6 @@ fn dif3_la_secuencia_produce_todas_las_clases_de_respuesta() {
         "Reserva/Ok",
         "Reserva/Err:AsientoNoDisponible",
         "Reserva/Err:PedidoConOtroConjunto",
-        "Reserva/Err:PedidoYaConfirmado",
         "Reserva/Err:AsientoInexistente",
         "Reserva/Err:AsientosDuplicados",
         "Reserva/Err:SolicitudVacia",
@@ -120,7 +119,6 @@ fn dif3_la_secuencia_produce_todas_las_clases_de_respuesta() {
         "Tickets/Ok",
         "Tickets/Err:ReservaNoVigente",
         "Liberacion/Ok",
-        "Liberacion/Err:PedidoYaConfirmado",
         "Ingreso/Ok:true",
         "Ingreso/Ok:false",
     ];

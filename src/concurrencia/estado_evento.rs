@@ -77,11 +77,10 @@ impl EstadoEvento {
         })
     }
 
-    /// Confirma la compra de `pedido` y emite un ticket por asiento.
+    /// Confirma la compra de `pedido`, emite un ticket por asiento y cierra la reserva activa.
     ///
-    /// Es idempotente: reconfirmar devuelve los mismos tickets, conservando el ticket ya
-    /// emitido (`or_insert`) para no volver a habilitar uno que ya se usó. Si el evento
-    /// rechaza la confirmación no se emite ningún ticket.
+    /// Si el evento rechaza la confirmación (por ejemplo, si el pedido ya se confirmó o no tiene
+    /// una reserva activa), no se emite ningún ticket.
     pub fn confirmar(&mut self, pedido: PedidoId) -> Result<Vec<Ticket>, ErrorReserva> {
         let asientos = self.evento.confirmar(pedido)?;
         let evento_id = self.evento.id();
@@ -97,7 +96,7 @@ impl EstadoEvento {
             .collect())
     }
 
-    /// Libera la reserva de `pedido`. Falla si el pedido ya fue confirmado.
+    /// Libera la reserva activa de `pedido`. No altera asientos ya vendidos.
     ///
     /// Ver [`Evento::liberar`].
     pub fn liberar(&mut self, pedido: PedidoId) -> Result<(), ErrorReserva> {

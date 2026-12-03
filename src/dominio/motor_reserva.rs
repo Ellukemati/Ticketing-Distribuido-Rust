@@ -37,7 +37,8 @@ pub trait MotorReserva: Send + Sync {
 
     /// Reserva de forma atómica (todo o nada) los asientos para el `pedido`.
     ///
-    /// Es idempotente por `pedido`: repetir la misma solicitud devuelve el mismo resultado.
+    /// Mientras la reserva del `pedido` sigue vigente, repetir la misma solicitud devuelve el
+    /// mismo resultado sin extender su vencimiento.
     ///
     /// No informa quién compra ni cuánto paga; para eso está
     /// [`reservar_asientos_de_cliente`](MotorReserva::reservar_asientos_de_cliente).
@@ -67,18 +68,20 @@ pub trait MotorReserva: Send + Sync {
         self.reservar_asientos(evento_id, asientos, pedido, ahora)
     }
 
-    /// Confirma la compra del `pedido` y emite un ticket por asiento.
+    /// Confirma la compra del `pedido`, emite un ticket por asiento y cierra la reserva activa.
     ///
-    /// Es idempotente: confirmar de nuevo devuelve los mismos tickets.
+    /// Si el pedido no tiene una reserva activa (nunca existió, ya se confirmó o fue liberado),
+    /// devuelve [`ErrorReserva::ReservaNoVigente`].
     fn confirmar_reserva(
         &self,
         evento_id: u32,
         pedido: PedidoId,
     ) -> Result<Vec<Ticket>, ErrorReserva>;
 
-    /// Libera la reserva del `pedido`, por ejemplo si el pago fue rechazado.
+    /// Libera la reserva activa del `pedido`, por ejemplo si el pago fue rechazado.
     ///
-    /// Es idempotente, pero falla si el pedido ya fue confirmado.
+    /// Si el pedido no tiene una reserva activa (ya fue liberado, ya se confirmó o nunca
+    /// existió), no modifica asientos vendidos y devuelve `Ok(())`.
     fn liberar_reserva(&self, evento_id: u32, pedido: PedidoId) -> Result<(), ErrorReserva>;
 
     /// Consulta sin mutar si un ticket existe y aún no fue utilizado en `evento_id`.

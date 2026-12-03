@@ -27,8 +27,8 @@ pub struct Evento {
     nombre: String,
     precio_asiento: u64,
     asientos: Vec<Asiento>,
-    /// Asientos (ordenados por id) de cada pedido que tiene reserva o compra en curso.
-    pedidos: HashMap<PedidoId, Vec<u32>>,
+    /// Asientos (ordenados por id) de cada reserva temporal en vuelo (aún sin confirmar ni liberar).
+    reservas_activas: HashMap<PedidoId, Vec<u32>>,
     /// Cantidad de asientos vendidos, mantenida en $O(1)$ para acelerar `contar_por_estado`.
     vendidos: usize,
 }
@@ -64,7 +64,7 @@ impl Evento {
             nombre: nombre.into(),
             precio_asiento: PRECIO_ASIENTO_DEFAULT,
             asientos,
-            pedidos: HashMap::new(),
+            reservas_activas: HashMap::new(),
             vendidos: 0,
         })
     }
@@ -90,6 +90,13 @@ impl Evento {
         self.precio_asiento
     }
 
+    /// Cantidad de reservas temporales actualmente registradas (vigentes o vencidas sin desalojar).
+    ///
+    /// No incluye ventas confirmadas ni reservas ya liberadas.
+    pub fn cantidad_reservas_activas(&self) -> usize {
+        self.reservas_activas.len()
+    }
+
     /// Devuelve el asiento con ese id, o `None` si no existe en el evento.
     pub fn asiento(&self, id: u32) -> Option<&Asiento> {
         self.posicion(id).and_then(|pos| self.asientos.get(pos))
@@ -98,10 +105,11 @@ impl Evento {
     /// Cuenta los asientos como `(libres, reservados, vendidos)` en el instante `ahora`.
     ///
     /// Una reserva vencida se cuenta como libre. La suma siempre da el total de asientos.
-    /// Complejidad $O(|\text{pedidos}|)$ en lugar de recorrer toda la grilla de asientos.
+    /// Complejidad $O(|\text{reservas\_activas}|)$: solo recorre las reservas temporales en vuelo,
+    /// independiente de la cantidad de asientos del estadio o de las ventas ya confirmadas.
     pub fn contar_por_estado(&self, ahora: u64) -> (usize, usize, usize) {
         let mut reservados = 0usize;
-        for ids in self.pedidos.values() {
+        for ids in self.reservas_activas.values() {
             if let Some(&primero) = ids.first() {
                 if let Some(asiento) = self.asiento(primero) {
                     if let EstadoAsiento::Reservado { vence, .. } = asiento.estado() {
@@ -119,8 +127,8 @@ impl Evento {
 
     /// Resume la disponibilidad del evento en el instante `ahora`.
     ///
-    /// Calcula los contadores en $O(|\text{pedidos}|)$ (ver [`Evento::contar_por_estado`]), así que
-    /// el resumen es una foto consistente: `libres + reservados + vendidos == total`.
+    /// Calcula los contadores en $O(|\text{reservas\_activas}|)$ (ver [`Evento::contar_por_estado`]),
+    /// así que el resumen es una foto consistente: `libres + reservados + vendidos == total`.
     ///
     /// `ingresados` es la cantidad de entradas ya usadas en un molinete. El evento no la
     /// conoce (los tickets no viven acá), así que la aporta quien los administra.
@@ -211,8 +219,9 @@ impl Evento {
     /// (`validar_reserva`, que recibe `&self`) y recién después se aplica. Un asiento con
     /// reserva vencida se puede tomar; en ese caso se desaloja el pedido anterior completo.
     ///
-    /// Es idempotente por `pedido`: repetir la misma solicitud mientras la reserva
-    /// está vigente devuelve el mismo vencimiento, sin extenderlo.
+    /// Mientras la reserva del `pedido` está vigente, repetir la misma solicitud devuelve el
+    /// mismo vencimiento sin extenderlo. Los pedidos ya confirmados no se conservan en el
+    /// índice: intentar reservar de nuevo sus asientos falla con [`ErrorReserva::AsientoNoDisponible`].
     ///
     /// Una vez validada, solo puede fallar con un error `*Inconsistente`, que
     /// indica una invariante rota del índice interno y no un rechazo de negocio.
@@ -250,46 +259,42 @@ impl Evento {
         for &id in &ordenados {
             self.transicionar(id, EstadoAsiento::Reservado { pedido, vence })?;
         }
-        self.pedidos.insert(pedido, ordenados);
+        self.reservas_activas.insert(pedido, ordenados);
         Ok(vence)
     }
 
-    /// Confirma la compra de `pedido`, pasando sus asientos a `Vendido`, y los devuelve.
+    /// Confirma la compra de `pedido`, pasando sus asientos a `Vendido`, lo quita de las reservas
+    /// activas y devuelve sus asientos.
     ///
     /// Vencimiento perezoso: se acepta aunque `vence` ya haya pasado, siempre que
-    /// los asientos sigan a nombre del pedido. Es idempotente: confirmar un pedido
-    /// ya confirmado devuelve sus asientos sin cambiar nada.
+    /// los asientos sigan a nombre del pedido. Una vez confirmada, la reserva se cierra y se
+    /// elimina del índice (no se conserva el historial de pedidos vendidos); intentar confirmar
+    /// de nuevo falla con [`ErrorReserva::ReservaNoVigente`].
     pub fn confirmar(&mut self, pedido: PedidoId) -> Result<Vec<u32>, ErrorReserva> {
-        let ya_vendido = match self.estado_pedido(pedido)? {
-            Some(EstadoAsiento::Vendido { .. }) => true,
-            Some(_) => false,
-            None => return Err(ErrorReserva::ReservaNoVigente(pedido)),
-        };
+        if self.estado_pedido(pedido)?.is_none() {
+            return Err(ErrorReserva::ReservaNoVigente(pedido));
+        }
 
         let ids = self
-            .pedidos
+            .reservas_activas
             .get(&pedido)
             .cloned()
             .ok_or(ErrorReserva::PedidoInconsistente(pedido))?;
-        if !ya_vendido {
-            for &id in &ids {
-                self.transicionar(id, EstadoAsiento::Vendido { pedido })?;
-            }
-            self.vendidos += ids.len();
+        for &id in &ids {
+            self.transicionar(id, EstadoAsiento::Vendido { pedido })?;
         }
+        self.vendidos += ids.len();
+        self.reservas_activas.remove(&pedido);
         Ok(ids)
     }
 
-    /// Libera la reserva de `pedido`, devolviendo sus asientos a `Libre`.
+    /// Libera la reserva activa de `pedido`, devolviendo sus asientos a `Libre`.
     ///
-    /// Es idempotente: liberar un pedido sin reserva no hace nada. Un pedido ya
-    /// confirmado no se puede liberar.
+    /// Si el pedido no tiene una reserva activa (nunca existió, ya fue liberado o ya se
+    /// confirmó), no hace nada y devuelve `Ok(())` sin alterar asientos vendidos.
     pub fn liberar(&mut self, pedido: PedidoId) -> Result<(), ErrorReserva> {
-        if matches!(
-            self.estado_pedido(pedido)?,
-            Some(EstadoAsiento::Vendido { .. })
-        ) {
-            return Err(ErrorReserva::PedidoYaConfirmado(pedido));
+        if self.estado_pedido(pedido)?.is_none() {
+            return Ok(());
         }
         self.liberar_pedido(pedido)?;
         Ok(())
@@ -298,7 +303,7 @@ impl Evento {
     /// Libera todas las reservas vencidas en `ahora` y devuelve cuántos asientos se liberaron.
     pub fn liberar_vencidos(&mut self, ahora: u64) -> Result<usize, ErrorReserva> {
         let mut vencidos = Vec::new();
-        for &pedido in self.pedidos.keys() {
+        for &pedido in self.reservas_activas.keys() {
             if let Some(EstadoAsiento::Reservado { vence, .. }) = self.estado_pedido(pedido)? {
                 if *vence <= ahora {
                     vencidos.push(pedido);
@@ -329,9 +334,9 @@ impl Evento {
     /// Valida una reserva sin modificar nada (por eso recibe `&self`).
     ///
     /// Devuelve `Ok(Some(vence))` si `pedido` ya tiene vigente exactamente esa
-    /// reserva (caso idempotente, nada que aplicar) y `Ok(None)` si la reserva
-    /// puede aplicarse. Los asientos con reserva vencida, incluidos los del propio
-    /// pedido, cuentan como disponibles.
+    /// reserva (nada que aplicar) y `Ok(None)` si la reserva puede aplicarse.
+    /// Los asientos con reserva vencida, incluidos los del propio pedido, cuentan
+    /// como disponibles.
     fn validar_reserva(
         &self,
         pedido: PedidoId,
@@ -344,13 +349,10 @@ impl Evento {
             }
         }
 
-        match self.estado_pedido(pedido)? {
-            Some(EstadoAsiento::Vendido { .. }) => {
-                return Err(ErrorReserva::PedidoYaConfirmado(pedido));
-            }
-            Some(EstadoAsiento::Reservado { vence, .. }) if *vence > ahora => {
+        if let Some(EstadoAsiento::Reservado { vence, .. }) = self.estado_pedido(pedido)? {
+            if *vence > ahora {
                 let mismo_conjunto = self
-                    .pedidos
+                    .reservas_activas
                     .get(&pedido)
                     .is_some_and(|ids| ids.as_slice() == ordenados);
                 return if mismo_conjunto {
@@ -359,7 +361,6 @@ impl Evento {
                     Err(ErrorReserva::PedidoConOtroConjunto(pedido))
                 };
             }
-            _ => {}
         }
 
         for &id in ordenados {
@@ -379,47 +380,48 @@ impl Evento {
             .filter(|&pos| pos < self.asientos.len())
     }
 
-    /// Asiento referenciado por el índice de pedidos; si no existe, el índice está roto.
+    /// Asiento referenciado por el índice de reservas activas; si no existe, el índice está roto.
     fn asiento_indexado(&self, id: u32) -> Result<&Asiento, ErrorReserva> {
         self.asiento(id)
             .ok_or(ErrorReserva::AsientoInconsistente(id))
     }
 
-    /// Estado compartido por los asientos de un pedido (se toma el del primero).
+    /// Estado compartido por los asientos de una reserva activa (se toma el del primero).
     ///
-    /// Devuelve `Ok(None)` si el pedido no figura en el índice. Falla si el índice
-    /// no concuerda con los asientos: lista vacía, asiento inexistente o `Libre`.
+    /// Devuelve `Ok(None)` si el pedido no figura en `reservas_activas`. Falla si el índice
+    /// no concuerda con los asientos: lista vacía, asiento inexistente o estado distinto de
+    /// `Reservado`.
     fn estado_pedido(&self, pedido: PedidoId) -> Result<Option<&EstadoAsiento>, ErrorReserva> {
-        let Some(ids) = self.pedidos.get(&pedido) else {
+        let Some(ids) = self.reservas_activas.get(&pedido) else {
             return Ok(None);
         };
         let primero = ids
             .first()
             .ok_or(ErrorReserva::PedidoInconsistente(pedido))?;
         match self.asiento_indexado(*primero)?.estado() {
-            EstadoAsiento::Libre => Err(ErrorReserva::PedidoInconsistente(pedido)),
-            estado => Ok(Some(estado)),
+            estado @ EstadoAsiento::Reservado { .. } => Ok(Some(estado)),
+            _ => Err(ErrorReserva::PedidoInconsistente(pedido)),
         }
     }
 
-    /// Devuelve a `Libre` todos los asientos de un pedido y lo olvida. Retorna cuántos liberó.
+    /// Devuelve a `Libre` todos los asientos de una reserva activa y la olvida. Retorna cuántos liberó.
     ///
     /// El pedido se quita del índice recién cuando todos sus asientos se liberaron.
     fn liberar_pedido(&mut self, pedido: PedidoId) -> Result<usize, ErrorReserva> {
-        let Some(ids) = self.pedidos.get(&pedido).cloned() else {
+        let Some(ids) = self.reservas_activas.get(&pedido).cloned() else {
             return Ok(0);
         };
         for &id in &ids {
             self.transicionar(id, EstadoAsiento::Libre)?;
         }
-        self.pedidos.remove(&pedido);
+        self.reservas_activas.remove(&pedido);
         Ok(ids.len())
     }
 
     /// Único punto por el que cambia el estado de un asiento.
     ///
-    /// Acá se enchufarán después el registro en el WAL y la réplica. Falla si el
-    /// asiento no existe: quien llama lo obtuvo del índice, así que sería una invariante rota.
+    /// Falla si el asiento no existe: quien llama lo obtuvo del índice, así que sería una
+    /// invariante rota.
     fn transicionar(&mut self, id: u32, nuevo: EstadoAsiento) -> Result<(), ErrorReserva> {
         let asiento = self
             .posicion(id)

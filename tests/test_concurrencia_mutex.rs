@@ -53,9 +53,9 @@ fn k3_venta_hasta_agotar_no_sobrevende() {
 }
 
 #[test]
-fn k4_mismo_pedido_en_paralelo_es_idempotente() {
+fn k4_mismo_pedido_en_paralelo_confirma_una_sola_vez() {
     comun::con_limite(motor(), |m| {
-        comun::k4_mismo_pedido_en_paralelo_es_idempotente(m, EVENTO)
+        comun::k4_mismo_pedido_en_paralelo_confirma_una_sola_vez(m, EVENTO)
     });
 }
 

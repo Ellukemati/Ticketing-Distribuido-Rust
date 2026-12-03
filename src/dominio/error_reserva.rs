@@ -25,10 +25,8 @@ pub enum ErrorReserva {
     AsientoNoDisponible(u32),
     /// El pedido ya tiene una reserva vigente sobre otro conjunto de asientos.
     PedidoConOtroConjunto(PedidoId),
-    /// El pedido ya fue confirmado, por lo que no admite reservar ni liberar.
-    PedidoYaConfirmado(PedidoId),
     /// El pedido no tiene una reserva a su nombre (nunca existió, venció y fue
-    /// desalojada, o fue liberada).
+    /// desalojada, ya se confirmó o fue liberada).
     ReservaNoVigente(PedidoId),
     /// Un lock quedó envenenado porque otro hilo entró en pánico con el estado tomado.
     LockEnvenenado,
@@ -69,9 +67,6 @@ impl fmt::Display for ErrorReserva {
                 "El pedido {} ya reservó un conjunto distinto de asientos",
                 pedido
             ),
-            Self::PedidoYaConfirmado(pedido) => {
-                write!(f, "El pedido {} ya fue confirmado", pedido)
-            }
             Self::ReservaNoVigente(pedido) => {
                 write!(f, "El pedido {} no tiene una reserva vigente", pedido)
             }

@@ -50,7 +50,7 @@ fn control_sin_defecto_pasa_todos_los_casos() {
         comun::k3_venta_hasta_agotar_no_sobrevende(m, EVENTO)
     });
     comun::con_limite(sano(), |m| {
-        comun::k4_mismo_pedido_en_paralelo_es_idempotente(m, EVENTO)
+        comun::k4_mismo_pedido_en_paralelo_confirma_una_sola_vez(m, EVENTO)
     });
     comun::con_limite(sano(), |m| {
         comun::k5_un_ticket_entra_una_sola_vez(m, EVENTO)
