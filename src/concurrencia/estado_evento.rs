@@ -41,6 +41,12 @@ impl EstadoEvento {
         &self.evento
     }
 
+    /// Desarma el estado en su [`Evento`] y sus tickets recuperados para motores que sincronizan
+    /// ambos dominios por separado.
+    pub(crate) fn en_partes(self) -> (Evento, HashMap<String, Ticket>) {
+        (self.evento, self.tickets)
+    }
+
     /// Resume la disponibilidad del evento en el instante `ahora`.
     ///
     /// Ver [`Evento::resumen`].

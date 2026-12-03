@@ -15,7 +15,7 @@ mod diferencial;
 
 use diferencial::{Generador, Operacion, Referencia, Respuesta, ASIENTOS, EVENTOS};
 use std::collections::BTreeSet;
-use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::constantes::TTL_RESERVA_MS_DEFAULT;
 use tp_besteffort::dominio::{Evento, MotorReserva};
 
@@ -102,6 +102,17 @@ fn dif2_mpsc_responde_igual_que_la_referencia() {
 }
 
 #[test]
+fn dif2b_desacoplado_responde_igual_que_la_referencia() {
+    for semilla in 1..=SEMILLAS {
+        let operaciones = Generador::nuevo(semilla).secuencia(LARGO);
+        let motor = MotorDesacoplado::nuevo(eventos());
+        let mut referencia = Referencia::nuevo(eventos());
+
+        comparar(&motor, &mut referencia, &operaciones, semilla);
+    }
+}
+
+#[test]
 fn dif3_la_secuencia_produce_todas_las_clases_de_respuesta() {
     const ESPERADAS: [&str; 17] = [
         "Sugerencia/Ok:Contigua",
@@ -148,7 +159,12 @@ fn dif4_el_estado_final_visible_coincide() {
         let sondas = sondas(&operaciones);
         let mutex = MotorMutex::nuevo(eventos());
         let mpsc = MotorMpsc::nuevo(eventos());
-        let motores: [(&str, &dyn MotorReserva); 2] = [("mutex", &mutex), ("mpsc", &mpsc)];
+        let desacoplado = MotorDesacoplado::nuevo(eventos());
+        let motores: [(&str, &dyn MotorReserva); 3] = [
+            ("mutex", &mutex),
+            ("mpsc", &mpsc),
+            ("desacoplado", &desacoplado),
+        ];
 
         for (nombre, motor) in motores {
             let mut referencia = Referencia::nuevo(eventos());

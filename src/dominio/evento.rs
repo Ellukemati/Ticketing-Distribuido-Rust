@@ -90,6 +90,11 @@ impl Evento {
         self.precio_asiento
     }
 
+    /// Cantidad total de asientos del evento.
+    pub fn cantidad_asientos(&self) -> usize {
+        self.asientos.len()
+    }
+
     /// Cantidad de reservas temporales actualmente registradas (vigentes o vencidas sin desalojar).
     ///
     /// No incluye ventas confirmadas ni reservas ya liberadas.

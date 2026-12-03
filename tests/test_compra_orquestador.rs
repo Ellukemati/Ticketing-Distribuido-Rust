@@ -6,7 +6,7 @@ use falsos::gestor_pagos_falso::GestorPagosFalso;
 use std::sync::{Arc, Barrier};
 use std::thread;
 use tp_besteffort::compra::{OrquestadorCompra, ResultadoCobro, ResultadoCompra, SolicitudCompra};
-use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::constantes::TTL_RESERVA_MS_DEFAULT;
 use tp_besteffort::dominio::{ErrorReserva, Evento, MotorReserva};
 use tp_besteffort::protocolo::solicitud_pago_json::SolicitudPagoJson;
@@ -26,6 +26,10 @@ fn motor_mutex() -> Arc<dyn MotorReserva> {
 
 fn motor_mpsc() -> Arc<dyn MotorReserva> {
     Arc::new(MotorMpsc::nuevo(vec![evento()]))
+}
+
+fn motor_desacoplado() -> Arc<dyn MotorReserva> {
+    Arc::new(MotorDesacoplado::nuevo(vec![evento()]))
 }
 
 fn solicitud(pedido: u64, asientos: &[u32]) -> SolicitudCompra {
@@ -224,4 +228,9 @@ fn compradores_concurrentes_cobran_una_sola_vez_con_mutex() {
 #[test]
 fn compradores_concurrentes_cobran_una_sola_vez_con_mpsc() {
     compradores_concurrentes_cobran_una_sola_vez(motor_mpsc());
+}
+
+#[test]
+fn compradores_concurrentes_cobran_una_sola_vez_con_desacoplado() {
+    compradores_concurrentes_cobran_una_sola_vez(motor_desacoplado());
 }

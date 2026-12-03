@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use tp_besteffort::compra::{GestorPagos, ResultadoCobro};
-use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::constantes::PRECIO_ASIENTO_DEFAULT;
 use tp_besteffort::dominio::{Evento, MotorReserva};
 use tp_besteffort::persistencia::{GestorWal, MotorConWal};
@@ -45,10 +45,11 @@ fn motores() -> (Vec<MotorNombrado>, PathBuf) {
     ));
     let _ = fs::remove_dir_all(&dir);
     let gestor = Arc::new(GestorWal::nuevo_con_sincronizacion(&dir, false).expect("WAL"));
-    let con_wal = MotorConWal::nuevo(Arc::new(MotorMutex::nuevo(eventos())), gestor);
+    let con_wal = MotorConWal::nuevo(Arc::new(MotorDesacoplado::nuevo(eventos())), gestor);
     let motores: Vec<MotorNombrado> = vec![
         ("mutex", Arc::new(MotorMutex::nuevo(eventos()))),
         ("mpsc", Arc::new(MotorMpsc::nuevo(eventos()))),
+        ("desacoplado", Arc::new(MotorDesacoplado::nuevo(eventos()))),
         ("con_wal", Arc::new(con_wal)),
     ];
     (motores, dir)
