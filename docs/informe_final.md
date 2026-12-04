@@ -3,6 +3,7 @@
 - **Materia:** Programación Concurrente — FIUBA (2026 2C)
 - **Grupo:** BestEffort (Matias Ezequiel Dundic, Gerónimo Fanti, Oliverio Mourier)
 - **Lenguaje y restricciones:** Rust `stable`, cero bloques `unsafe`, un `struct`/`enum` por archivo en `src/`, cero warnings de `cargo clippy` y `cargo doc`.
+- **Correcciones post-defensa:** para revisar punto por punto los cambios aplicados tras la devolución de la cátedra, ver [`docs/informe_correcciones.md`](informe_correcciones.md).
 
 ---
 
@@ -54,26 +55,34 @@ Todas las decisiones centrales se evaluaron con prototipos y benchmarks reproduc
 - **Resultados:** en loopback con tramas típicas (~60 B JSON vs ~10 B Protobuf, ambas debajo del MTU de 1.500 B), los dos empatan en **~16–17 µs (>57.000 ops/s)**. Protobuf solo saca ventaja al superar el MTU (450 asientos en un mensaje: 25.800 vs 10.500 ops/s); con 10 ms de latencia de red emulada, ambos rinden idéntico (~98,6 ops/s).
 - **Decisión:** **NDJSON sobre TCP crudo** como protocolo canónico por su rendimiento sobrado y auditabilidad directa desde consola (`nc`, logs `.jsonl`).
 
-### 3.2 Sincronización en memoria: `MotorMutex` vs `MotorMpsc`
+### 3.2 Concurrencia en memoria para eventos: evolución a `MotorDesacoplado`
 
-- **Evidencia:** [`docs/experimentos/02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md) (270 corridas, 100.000 llamadas por corrida en Ryzen 5 5600 / Ubuntu 24.04).
-- **Resultados:**
-  - En un evento caliente (E1) con 64 hilos: `MotorMutex` alcanza **2,15 M ops/s** (p50 `2,7 µs`, p99 `264 µs`) frente a **536 k ops/s** de `MotorMpsc` (p50 `114 µs`, p99 `181 µs`).
-  - En 50 eventos repartidos (E2) con 64 hilos: `MotorMutex` escala hasta **20,6 M ops/s** (p50 `0,21 µs`) frente a **724 k ops/s** de `MotorMpsc`.
-  - `MotorMutex` requiere ~3 veces menos código (73 vs 219 líneas) y sin overhead de cambio de contexto por mensaje.
-- **Decisión:** **`MotorMutex`** (un `Mutex` por evento, sin locks anidados) como motor de producción en `nodo_backend`. `MotorMpsc` se conserva en el repositorio como prototipo comparado y validado por la misma suite diferencial.
+- **Evidencia:** [`docs/experimentos/02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md) (390 corridas, 100.000 llamadas por corrida en Ryzen 5 5600 / Ubuntu 24.04).
+- **Por qué descartamos `MotorMpsc` (actores por evento) y evolucionamos desde `MotorMutex`:**
+  - En la comparación inicial, `MotorMutex` superó a `MotorMpsc` entre 4× y 48× por evitar el ida y vuelta de canales en operaciones de nanosegundos. Sin embargo, `MotorMutex` seguía protegiendo asientos y molinetes bajo un mismo `Mutex<EstadoEvento>`.
+  - Para eliminar ese acoplamiento, implementamos **`MotorDesacoplado`**, que divide cada evento en dos dominios: `Mutex<Evento>` acotado a asientos y `reservas_activas` (eliminando el historial de pedidos confirmados), y **`RegistroTickets` 100 % *lock-free*** (arreglos atómicos `Vec<AtomicU8>` + `Vec<AtomicU64>` de 9 bytes por asiento) para `puede_ingresar` y `validar_ingreso`.
+- **Resultados empíricos (100.000 llamadas):**
+  - En evento caliente (E1) con 64 hilos: **`MotorDesacoplado`** alcanza **3,43 M ops/s** (p50 `0,44 µs`, `10,0 MiB`), frente a **2,18 M ops/s** de `MotorMutex` (p50 `2,91 µs`, `12,8 MiB`) y **579 k ops/s** de `MotorMpsc` (p50 `107,8 µs`). Reduce cambios de contexto voluntarios un **43 %** y CPU por llamada un **34 %**.
+  - En 50 eventos repartidos (E2) con 64 hilos: **`MotorDesacoplado`** escala hasta **29,70 M ops/s** (p99 `1,10 µs`, `9,9 MiB`), +30,6 % sobre `MotorMutex` (**22,74 M ops/s**) y 38,6× sobre `MotorMpsc` (**769 k ops/s**, `27,5 MiB`).
+- **Mapa claro de modelos de concurrencia del sistema:**
+  - **Eventos en memoria:** `MotorDesacoplado` (`Mutex<Evento>` + `RegistroTickets` *lock-free*) + `CacheAnalytics` (foto compartida).
+  - **Plano de control del cluster:** modelo de actores en `NodoControl` (hilo único + canales de eventos de red).
+  - **Red de clientes:** Tokio `async` + `spawn_blocking` acotado con `Semaphore(1024)`.
+  - **`MotorMutex` y `MotorMpsc`:** se conservan únicamente como prototipos comparados y referencia de pruebas diferenciales.
 
-### 3.3 Analytics y lecturas de cartelera
+### 3.3 Analytics, cartelera y eliminación del historial de pedidos
 
 - **Evidencia:** [`docs/experimentos/03_analytics/reporte.md`](experimentos/03_analytics/reporte.md).
-- **Hallazgo clave:** recorrer 50.000 asientos bajo el `Mutex` del evento generaba inanición de escritores bajo lectores sin pausa (caída de 3,3 M a decenas de ventas/s).
-- **Solución adoptada:** se optimizó `Evento::contar_por_estado` a $O(|\text{pedidos}|)$ manteniendo un contador `vendidos` en $O(1)$ (evitando recorrer la grilla entera), y se habilitaron **lecturas locales en Followers** (`ConsultarEstado`, `ListarEventos`, `SugerirAsientos`) para descargar al Líder.
+- **Hallazgo clave:** al medir un estadio al 80 % de ocupación (**50.000 asientos con 40.000 ventas confirmadas previas**), conservar todos los pedidos históricos en `Evento.pedidos` hacía que cada consulta tardara `188 µs` bajo el lock del evento, provocando inanición absoluta en `MotorMutex` (caída de **3,47 M a 76 ventas/s, −100,0 %**, p99 de `1 s`) y una pérdida de **−62,8 %** incluso a ritmo fijo (4 lectores × 1/ms).
+- **Solución en dos capas:**
+  1. **`Evento.reservas_activas`:** se eliminó el almacenamiento de pedidos ya confirmados; `Evento::confirmar` cierra la reserva y `contar_por_estado` pasa a $O(|\text{reservas activas}|)$, reduciendo la lectura directa de `188 µs` a **`0,32 µs`**.
+  2. **`CacheAnalytics` (foto perezosa *single-flight*, sin hilos extra):** envuelve `ConsultarAnalytics` y `ListarEventos` en `SesionCliente` sirviendo un `Arc<Vec<ResumenEvento>>` con TTL configurable (`cache_analytics_ms = 250 ms` por omisión; `0` desactiva la caché) y reportando la frescura en `edad_ms`. Bajo 50.000 asientos y 40.000 vendidas, `desacoplado+cache(250ms)` sostiene **3,46 M ventas/s (−1,2 %)** con 1 lector sin pausa (**45.578×** frente al baseline) y **2,75 M ventas/s** (p99 `12,6 µs`, **7,86 M consultas/s**) con 8 lectores sin pausa, además de las **lecturas locales en Followers**.
 
 ### 3.4 Persistencia, WAL shardeado y consistencia
 
 - **Diseño:** [`docs/diseno/06_guia_integracion_wal_backend.md`](diseno/06_guia_integracion_wal_backend.md).
 - **WAL shardeado por evento:** cada nodo mantiene `evento_{id}.wal` independiente dentro de `{dir_datos}/nodo_{id}/`, con secuencia estrictamente consecutiva (`seq = ultimo_seq + 1`), lectura en streaming $O(1)$ de memoria y saneamiento automático de líneas truncadas por `kill -9`.
-- **Orden estricto RAM ↔ WAL:** `MotorConWal` serializa cada evento con un `Mutex` por `evento_id` que cubre persistencia, replicación y aplicación en RAM. Todas las operaciones mutantes (`reservar`, `confirmar`, `liberar`, `validar_ingreso`) siguen orden Write-Ahead y truncan el WAL local (`truncar_hasta` + `sync_data`) si falla el quórum o la aplicación en RAM.
+- **Orden estricto RAM ↔ WAL:** `MotorConWal` envuelve hoy a `MotorDesacoplado` y serializa cada evento con un `Mutex` por `evento_id` que cubre persistencia, replicación y aplicación en RAM. Todas las operaciones mutantes (`reservar`, `confirmar`, `liberar`, `validar_ingreso`) siguen orden Write-Ahead y truncan el WAL local (`truncar_hasta` + `sync_data`) si falla el quórum o la aplicación en RAM. (El desacople del lock de `MotorConWal` durante el I/O de disco y red corresponde a la evolución de la capa de persistencia; la capa en memoria ya está completamente desacoplada.)
 
 ### 3.5 Cluster, quórum de mayoría y tolerancia a fallos
 
@@ -117,6 +126,7 @@ El camino de evolución es un estado explícito de "cobro pendiente de resolver"
 
 ## 6. Índice de Artefactos de Referencia
 
+- Informe de correcciones post-defensa: [`docs/informe_correcciones.md`](informe_correcciones.md)
 - Arquitectura y decisiones iniciales: [`docs/diseno/01_arquitectura_y_decisiones_diseno.md`](diseno/01_arquitectura_y_decisiones_diseno.md)
 - Integración WAL y batch: [`docs/diseno/06_guia_integracion_wal_backend.md`](diseno/06_guia_integracion_wal_backend.md)
 - Plano de control del cluster: [`docs/diseno/07_diseno_plano_control_cluster.md`](diseno/07_diseno_plano_control_cluster.md)
