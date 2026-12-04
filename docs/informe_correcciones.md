@@ -11,9 +11,9 @@ para reflejar la arquitectura vigente).
 | Observación de la cátedra | Solución implementada | Evidencia / Archivos clave | Estado |
 | :--- | :--- | :--- | :--- |
 | **1. Analytics de lectura bloquean operaciones sobre el evento** | Eliminación de pedidos históricos (`reservas_activas`) + caché perezosa *single-flight* [`CacheAnalytics`](../src/concurrencia/cache_analytics.rs) (TTL `250 ms` configurable, sin hilos extra). | [`03_analytics/reporte.md`](experimentos/03_analytics/reporte.md), `src/concurrencia/cache_analytics.rs`, `src/concurrencia/foto_eventos.rs`, `src/red/sesion_cliente.rs` | Implementado y medido |
-| **2. Falta consenso completo con 5 o más nodos** | Integración de `term` / `commit_index` y truncado de sufijos divergentes en `src/cluster/` y `src/persistencia/`. | *(A completar al integrar la rama de consenso)* | En rama de consenso |
-| **3. Todos los nodos tienen toda la data de todos los eventos** | Distribución / sharding de eventos entre nodos y enrutamiento por evento. | *(A completar al integrar la rama de sharding)* | En rama de sharding |
-| **4. Lock del evento durante cualquier operación** | **En memoria:** [`MotorDesacoplado`](../src/concurrencia/motor_desacoplado.rs) separa `Mutex<Evento>` (asientos) de [`RegistroTickets`](../src/concurrencia/registro_tickets.rs) **100 % *lock-free*** (molinetes). **En WAL:** desacople de I/O en `MotorConWal` en la rama de persistencia. | [`02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md), `src/concurrencia/motor_desacoplado.rs`, `src/concurrencia/registro_tickets.rs`, `src/red/motor_recuperado.rs`, `src/bin/nodo_backend.rs` | Capa RAM lista y medida; capa WAL en rama de persistencia |
+| **2. Falta consenso completo con 5 o más nodos** | *(Pendiente de completar)* | *(Pendiente de completar)* | Pendiente |
+| **3. Todos los nodos tienen toda la data de todos los eventos** | *(Pendiente de completar)* | *(Pendiente de completar)* | Pendiente |
+| **4. Lock del evento durante cualquier operación** | **En memoria:** [`MotorDesacoplado`](../src/concurrencia/motor_desacoplado.rs) separa `Mutex<Evento>` (asientos) de [`RegistroTickets`](../src/concurrencia/registro_tickets.rs) **100 % *lock-free*** (molinetes). **En WAL:** desacople del lock durante I/O en `MotorConWal` *(pendiente)*. | [`02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md), `src/concurrencia/motor_desacoplado.rs`, `src/concurrencia/registro_tickets.rs`, `src/red/motor_recuperado.rs`, `src/bin/nodo_backend.rs` | Capa en memoria lista; capa WAL pendiente |
 | **Nota: Idempotencia y almacenamiento de pedidos históricos** | Se reemplazó `Evento.pedidos` por `reservas_activas`: al confirmar una venta el pedido se elimina de memoria (`contar_por_estado` pasa a $O(\text{activas})$). | [`04_reglas_dominio.md`](diseno/04_reglas_dominio.md), `src/dominio/evento.rs` | Implementado y medido |
 | **Nota: Claridad del modelo de concurrencia de eventos** | Mapa único y explícito por capa (eventos en RAM vs. actores del plano de control vs. red Tokio vs. prototipos de comparación). | Sección 6 de este documento, [`informe_final.md`](informe_final.md) y [`09_mapa_tecnico_del_sistema.md`](desarrollo/09_mapa_tecnico_del_sistema.md) | Documentado |
 
@@ -78,22 +78,21 @@ Detalle completo en [`docs/experimentos/03_analytics/reporte.md`](experimentos/0
 
 ## 2. Consenso completo con 5 o más nodos
 
-Sección reservada para documentar los cambios de consenso tipo Raft (`term`,
-`commit_index`, `prev_log_index` y truncado de sufijos divergentes) al integrar
-la rama correspondiente de `src/cluster/` y `src/persistencia/`.
+Pendiente de completar con la implementación de consenso para clusters de 5 o más
+nodos, los archivos modificados y las pruebas de verificación.
 
 ---
 
 ## 3. Particionamiento de eventos entre nodos
 
-Sección reservada para documentar el esquema de asignación de eventos por nodo
-y enrutamiento de solicitudes al integrar la rama de sharding.
+Pendiente de completar con el esquema de distribución de eventos entre nodos, el
+enrutamiento de peticiones, los archivos modificados y las pruebas.
 
 ---
 
 ## 4. Eliminación del lock único del evento durante cualquier operación
 
-### 4.1 Capa en memoria: `MotorDesacoplado` + `RegistroTickets` *lock-free* (completada)
+### 4.1 Capa en memoria: `MotorDesacoplado` + `RegistroTickets` *lock-free*
 
 En el diseño anterior (`MotorMutex`), un único `Mutex<EstadoEvento>` serializaba
 asientos, reservas, tickets y validaciones en molinetes. Se implementó
@@ -139,11 +138,10 @@ Detalle completo en [`docs/experimentos/02_concurrencia/reporte.md`](experimento
 
 ### 4.2 Capa de persistencia (`MotorConWal`)
 
-En el nodo con persistencia, `MotorConWal` (`src/persistencia/`) todavía retiene
-un `Mutex` por evento durante `sync_data()` y la replicación TCP de quórum.
-Liberar ese lock durante el I/O forma parte del cambio coordinado en la rama de
-persistencia; el motor en memoria (`MotorDesacoplado`) ya está completamente
-desacoplado y preparado para ese esquema.
+Pendiente de completar: desacople del `Mutex` por evento en `MotorConWal`
+(`src/persistencia/`) durante la escritura en disco (`sync_data()`) y la
+replicación TCP de quórum. El motor en memoria (`MotorDesacoplado`) ya desacopló
+los molinetes y queda preparado para esa integración.
 
 ---
 
@@ -157,8 +155,8 @@ reintentos. Esto tenía dos problemas señalados por la cátedra:
    memoria, haciendo crecer el `HashMap` sin límite con las ventas del evento.
 2. Degradaba severamente las consultas de estado (`188 µs` con 40.000 ventas).
 
-**Cambio aplicado en [`src/dominio/evento.rs`](../src/dominio/evento.rs) y
-[`docs/diseno/04_reglas_dominio.md`](diseno/04_reglas_dominio.md):**
+Cambio aplicado en [`src/dominio/evento.rs`](../src/dominio/evento.rs) y
+[`docs/diseno/04_reglas_dominio.md`](diseno/04_reglas_dominio.md):
 
 - `Evento` ahora mantiene únicamente `reservas_activas`: solo los pedidos
   temporales pendientes de confirmar o liberar.
