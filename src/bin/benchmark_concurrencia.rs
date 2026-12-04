@@ -1,6 +1,6 @@
 //! Una corrida del benchmark de concurrencia: imprime una línea de CSV.
 //!
-//! Uso: `benchmark_concurrencia --variante mutex|mpsc|referencia --escenario e1|e2
+//! Uso: `benchmark_concurrencia --variante mutex|mpsc|desacoplado|referencia --escenario e1|e2
 //! --hilos N --llamadas N [--semilla N]`, o `benchmark_concurrencia --encabezado` para
 //! imprimir los nombres de las columnas. Termina con código distinto de cero si los
 //! argumentos son inválidos, si se rompe una invariante de consistencia o si la corrida no
@@ -11,7 +11,7 @@ use tp_besteffort::benchmark::concurrencia::{
     ejecutar_con_motor, ejecutar_referencia, ConfiguracionCorrida, ErrorBenchmark, InformeCorrida,
     PlanDeCarga, Variante,
 };
-use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::dominio::{Evento, MotorReserva};
 
 /// Crea un motor y lo mide, después de calentar con otro motor descartable del mismo tipo.
@@ -36,6 +36,7 @@ fn ejecutar(args: &[String]) -> Result<String, ErrorBenchmark> {
     let informe = match config.variante {
         Variante::Mutex => medir(&config, MotorMutex::nuevo)?,
         Variante::Mpsc => medir(&config, MotorMpsc::nuevo)?,
+        Variante::Desacoplado => medir(&config, MotorDesacoplado::nuevo)?,
         Variante::Referencia => {
             ejecutar_referencia(&config.para_calentamiento())?;
             ejecutar_referencia(&config)?

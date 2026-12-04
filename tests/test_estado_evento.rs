@@ -39,18 +39,17 @@ fn e1_confirmar_emite_un_ticket_por_asiento_con_id_determinista() {
 }
 
 #[test]
-fn e2_reconfirmar_devuelve_los_mismos_tickets_sin_rehabilitar_los_usados() {
+fn e2_reconfirmar_un_pedido_cerrado_se_rechaza_sin_rehabilitar_tickets_usados() {
     let mut estado = estado();
     estado.reservar(10, &[1, 2], 0, TTL).expect("reserva");
     estado.confirmar(10).expect("confirmación");
     assert!(estado.validar_ingreso(&ticket_id(1, 10)));
 
-    let reconfirmados = estado.confirmar(10).expect("idempotente");
+    assert_eq!(
+        estado.confirmar(10),
+        Err(ErrorReserva::ReservaNoVigente(10))
+    );
 
-    let ids: Vec<&str> = reconfirmados.iter().map(|t| t.ticket_id.as_str()).collect();
-    let usados: Vec<bool> = reconfirmados.iter().map(|t| t.usado).collect();
-    assert_eq!(ids, vec!["EV1-S1-P10", "EV1-S2-P10"]);
-    assert_eq!(usados, vec![true, false]);
     assert!(!estado.validar_ingreso(&ticket_id(1, 10)));
     assert!(estado.validar_ingreso(&ticket_id(2, 10)));
 }
@@ -144,9 +143,10 @@ fn e6c_los_errores_del_evento_se_propagan_sin_cambios() {
     );
 
     estado.confirmar(10).expect("confirmación");
+    assert_eq!(estado.liberar(10), Ok(()));
     assert_eq!(
-        estado.liberar(10),
-        Err(ErrorReserva::PedidoYaConfirmado(10))
+        estado.reservar(11, &[1], 0, TTL),
+        Err(ErrorReserva::AsientoNoDisponible(1))
     );
 }
 

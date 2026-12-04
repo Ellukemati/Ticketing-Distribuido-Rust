@@ -66,8 +66,8 @@ impl OrquestadorCompra {
     /// 4. Si el cobro se aprobó, confirma la venta, la anota y avisa por mail; si se rechazó,
     ///    libera los asientos; si no se sabe, deja la reserva como está.
     ///
-    /// Es seguro repetir la llamada con el mismo pedido: el motor y el procesador de
-    /// pagos son idempotentes por pedido, y un pedido ya vendido se rechaza antes de cobrar.
+    /// Si se reintenta una solicitud cuyos asientos ya fueron vendidos, el motor la rechaza en
+    /// el paso 1 (`AsientoNoDisponible`) antes de volver a cobrar.
     pub fn comprar(
         &self,
         solicitud: &SolicitudCompra,

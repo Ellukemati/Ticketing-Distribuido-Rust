@@ -5,21 +5,25 @@ use crate::benchmark::concurrencia::Variante;
 use crate::benchmark::resumen::Estadisticas;
 use std::collections::BTreeMap;
 
-/// Corridas de un mismo tamaño de evento, por (orden de la variante, lectores, pausa).
-type PorCombinacion<'a> = BTreeMap<(usize, usize, u64), Vec<&'a ResultadoAnalytics>>;
+/// Corridas de un mismo tamaño de evento, por (orden de la variante, cache_ms, lectores, pausa).
+type PorCombinacion<'a> = BTreeMap<(usize, u64, usize, u64), Vec<&'a ResultadoAnalytics>>;
 
-/// Arma las tablas, una por tamaño de evento, con la mediana de las repeticiones de cada
-/// combinación y cuánto cae la venta respecto de la misma variante sin lectores.
+/// Arma las tablas, una por escenario `(tamaño, vendidas_previas)`, con la mediana de las
+/// repeticiones de cada combinación y cuánto cae la venta respecto de la misma variante sin lectores.
 pub fn resumir(resultados: &[ResultadoAnalytics]) -> String {
-    let mut por_tamano: BTreeMap<u32, PorCombinacion<'_>> = BTreeMap::new();
+    let mut por_escenario: BTreeMap<(u32, u32), PorCombinacion<'_>> = BTreeMap::new();
     for resultado in resultados {
         let clave = (
             orden(resultado.config.variante),
+            resultado.config.cache_ms,
             resultado.config.lectores,
             resultado.config.pausa_lector_us,
         );
-        por_tamano
-            .entry(resultado.config.capacidad())
+        por_escenario
+            .entry((
+                resultado.config.capacidad(),
+                resultado.config.vendidas_previas,
+            ))
             .or_default()
             .entry(clave)
             .or_default()
@@ -35,8 +39,14 @@ pub fn resumir(resultados: &[ResultadoAnalytics]) -> String {
          hilos dividida por la duración de la ventana.\n",
         resultados.len()
     ));
-    for (asientos, combinaciones) in &por_tamano {
-        salida.push_str(&format!("\n## Evento de {asientos} asientos\n\n"));
+    for ((asientos, vendidas_previas), combinaciones) in &por_escenario {
+        if *vendidas_previas == 0 {
+            salida.push_str(&format!("\n## Evento de {asientos} asientos\n\n"));
+        } else {
+            salida.push_str(&format!(
+                "\n## Evento de {asientos} asientos ({vendidas_previas} vendidas previas)\n\n"
+            ));
+        }
         salida.push_str(&tabla(combinaciones));
     }
     salida
@@ -47,7 +57,8 @@ fn orden(variante: Variante) -> usize {
     match variante {
         Variante::Mutex => 0,
         Variante::Mpsc => 1,
-        Variante::Referencia => 2,
+        Variante::Desacoplado => 2,
+        Variante::Referencia => 3,
     }
 }
 
@@ -58,14 +69,14 @@ fn tabla(combinaciones: &PorCombinacion<'_>) -> String {
          Consultas/s | Consulta p50 (µs) | Consulta p99 (µs) | Núcleos medios |\n\
          | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |\n",
     );
-    for (&(orden_variante, lectores, pausa), corridas) in combinaciones {
+    for (&(orden_variante, cache_ms, lectores, pausa), corridas) in combinaciones {
         let mediana = |extraer: &dyn Fn(&ResultadoAnalytics) -> Option<f64>| -> Option<f64> {
             let valores: Vec<f64> = corridas.iter().filter_map(|c| extraer(c)).collect();
             Estadisticas::desde(&valores).map(|e| e.mediana)
         };
         let ventas = mediana(&|c| Some(c.ventas_ops_s));
         let base = combinaciones
-            .get(&(orden_variante, 0, 0))
+            .get(&(orden_variante, cache_ms, 0, 0))
             .and_then(|sin_lectores| {
                 let valores: Vec<f64> = sin_lectores.iter().map(|c| c.ventas_ops_s).collect();
                 Estadisticas::desde(&valores).map(|e| e.mediana)
@@ -81,8 +92,8 @@ fn tabla(combinaciones: &PorCombinacion<'_>) -> String {
         });
         let variante = corridas
             .first()
-            .map(|c| c.config.variante.nombre())
-            .unwrap_or("?");
+            .map(|c| c.config.etiqueta_variante())
+            .unwrap_or_else(|| String::from("?"));
         tabla.push_str(&format!(
             "| {variante} | {lectores} | {pausa} | {} | {caida} | {} | {} | {} | {} | {} |\n",
             celda(ventas, 0),

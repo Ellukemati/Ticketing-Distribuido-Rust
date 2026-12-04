@@ -39,8 +39,8 @@ fn los_asientos_se_redondean_a_filas_completas() {
 }
 
 #[test]
-fn mide_las_ventas_sin_lectores_en_los_dos_motores() {
-    for variante in [Variante::Mutex, Variante::Mpsc] {
+fn mide_las_ventas_sin_lectores_en_los_motores() {
+    for variante in [Variante::Mutex, Variante::Mpsc, Variante::Desacoplado] {
         let resultado = medir(&config(variante, 0, 0)).expect("corrida válida");
 
         assert!(resultado.ventas_ops_s > 0.0, "{variante:?}");
@@ -50,8 +50,8 @@ fn mide_las_ventas_sin_lectores_en_los_dos_motores() {
 }
 
 #[test]
-fn mide_las_consultas_de_los_lectores_en_los_dos_motores() {
-    for variante in [Variante::Mutex, Variante::Mpsc] {
+fn mide_las_consultas_de_los_lectores_en_los_motores() {
+    for variante in [Variante::Mutex, Variante::Mpsc, Variante::Desacoplado] {
         for pausa in [0, 500] {
             let resultado = medir(&config(variante, 2, pausa)).expect("corrida válida");
 
@@ -257,9 +257,57 @@ fn el_binario_corre_la_matriz_y_guarda_el_csv() {
         "{texto}"
     );
     let filas = fs::read_to_string(&csv).expect("el CSV existe");
-    // Encabezado más 20 combinaciones: 2 motores x 2 tamaños x 5 de lectores.
-    assert_eq!(filas.lines().count(), 21);
+    // Encabezado más 60 combinaciones: 4 motores (incl. desacoplado+cache) x 3 escenarios x 5 de lectores.
+    assert_eq!(filas.lines().count(), 61);
     let _ = fs::remove_file(csv);
+}
+
+#[test]
+fn rechaza_vendidas_previas_que_no_dejan_espacio_para_operar() {
+    let base = ConfiguracionAnalytics::nuevo(Variante::Mutex, 200, 2, 1, 0, 50).unwrap();
+
+    assert!(base.con_vendidas_previas(197).is_err());
+    assert!(base.con_vendidas_previas(200).is_err());
+    assert!(base.con_vendidas_previas(196).is_ok());
+}
+
+#[test]
+fn mide_correctamente_con_ventas_confirmadas_precargadas() {
+    for variante in [Variante::Mutex, Variante::Mpsc, Variante::Desacoplado] {
+        let cfg = config(variante, 2, 0)
+            .con_vendidas_previas(150)
+            .expect("vendidas previas válidas");
+        let resultado = medir(&cfg).expect("corrida válida con ventas precargadas");
+
+        assert!(resultado.ventas_ops_s > 0.0, "{variante:?}");
+        assert!(resultado.consultas_s > 0.0, "{variante:?}");
+        let resumen = resumir(&[resultado]);
+        assert!(
+            resumen.contains("## Evento de 200 asientos (150 vendidas previas)"),
+            "{resumen}"
+        );
+    }
+}
+
+#[test]
+fn mide_desacoplado_con_cache_analytics_y_lo_etiqueta_en_resumen() {
+    let base_cfg = config(Variante::Desacoplado, 0, 0).con_cache_ms(250);
+    let lectores_cfg = config(Variante::Desacoplado, 2, 0).con_cache_ms(250);
+    let r_base = medir(&base_cfg).expect("corrida base con caché");
+    let r_lectores = medir(&lectores_cfg).expect("corrida con lectores y caché");
+
+    assert!(r_base.ventas_ops_s > 0.0);
+    assert!(r_lectores.ventas_ops_s > 0.0);
+    assert!(r_lectores.consultas_s > 0.0);
+    let texto = resumir(&[r_base, r_lectores]);
+    assert!(
+        texto.contains("| desacoplado+cache(250ms) | 0 | 0 |"),
+        "{texto}"
+    );
+    assert!(
+        texto.contains("| desacoplado+cache(250ms) | 2 | 0 |"),
+        "{texto}"
+    );
 }
 
 #[test]

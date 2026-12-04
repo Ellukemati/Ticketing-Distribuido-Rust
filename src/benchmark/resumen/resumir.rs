@@ -189,8 +189,9 @@ fn orden_de_variante(variante: &str) -> usize {
     match variante {
         "mutex" => 0,
         "mpsc" => 1,
-        "referencia" => 2,
-        _ => 3,
+        "desacoplado" => 2,
+        "referencia" => 3,
+        _ => 4,
     }
 }
 

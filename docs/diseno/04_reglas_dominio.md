@@ -22,16 +22,25 @@ libre.
 
 - `reservar` valida todo antes de modificar nada: o se reservan todos los
   asientos pedidos o no se cambia ninguno.
-- Es idempotente por pedido: repetir la misma solicitud mientras la reserva está
-  vigente devuelve el mismo vencimiento, sin extenderlo.
-- `confirmar` pasa los asientos del pedido a `Vendido`. El vencimiento es
-  perezoso: se acepta aunque `vence` haya pasado, mientras los asientos sigan a
-  nombre del pedido. Es idempotente.
-- `liberar` devuelve los asientos a `Libre`. Es idempotente, pero no se puede
-  liberar un pedido ya confirmado.
+- Mientras la reserva del `pedido` está vigente, repetir la misma solicitud
+  devuelve el mismo vencimiento, sin extenderlo.
+- `confirmar` pasa los asientos del pedido a `Vendido` y **elimina el pedido del
+  índice de reservas activas** (no se guarda el historial de pedidos vendidos).
+  El vencimiento es perezoso: se acepta aunque `vence` haya pasado, mientras los
+  asientos sigan a nombre del pedido. Intentar confirmar de nuevo un pedido ya
+  cerrado falla con `ReservaNoVigente`.
+- `liberar` devuelve a `Libre` los asientos de una reserva activa y la quita del
+  índice. Si el pedido no tiene una reserva activa (nunca existió, ya se liberó
+  o ya se confirmó), devuelve `Ok(())` sin efecto y **nunca modifica asientos
+  vendidos**.
 - Una reserva vencida se desaloja cuando otro pedido toma alguno de sus asientos
   (se libera el pedido completo) o al invocar `liberar_vencidos`. Después de
   eso el pedido original ya no puede confirmar.
+- **No se barren reservas vencidas en segundo plano** para acotar memoria:
+  conservarlas hasta un desalojo preserva la tolerancia del vencimiento perezoso
+  al confirmar (margen de `120 s` de TTL frente a `25 s` de timeout de cobro).
+  Solo permanecen sin cerrar los pagos inciertos o las caídas, de modo que el
+  índice `reservas_activas` queda acotado a las operaciones en vuelo.
 
 ## "Sugerir N" asientos
 
@@ -70,10 +79,10 @@ métodos reciben `&self` y devuelven `Result<_, ErrorReserva>`.
 | :--- | :--- |
 | `listar_eventos(ahora)` | Lista los eventos del catálogo con su disponibilidad. Devuelve un `ResumenEvento` por evento, ordenados por id. |
 | `sugerir_asientos(evento, cantidad, ahora)` | Propone asientos sin reservar. Devuelve `Sugerencia`. |
-| `reservar_asientos(evento, asientos, pedido, ahora)` | Reserva todo o nada. Idempotente por `pedido`. |
+| `reservar_asientos(evento, asientos, pedido, ahora)` | Reserva todo o nada. Repetir con la reserva vigente devuelve el mismo vencimiento. |
 | `reservar_asientos_de_cliente(evento, asientos, pedido, cliente, monto, ahora)` | Igual que `reservar_asientos`, e informa quién compra y cuánto paga. Los motores sin WAL lo ignoran (método con implementación por defecto); el motor con WAL lo escribe en la reserva. |
-| `confirmar_reserva(evento, pedido)` | Vende los asientos y emite un ticket por asiento. Idempotente. |
-| `liberar_reserva(evento, pedido)` | Devuelve los asientos a `Libre`. Falla si el pedido ya se confirmó. |
+| `confirmar_reserva(evento, pedido)` | Vende los asientos, emite un ticket por asiento y cierra la reserva activa. Falla con `ReservaNoVigente` si ya se cerró o no existe. |
+| `liberar_reserva(evento, pedido)` | Devuelve a `Libre` los asientos de una reserva activa. Si el pedido no está activo (incluso si ya se confirmó), devuelve `Ok(())` sin alterar asientos vendidos. |
 | `validar_ingreso(evento, ticket, molinete)` | Consume el ticket. Devuelve `false` si no existe, es de otro evento o ya se usó. |
 
 - **Cliente y monto en el WAL:** la reserva temporal del WAL lleva `cliente_id` y `monto`;
@@ -87,10 +96,13 @@ métodos reciben `&self` y devuelven `Result<_, ErrorReserva>`.
   reservados y vendidos suman el total) pero no es una foto simultánea de todo
   el catálogo. Los motores recorren los eventos de a uno, sin tomar nunca dos
   locks a la vez, así que listar no agrega ninguna espera circular. Una reserva
-  vencida cuenta como libre, igual que al sugerir. Mientras se resume un evento
-  sus ventas esperan: el costo es proporcional a su cantidad de asientos.
+  vencida cuenta como libre, igual que al sugerir. El costo de contar reservas
+  vigentes es proporcional únicamente a las reservas activas
+  ($O(|\text{reservas\_activas}|)$), independiente de la cantidad de asientos y
+  del historial de ventas confirmadas.
 - **Pedido:** `PedidoId` es un `u64` que asigna quien invoca al motor (el
-  servidor). Es la clave de la idempotencia.
+  servidor) de forma monotónica creciente. Identifica a la reserva mientras está
+  en vuelo; una vez confirmada o liberada se elimina de `reservas_activas`.
 - **Tiempo:** `ahora` es un instante en milisegundos que provee el servidor; el
   motor nunca lee el reloj. El TTL de las reservas es `TTL_RESERVA_MS_DEFAULT`
   (120 000 ms). El servidor lo mide en milisegundos desde la época Unix, un
@@ -125,14 +137,14 @@ motor no exige que `ahora` sea creciente ni lo corrige.
 ### Tickets
 
 El `ticket_id` se deriva de `(evento, asiento, pedido)` con el formato
-`EV{evento}-S{asiento}-P{pedido}`. Al ser determinista, reconfirmar un pedido
-devuelve los mismos tickets, y el motor conserva el ticket ya emitido para no
-volver a habilitar uno que ya se usó.
+`EV{evento}-S{asiento}-P{pedido}`. Al cerrarse la reserva con `confirmar`, se
+emite exactamente un ticket por asiento vendido y cada ticket solo puede usarse
+una vez en los molinetes.
 
 ## Decisiones abiertas
 
 - **Fallback:** hoy es la opción B (primeros `N` libres). La alternativa es
   partir `N` en la menor cantidad de grupos contiguos.
-- **Quién barre las reservas vencidas:** hoy ocurre al reservar. Queda por
-  definir si además corre un barrido periódico, que anula la tolerancia del
-  vencimiento perezoso al confirmar.
+- **Quién barre las reservas vencidas:** hoy ocurre de forma perezosa al
+  reservar. Queda documentado que un barrido periódico en segundo plano
+  anularía la tolerancia del vencimiento perezoso al confirmar.

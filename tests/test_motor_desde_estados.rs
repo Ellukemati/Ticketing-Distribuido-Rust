@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Barrier};
 use std::thread;
-use tp_besteffort::concurrencia::{EstadoEvento, MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{EstadoEvento, MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::constantes::TTL_RESERVA_MS_DEFAULT;
 use tp_besteffort::dominio::{ErrorReserva, Evento, MotorReserva, Ticket};
 
@@ -33,6 +33,10 @@ fn con_mutex(estados: Vec<EstadoEvento>) -> Arc<dyn MotorReserva> {
 
 fn con_mpsc(estados: Vec<EstadoEvento>) -> Arc<dyn MotorReserva> {
     Arc::new(MotorMpsc::desde_estados(estados))
+}
+
+fn con_desacoplado(estados: Vec<EstadoEvento>) -> Arc<dyn MotorReserva> {
+    Arc::new(MotorDesacoplado::desde_estados(estados))
 }
 
 /// Motor recuperado con un solo evento, y los tickets que ya tenía emitidos.
@@ -203,7 +207,7 @@ fn compradores_concurrentes_se_disputan_los_asientos_libres(
     }
 }
 
-macro_rules! para_ambos_motores {
+macro_rules! para_todos_los_motores {
     ($($caso:ident),+ $(,)?) => {
         mod mutex {
             use super::*;
@@ -223,10 +227,19 @@ macro_rules! para_ambos_motores {
                 }
             )+
         }
+        mod desacoplado {
+            use super::*;
+            $(
+                #[test]
+                fn $caso() {
+                    super::$caso(con_desacoplado);
+                }
+            )+
+        }
     };
 }
 
-para_ambos_motores!(
+para_todos_los_motores!(
     un_asiento_vendido_no_se_puede_reservar,
     un_ticket_sin_usar_entra_una_sola_vez,
     un_ticket_ya_usado_no_vuelve_a_entrar,

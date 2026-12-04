@@ -2,10 +2,11 @@
 
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
-    DIR_DATOS_DEFAULT, EVENTO_DEFAULT_ASIENTOS_POR_FILA, EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID,
-    EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_LOOPBACK, PUERTO_MOCK_MAIL_DEFAULT,
-    PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT,
-    TIMEOUT_COBRO_MS_DEFAULT, TIMEOUT_MAIL_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
+    CACHE_ANALYTICS_MS_DEFAULT, DIR_DATOS_DEFAULT, EVENTO_DEFAULT_ASIENTOS_POR_FILA,
+    EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID, EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_LOOPBACK,
+    PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT,
+    RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT, TIMEOUT_MAIL_MS_DEFAULT,
+    TTL_RESERVA_SEGUNDOS_DEFAULT,
 };
 use crate::dominio::Evento;
 use ini::Ini;
@@ -20,6 +21,8 @@ pub struct ConfigRed {
     pub puerto_clientes: u16,
     /// Duración de una reserva temporal antes de liberarse automáticamente.
     pub ttl_reserva_segundos: u64,
+    /// Tiempo de vida en milisegundos de la foto cacheada de analytics y cartelera (`0` la desactiva).
+    pub cache_analytics_ms: u64,
     /// Nodos configurados para formar parte del cluster, incluido el nodo local.
     pub nodos_cluster: Vec<NodoPar>,
     /// Eventos de la cartelera que el nodo ofrece al arrancar.
@@ -54,6 +57,7 @@ impl Default for ConfigRed {
             id_nodo: 1,
             puerto_clientes: PUERTO_NODO_BACKEND_DEFAULT,
             ttl_reserva_segundos: TTL_RESERVA_SEGUNDOS_DEFAULT,
+            cache_analytics_ms: CACHE_ANALYTICS_MS_DEFAULT,
             nodos_cluster: Vec::new(),
             eventos: vec![Self::evento_default()],
             cobrar: true,
@@ -94,6 +98,14 @@ impl ConfigRed {
             config.ttl_reserva_segundos = valor.parse().map_err(|error| {
                 format!(
                     "ttl_reserva_segundos inválido en '{}': {error}",
+                    ruta.display()
+                )
+            })?;
+        }
+        if let Some(valor) = seccion.get("cache_analytics_ms") {
+            config.cache_analytics_ms = valor.parse().map_err(|error| {
+                format!(
+                    "cache_analytics_ms inválido en '{}': {error}",
                     ruta.display()
                 )
             })?;
@@ -173,8 +185,8 @@ impl ConfigRed {
 
     /// Lee `config.ini` o la ruta indicada por `--config`, y luego aplica los argumentos CLI.
     ///
-    /// Los argumentos `--id`, `--puerto`, `--ttl-reserva-segundos`, `--pagos`,
-    /// `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms`, `--sin-mail`,
+    /// Los argumentos `--id`, `--puerto`, `--ttl-reserva-segundos`, `--cache-analytics-ms`,
+    /// `--pagos`, `--timeout-cobro-ms`, `--sin-pagos`, `--mail`, `--timeout-mail-ms`, `--sin-mail`,
     /// `--dir-datos`, `--sin-wal`, `--sin-batch`, `--trazar` y `--trazar-todo` tienen prioridad sobre el archivo INI.
     pub fn desde_argumentos(args: &[String]) -> Result<Self, String> {
         let ruta = Self::ruta_configuracion(args)?;
@@ -418,6 +430,15 @@ impl ConfigRed {
                             .parse()
                             .map_err(|error| {
                                 format!("Valor inválido para --ttl-reserva-segundos: {error}")
+                            })?;
+                    indice += 2;
+                }
+                "--cache-analytics-ms" => {
+                    self.cache_analytics_ms =
+                        Self::valor_argumento(args, indice, "--cache-analytics-ms")?
+                            .parse()
+                            .map_err(|error| {
+                                format!("Valor inválido para --cache-analytics-ms: {error}")
                             })?;
                     indice += 2;
                 }

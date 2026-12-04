@@ -265,8 +265,9 @@ pub fn k3_venta_hasta_agotar_no_sobrevende(motor: &dyn MotorReserva, evento: u32
 
 /// K4: el mismo pedido reserva y confirma desde 8 hilos a la vez.
 ///
-/// La idempotencia debe sostenerse bajo concurrencia: todos reciben el mismo resultado.
-pub fn k4_mismo_pedido_en_paralelo_es_idempotente(motor: &dyn MotorReserva, evento: u32) {
+/// Mientras la reserva está activa, todos reciben el mismo resultado; al confirmar en paralelo,
+/// exactamente un hilo cierra la venta y los demás reciben `ReservaNoVigente`.
+pub fn k4_mismo_pedido_en_paralelo_confirma_una_sola_vez(motor: &dyn MotorReserva, evento: u32) {
     const HILOS: usize = 8;
     const PEDIDO: PedidoId = 77;
     const ASIENTOS: [u32; 3] = [5, 6, 7];
@@ -286,14 +287,20 @@ pub fn k4_mismo_pedido_en_paralelo_es_idempotente(motor: &dyn MotorReserva, even
         .iter()
         .map(|&asiento| Ticket::emitir(evento, asiento, PEDIDO))
         .collect();
-    for confirmacion in &confirmaciones {
-        assert_eq!(confirmacion, &Ok(esperados.clone()));
+    let exitosas: Vec<_> = confirmaciones
+        .iter()
+        .filter(|resultado| resultado.is_ok())
+        .collect();
+    assert_eq!(exitosas, vec![&Ok(esperados)]);
+    for rechazo in confirmaciones.iter().filter(|resultado| resultado.is_err()) {
+        assert_eq!(rechazo, &Err(ErrorReserva::ReservaNoVigente(PEDIDO)));
     }
 }
 
-/// K5: 16 hilos validan el mismo ticket mientras otros 4 reconfirman el pedido.
+/// K5: 16 hilos validan el mismo ticket mientras otros 4 intentan confirmar de nuevo el pedido.
 ///
-/// Debe entrar exactamente uno, y reconfirmar no puede volver a habilitar el ticket.
+/// Debe entrar exactamente uno, y los reintentos de confirmación se rechazan sin volver a
+/// habilitar el ticket.
 pub fn k5_un_ticket_entra_una_sola_vez(motor: &dyn MotorReserva, evento: u32) {
     const VALIDADORES: usize = 16;
     const RECONFIRMADORES: usize = 4;
@@ -315,11 +322,10 @@ pub fn k5_un_ticket_entra_una_sola_vez(motor: &dyn MotorReserva, evento: u32) {
                 .validar_ingreso(evento, &ticket_id, i as u32)
                 .expect("validar ingreso")
         } else {
-            let reconfirmados = motor
-                .confirmar_reserva(evento, PEDIDO)
-                .expect("reconfirmación idempotente");
-            assert_eq!(reconfirmados.len(), 1);
-            assert_eq!(reconfirmados[0].ticket_id, ticket_id);
+            assert_eq!(
+                motor.confirmar_reserva(evento, PEDIDO),
+                Err(ErrorReserva::ReservaNoVigente(PEDIDO))
+            );
             false
         }
     });
@@ -334,8 +340,9 @@ pub fn k5_un_ticket_entra_una_sola_vez(motor: &dyn MotorReserva, evento: u32) {
 
 /// K6: `confirmar` y `liberar` del mismo pedido en carrera, repetido en 100 rondas.
 ///
-/// Solo hay dos resultados válidos: se confirmó y liberar falló, o se liberó y confirmar
-/// falló. El asiento debe quedar coherente con el ganador de la carrera.
+/// Solo hay dos resultados válidos: ganó `confirmar` (y `liberar` no tocó el asiento vendido)
+/// o ganó `liberar` (y `confirmar` falló con `ReservaNoVigente`). El asiento debe quedar
+/// coherente con el ganador de la carrera.
 pub fn k6_confirmar_y_liberar_en_carrera(motor: &dyn MotorReserva, evento: u32) {
     const RONDAS: usize = 100;
     const OFFSET_OTRO_PEDIDO: PedidoId = 1_000_000;
@@ -365,8 +372,7 @@ pub fn k6_confirmar_y_liberar_en_carrera(motor: &dyn MotorReserva, evento: u32) 
         });
 
         match (confirmacion, liberacion) {
-            (Ok(tickets), Err(ErrorReserva::PedidoYaConfirmado(p))) => {
-                assert_eq!(p, pedido);
+            (Ok(tickets), Ok(())) => {
                 assert_eq!(tickets.len(), 1);
                 assert_eq!(
                     motor.reservar_asientos(evento, &[asiento], otro_pedido, AHORA),

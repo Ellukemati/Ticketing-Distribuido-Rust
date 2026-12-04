@@ -14,7 +14,7 @@ use tp_besteffort::benchmark::concurrencia::{
     ConfiguracionCorrida, Confirmacion, ErrorBenchmark, Escenario, InformeCorrida, PlanDeCarga,
     ResultadoHilo, Servicio, ServicioReferencia, Variante,
 };
-use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::constantes::{
     BENCH_AHORA, BENCH_CAPACIDAD_MINIMA, BENCH_EVENTOS_REPARTIDOS, BENCH_MARGEN_CAPACIDAD,
     BENCH_PREVENTA_MINIMA, EVENTO_DEFAULT_ASIENTOS_POR_FILA,
@@ -56,6 +56,13 @@ fn b1_los_argumentos_se_interpretan_y_se_validan() {
     assert_eq!(
         valida,
         ConfiguracionCorrida::nuevo(Variante::Mpsc, Escenario::EventosRepartidos, 16, 1000, 7)
+    );
+    let desacoplado = ConfiguracionCorrida::desde_argumentos(&argumentos(
+        "--variante desacoplado --escenario e1 --hilos 4 --llamadas 500 --semilla 3",
+    ));
+    assert_eq!(
+        desacoplado,
+        ConfiguracionCorrida::nuevo(Variante::Desacoplado, Escenario::EventoCaliente, 4, 500, 3)
     );
 
     let invalidas = [
@@ -179,6 +186,17 @@ fn b6_mpsc_con_eventos_repartidos_cumple_las_invariantes() {
     let config = config(Variante::Mpsc, Escenario::EventosRepartidos, 8, 20_000);
     let plan = PlanDeCarga::nuevo(&config).expect("plan");
     let motor = MotorMpsc::nuevo(plan.eventos().expect("eventos"));
+
+    let informe = ejecutar_con_motor(&config, &motor).expect("corrida válida");
+
+    comprobar_informe(&informe, &config);
+}
+
+#[test]
+fn b6b_desacoplado_en_evento_caliente_cumple_las_invariantes() {
+    let config = config(Variante::Desacoplado, Escenario::EventoCaliente, 8, 20_000);
+    let plan = PlanDeCarga::nuevo(&config).expect("plan");
+    let motor = MotorDesacoplado::nuevo(plan.eventos().expect("eventos"));
 
     let informe = ejecutar_con_motor(&config, &motor).expect("corrida válida");
 

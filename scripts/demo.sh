@@ -631,6 +631,8 @@ misma_entrada() {
     correr_carga "100 clientes por los mismos asientos: una sola compra, sin sobreventa" \
         --escenario misma-entrada --clientes 100 --asientos 10,11,12 --email aleatorio \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
+    # Espera a que venza el TTL de la foto cacheada de analytics (250 ms por defecto).
+    sleep 0.35
     despues="$(vendidas "$lider")"
     mostrar_analytics "Analytics después de la ráfaga:"
     nota "El inventario coincide: se vendieron exactamente 3 entradas más (no 300)."
@@ -658,10 +660,13 @@ carga() {
     nota "150 clientes simultáneos, cada uno con su asiento, con cobro real (80 ms) contra el mock."
     local lider antes despues
     lider="$(puerto_lider)"
+    # Espera a que venza el TTL de caché (250 ms) tras la compra del paso anterior.
+    sleep 0.35
     antes="$(vendidas "$lider")"
     correr_carga "150 compras simultáneas, todas confirmadas" \
         --escenario compras-distintas --clientes 150 --asiento-inicial 30 --email aleatorio \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
+    sleep 0.35
     mostrar_analytics "Analytics después de las 150 compras:"
     despues="$(vendidas "$lider")"
     if [ "$((despues - antes))" -eq 150 ]; then ok "entradas vendidas: $antes → $despues (+150)"; else mal "las entradas vendidas pasaron de $antes a $despues"; fi
@@ -683,6 +688,7 @@ fallas_externas() {
     mail="$(mail_aleatorio rechazo)"
     mostrar_pedido "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[190],\"cliente_id\":9,\"email\":\"$mail\"}"
     if grep -q '"exito":false' <<<"$RESPUESTA" && grep -q 'rechazado' <<<"$RESPUESTA"; then ok "pago rechazado: la compra no se confirma"; else mal "no se rechazó la compra"; fi
+    sleep 0.35
     if [ "$(libres "$lider")" = "$antes" ]; then ok "los asientos volvieron a estar libres ($antes libres)"; else mal "quedaron asientos retenidos"; fi
     nota "[MOCK PAGOS] Restaurando mock_pagos en modo normal..."
     detener pagos
@@ -712,6 +718,7 @@ lider_caido() {
     local lider nodo inicio nuevo segundos
     lider="$(puerto_lider)"
     nodo="$(nodo_del_puerto "$lider")"
+    sleep 0.35
     VENDIDAS_ANTES="$(vendidas "$lider")"
     NODO_CAIDO="$nodo"
     echo "Líder actual: nodo $nodo (puerto $lider), con $VENDIDAS_ANTES entradas vendidas."

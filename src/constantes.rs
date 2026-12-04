@@ -28,6 +28,13 @@ pub const PUERTO_NODO_BACKEND_DEFAULT: u16 = 8080;
 /// Duración predeterminada, en segundos, de una reserva temporal antes de vencer.
 pub const TTL_RESERVA_SEGUNDOS_DEFAULT: u64 = 120;
 
+/// Tiempo de vida por omisión, en milisegundos, de la foto cacheada de analytics y cartelera.
+///
+/// Las consultas dentro de esta ventana leen la última foto sin tocar el motor de reservas;
+/// al vencer, un único lector refresca la foto mientras los demás leen la anterior sin esperar.
+/// Con `0` la caché se desactiva y cada consulta lee directo del motor.
+pub const CACHE_ANALYTICS_MS_DEFAULT: u64 = 250;
+
 /// Tiempo máximo, en milisegundos, que se espera cada paso de un cobro (conectar, enviar y
 /// recibir la respuesta) antes de darlo por incierto.
 ///
@@ -307,6 +314,9 @@ pub const ANALYTICS_ASIENTOS_POR_FILA: u32 = 20;
 
 /// Identificador del único evento del benchmark de analytics.
 pub const ANALYTICS_EVENTO_ID: u32 = 1;
+
+/// Cantidad de ventas confirmadas de un asiento precargadas en el escenario de estadio avanzado.
+pub const ANALYTICS_VENDIDAS_PREVIAS_DEFAULT: u32 = 40_000;
 
 /// Cantidad máxima de latencias que guarda cada hilo (las demás solo se cuentan).
 ///

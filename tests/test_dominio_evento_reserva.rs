@@ -126,14 +126,14 @@ fn r8_mismo_pedido_con_otro_conjunto_se_rechaza() {
 }
 
 #[test]
-fn r9_reservar_con_un_pedido_ya_confirmado_se_rechaza() {
+fn r9_reservar_asientos_de_un_pedido_ya_confirmado_se_rechaza_por_disponibilidad() {
     let mut evento = evento();
     evento.reservar(10, &[1], 0, TTL).expect("reserva");
     evento.confirmar(10).expect("confirmación");
 
     assert_eq!(
         evento.reservar(10, &[1], 0, TTL),
-        Err(ErrorReserva::PedidoYaConfirmado(10))
+        Err(ErrorReserva::AsientoNoDisponible(1))
     );
 }
 
@@ -252,12 +252,16 @@ fn c2b_confirmar_despues_de_barrer_los_vencidos_se_rechaza() {
 }
 
 #[test]
-fn c3_confirmar_dos_veces_es_idempotente() {
+fn c3_confirmar_dos_veces_se_rechaza_y_no_duplica_vendidos() {
     let mut evento = evento();
     evento.reservar(10, &[1, 2], 0, TTL).expect("reserva");
 
     assert_eq!(evento.confirmar(10), Ok(vec![1, 2]));
-    assert_eq!(evento.confirmar(10), Ok(vec![1, 2]));
+    assert_eq!(evento.cantidad_reservas_activas(), 0);
+    assert_eq!(
+        evento.confirmar(10),
+        Err(ErrorReserva::ReservaNoVigente(10))
+    );
     assert_eq!(evento.contar_por_estado(0), (6, 0, 2));
 }
 
@@ -269,6 +273,21 @@ fn c4_confirmar_un_pedido_inexistente() {
         evento.confirmar(99),
         Err(ErrorReserva::ReservaNoVigente(99))
     );
+}
+
+#[test]
+fn c5_confirmar_no_acumula_historial_de_pedidos_vendidos() {
+    let mut evento = evento();
+    for id in 1..=TOTAL_ASIENTOS as u32 {
+        evento
+            .reservar(u64::from(id), &[id], 0, TTL)
+            .expect("reserva");
+        assert_eq!(evento.cantidad_reservas_activas(), 1);
+        evento.confirmar(u64::from(id)).expect("confirmación");
+        assert_eq!(evento.cantidad_reservas_activas(), 0);
+    }
+
+    assert_eq!(evento.contar_por_estado(0), (0, 0, TOTAL_ASIENTOS));
 }
 
 #[test]
@@ -293,15 +312,12 @@ fn l2_liberar_dos_veces_es_idempotente() {
 }
 
 #[test]
-fn l3_no_se_puede_liberar_un_pedido_confirmado() {
+fn l3_liberar_un_pedido_confirmado_no_altera_asientos_vendidos() {
     let mut evento = evento();
     evento.reservar(10, &[1], 0, TTL).expect("reserva");
     evento.confirmar(10).expect("confirmación");
 
-    assert_eq!(
-        evento.liberar(10),
-        Err(ErrorReserva::PedidoYaConfirmado(10))
-    );
+    assert_eq!(evento.liberar(10), Ok(()));
     assert_eq!(estado(&evento, 1), EstadoAsiento::Vendido { pedido: 10 });
 }
 
