@@ -137,23 +137,31 @@ demostración de un segundo por caso:
 cargo run --release --example equidad_mutex
 ```
 
-### 5. Nodo backend, cluster y analytics en vivo
+### 5. Nodo backend, cluster con sharding y analytics en vivo
+
+Cada `nodo_backend` usa `MotorDesacoplado` + `CacheAnalytics` y persiste sus
+operaciones mediante un actor escritor de WAL (`EscritorWal`) con *group commit*,
+sin retener locks de evento durante I/O de disco ni de red. En modo cluster, los
+eventos se particionan de forma determinística en shards de tamaño configurable
+(`factor_replicacion`, `3` por defecto, con $R_{\text{efectivo}} = \min(R, N)$),
+de modo que cada nodo solo carga y replica los eventos asignados a su grupo; el
+listado de cartelera y analytics combinan resultados locales y remotos vía
+*scatter-gather* (`PedirResumen`).
 
 ```bash
-# Un cluster de 3 nodos, uno por terminal (config.ini). El líder se elige solo, por
-# Chang-Roberts: es el de mayor id vivo, el 3. La cartelera sale de [cartelera] / [evento_N]
-# en el INI (cada evento tiene su propio WAL: data/nodo_N/wal_evento_{id}.jsonl). Cada nodo
-# se recupera solo si se lo reinicia. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal,
-# --sin-batch y --trazar, que muestra por consola las peticiones que atiende (con su respuesta
-# y su duración, resumiendo las ráfagas) o --trazar-todo, que muestra una línea por petición.
+# Un cluster de 3 nodos, uno por terminal (config.ini). La cartelera sale de [cartelera] / [evento_N]
+# en el INI (con precio configurable por evento y WAL shardeado: data/nodo_N/wal_evento_{id}.jsonl).
+# En clusters de 5+ nodos, [cluster] factor_replicacion (o --factor-replicacion R, default 3) define
+# cuántas réplicas guarda cada evento. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal,
+# --sin-batch, --factor-replicacion R y --trazar / --trazar-todo.
 cargo run --release --bin nodo_backend -- --id 1
 cargo run --release --bin nodo_backend -- --id 2
 cargo run --release --bin nodo_backend -- --id 3
 
 # Terminal de analytics, en otra terminal: consulta cada segundo y muestra ventas e ingresos de
-# cada evento. Con --config conoce todos los nodos del cluster: si no es el líder, sigue la
-# redirección, y si el nodo que tenía cae, prueba con los demás y pasa al nuevo líder.
-cargo run --release --bin cliente_analytics -- --config config.ini
+# cada evento. Con --config conoce todos los nodos del cluster, sigue redirecciones y con --limpiar
+# refresca en modo tablero.
+cargo run --release --bin cliente_analytics -- --config config.ini --limpiar
 cargo run --release --bin cliente_analytics -- --config config.ini --intervalo-ms 500
 cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084,127.0.0.1:8082 --una-vez
 ```
