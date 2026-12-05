@@ -92,8 +92,8 @@ fn test_aplicar_coordinador_actualiza_rol_y_direcciones() {
     let mut lider = EstadoCluster::nuevo(3, &nodos).expect("Crear estado");
     let mut seguidor = EstadoCluster::nuevo(1, &nodos).expect("Crear estado");
 
-    assert!(lider.aplicar_coordinador(1, 3));
-    assert!(seguidor.aplicar_coordinador(1, 3));
+    assert!(lider.aplicar_coordinador(1, 3, &[1, 2, 3]));
+    assert!(seguidor.aplicar_coordinador(1, 3, &[1, 2, 3]));
 
     assert!(lider.es_lider());
     assert_eq!(seguidor.rol, RolNodo::Seguidor);
@@ -114,15 +114,30 @@ fn test_aplicar_coordinador_ignora_ronda_vieja_y_lider_desconocido() {
     let mut estado = EstadoCluster::nuevo(1, &nodos_prueba()).expect("Crear estado");
     assert_eq!(estado.direccion_clientes_lider(), None);
 
-    assert!(estado.aplicar_coordinador(5, 3));
-    assert!(!estado.aplicar_coordinador(4, 1));
-    assert!(!estado.aplicar_coordinador(6, 9));
+    assert!(estado.aplicar_coordinador(5, 3, &[1, 2, 3]));
+    assert!(!estado.aplicar_coordinador(4, 1, &[1, 2, 3]));
+    assert!(!estado.aplicar_coordinador(6, 9, &[1, 2, 3]));
+    assert!(
+        !estado.aplicar_coordinador(6, 1, &[2, 3]),
+        "el líder anunciado tiene que estar en la vista"
+    );
 
     assert_eq!(estado.lider, Some(3));
     assert_eq!(estado.ronda, 5);
     assert!(!estado.es_lider());
+    assert_eq!(estado.ids_vivos(), vec![1, 2, 3]);
 
-    assert!(estado.aplicar_coordinador(6, 1));
+    assert!(estado.aplicar_coordinador(6, 1, &[1, 3, 3, 9]));
     assert!(estado.es_lider());
     assert_eq!(estado.ronda, 6);
+    assert_eq!(estado.ids_vivos(), vec![1, 3]);
+}
+
+#[test]
+fn test_ids_vivos_empieza_vacio_hasta_el_coordinador() {
+    let mut estado = EstadoCluster::nuevo(1, &nodos_prueba()).expect("Crear estado");
+    assert!(estado.ids_vivos().is_empty());
+    assert!(estado.aplicar_coordinador(1, 2, &[2, 1]));
+    assert_eq!(estado.ids_vivos(), vec![1, 2]);
+    assert_ne!(estado.ids_vivos(), vec![1, 2, 3]);
 }

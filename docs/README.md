@@ -31,6 +31,7 @@
 - [08_guia_demo_presentacion.md](desarrollo/08_guia_demo_presentacion.md): Guía operativa para las demos en vivo y la presentación final.
 - [09_mapa_tecnico_del_sistema.md](desarrollo/09_mapa_tecnico_del_sistema.md): Mapa técnico de todos los módulos, flujo de ejecución, primitivas de sincronización y prevención de deadlocks.
 - [10_guia_integracion_reentrega_equipo.md](desarrollo/10_guia_integracion_reentrega_equipo.md): Guía de integración pendiente para el equipo (vista dinámica en plano de control, revisión de dominio y benchmark de WAL con replicación).
+- [11_vista_dinamica_y_cache_lider.md](desarrollo/11_vista_dinamica_y_cache_lider.md): Vista `(ronda, vivos)` en la elección y caché de líder por evento en `cliente_carga`.
 
 ## Experimentos y Prompts
 

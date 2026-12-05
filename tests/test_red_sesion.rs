@@ -142,7 +142,7 @@ fn estado_cluster(id_propio: u32, lider: Option<u32>) -> Arc<RwLock<EstadoCluste
     ];
     let mut estado = EstadoCluster::nuevo(id_propio, &nodos).expect("Crear estado");
     if let Some(lider) = lider {
-        assert!(estado.aplicar_coordinador(1, lider));
+        assert!(estado.aplicar_coordinador(1, lider, &[1, 2, 3]));
     }
     Arc::new(RwLock::new(estado))
 }
@@ -170,7 +170,10 @@ fn test_seguidor_sirve_lecturas_y_redirige_escrituras_al_lider() {
         esperado
     );
 
-    assert!(estado.write().expect("Lock").aplicar_coordinador(2, 1));
+    assert!(estado
+        .write()
+        .expect("Lock")
+        .aplicar_coordinador(2, 1, &[1, 2, 3]));
     assert!(matches!(
         procesar(&sesion, RESERVAR),
         RespuestaServidor::ResultadoReserva(respuesta) if respuesta.exito

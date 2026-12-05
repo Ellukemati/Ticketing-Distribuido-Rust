@@ -5,6 +5,8 @@ use crate::cluster::estado_cluster::EstadoCluster;
 use crate::cluster::evento_control::EventoControl;
 use crate::cluster::mensaje_control::MensajeControl;
 use crate::cluster::rol_nodo::RolNodo;
+use crate::cluster::ubicacion_shard::UbicacionShard;
+use crate::cluster::vista_control::VistaControl;
 use crate::constantes::TIMEOUT_ELECCION_MS;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -15,8 +17,13 @@ use std::time::{Duration, Instant};
 /// Acción que se ejecuta cada vez que cambia el rol del nodo local.
 type ObservadorRol = Box<dyn FnMut(RolNodo) + Send>;
 
-/// Acción que se ejecuta cada vez que cambia el líder conocido (recibe el nuevo líder y rol).
-type ObservadorLider = Box<dyn FnMut(Option<u32>, RolNodo) + Send>;
+/// Acción que se ejecuta al comprometer una vista `(ronda, vivos)`.
+///
+/// Recibe la vista anterior y la nueva. Corre en el hilo del actor: si hace I/O
+/// tiene que lanzar un hilo aparte y volver enseguida, porque el actor publica el
+/// estado recién después. Así la barrera de promoción ya está activa cuando otro
+/// hilo observa la vista nueva.
+type ObservadorVista = Box<dyn FnMut(&VistaControl, &VistaControl) + Send>;
 
 /// Proveedor del progreso WAL acumulado (`total_seq`) del nodo local para la elección.
 type ProveedorSeq = Arc<dyn Fn() -> u64 + Send + Sync>;
@@ -33,14 +40,23 @@ type ProveedorSeq = Arc<dyn Fn() -> u64 + Send + Sync>;
 ///
 /// # Elección Chang-Roberts con rondas
 ///
-/// - Iniciar: pasar a la ronda siguiente y enviar `Eleccion { ronda, mejor_id: id }`.
-/// - Recibir `Eleccion` con un `mejor_id` mayor al propio: reenviarlo.
-/// - Recibir uno menor: reenviar el propio id, salvo que el nodo ya participe de la
-///   ronda (entonces ya circula un id mayor y el token se descarta).
-/// - Recibir el propio id: el token dio la vuelta y el nodo es el líder; anuncia
-///   `Coordinador`, que cada nodo aplica y reenvía una sola vez por ronda. Si en la
-///   ronda ya reenvió un id mayor, se descarta: el token propio salteó a ese nodo
-///   porque todavía no estaba levantado, y proclamarse daría dos líderes en la ronda.
+/// - Iniciar: pasar a la ronda siguiente y enviar `Eleccion` con el id propio y
+///   `vivos` conteniendo solo a este nodo.
+/// - Al reenviar `Eleccion`, cada nodo agrega su id a `vivos` si no estaba. La lista
+///   viaja con el token: no es un conjunto aparte ni hace falta otro lock.
+/// - Recibir `Eleccion` con un candidato mayor al propio: reenviarlo, sumándose a `vivos`.
+/// - Recibir uno menor: reenviar el propio id (y sumarse a `vivos`), salvo que el nodo
+///   ya participe de la ronda (entonces ya circula un id mayor y el token se descarta).
+/// - Recibir el propio id: el token dio la vuelta. Se anuncia
+///   `Coordinador { ronda, lider_id, vivos }` solo si
+///   [`UbicacionShard::tiene_quorum_vista`] acepta esa lista (mayoría estricta de la
+///   membresía). Sin quórum el token se descarta y la elección se repite al vencer
+///   el timeout: una minoría no publica vista ni líder.
+/// - Cada nodo aplica ese `Coordinador` y lo reenvía una sola vez por ronda. La vista
+///   queda en [`EstadoCluster::vivos`] y [`EstadoCluster::ids_vivos`] deja de inventar
+///   la membresía completa. Si en la ronda ya se reenvió un id mayor, el token propio
+///   se descarta: salteó a ese nodo porque todavía no estaba levantado, y proclamarse
+///   daría dos líderes en la ronda.
 /// - Una `Eleccion` de una ronda más nueva reemplaza a la actual. Una de una ronda
 ///   vieja (o de la ronda ya resuelta) viene de un nodo que se perdió la elección,
 ///   por ejemplo uno que recién arranca: si no hay otra en curso, se inicia una nueva
@@ -60,7 +76,7 @@ pub struct NodoControl {
     timeout_eleccion: Duration,
     proveedor_seq: ProveedorSeq,
     al_cambiar_rol: Option<ObservadorRol>,
-    al_cambiar_lider: Option<ObservadorLider>,
+    al_cambiar_vista: Option<ObservadorVista>,
 }
 
 impl NodoControl {
@@ -83,7 +99,7 @@ impl NodoControl {
             timeout_eleccion: Duration::from_millis(TIMEOUT_ELECCION_MS),
             proveedor_seq: Arc::new(|| 0),
             al_cambiar_rol: None,
-            al_cambiar_lider: None,
+            al_cambiar_vista: None,
         }
     }
 
@@ -110,13 +126,17 @@ impl NodoControl {
         self
     }
 
-    /// Registra la acción a ejecutar cuando cambia el líder conocido (por ejemplo, disparar catch-up).
-    /// Se ejecuta en el hilo del actor: si hace I/O de red debe lanzar un hilo aparte.
-    pub fn con_observador_lider(
+    /// Registra la acción a ejecutar cuando se compromete una vista `(ronda, vivos)`.
+    ///
+    /// No se dispara al empezar una elección ni cuando una minoría no alcanza quórum:
+    /// solo cuando un `Coordinador` válido cambia la ronda, el líder global o `vivos`.
+    /// Se ejecuta en el hilo del actor, antes de publicar el estado. Si hace I/O de red
+    /// debe lanzar un hilo aparte y volver enseguida.
+    pub fn con_observador_vista(
         mut self,
-        observador: impl FnMut(Option<u32>, RolNodo) + Send + 'static,
+        observador: impl FnMut(&VistaControl, &VistaControl) + Send + 'static,
     ) -> Self {
-        self.al_cambiar_lider = Some(Box::new(observador));
+        self.al_cambiar_vista = Some(Box::new(observador));
         self
     }
 
@@ -181,13 +201,21 @@ impl NodoControl {
                 ronda,
                 mejor_id,
                 mejor_seq,
+                vivos,
             }) => {
-                self.recibir_eleccion(ronda, mejor_seq, mejor_id);
+                self.recibir_eleccion(ronda, mejor_seq, mejor_id, &vivos);
             }
-            EventoControl::Mensaje(MensajeControl::Coordinador { ronda, lider_id }) => {
-                self.recibir_coordinador(ronda, lider_id);
+            EventoControl::Mensaje(MensajeControl::Coordinador {
+                ronda,
+                lider_id,
+                vivos,
+            }) => {
+                self.recibir_coordinador(ronda, lider_id, &vivos);
             }
             EventoControl::SucesorCaido { id } => {
+                // Caída de un seguidor: no abre elección. El enlace lo saltea y la
+                // vista `vivos` se recalcula en la próxima elección (arranque, caída
+                // del líder global o reincorporación de un nodo).
                 if self.estado.lider == Some(id) {
                     self.olvidar_lider();
                 }
@@ -223,7 +251,7 @@ impl NodoControl {
     fn iniciar_eleccion(&mut self) {
         let ronda = self.estado.ronda.saturating_add(1);
         self.adoptar_ronda(ronda);
-        self.reenviar_eleccion(ronda, self.seq_ronda, self.estado.id_propio);
+        self.reenviar_eleccion(ronda, self.seq_ronda, self.estado.id_propio, &[]);
     }
 
     /// Inicia una elección si no hay líder conocido ni otra elección en curso.
@@ -250,7 +278,10 @@ impl NodoControl {
     }
 
     /// Procesa un token de elección según Chang-Roberts comparando `(mejor_seq, mejor_id)`.
-    fn recibir_eleccion(&mut self, ronda: u64, mejor_seq: u64, mejor_id: u32) {
+    ///
+    /// `vivos` es la lista que ya trae el token. Este nodo se suma recién al reenviarlo
+    /// o al cerrar la vuelta, para no anotarse dos veces si el token vuelve.
+    fn recibir_eleccion(&mut self, ronda: u64, mejor_seq: u64, mejor_id: u32, vivos: &[u32]) {
         let ronda_resuelta = ronda == self.estado.ronda && !self.eleccion_en_curso();
         if ronda < self.estado.ronda || ronda_resuelta {
             if !self.eleccion_en_curso() {
@@ -266,57 +297,86 @@ impl NodoControl {
         let entrante = (mejor_seq, mejor_id);
         if entrante == propio && self.reenviados.contains(&propio) {
             if self.reenviados.last() == Some(&propio) {
-                self.proclamarse(ronda);
+                self.proclamarse(ronda, vivos);
             }
         } else if entrante > propio {
             if !self.reenviados.contains(&entrante) {
-                self.reenviar_eleccion(ronda, mejor_seq, mejor_id);
+                self.reenviar_eleccion(ronda, mejor_seq, mejor_id, vivos);
             }
         } else if self.reenviados.is_empty() {
-            self.reenviar_eleccion(ronda, propio.0, propio.1);
+            self.reenviar_eleccion(ronda, propio.0, propio.1, vivos);
         }
     }
 
     /// Registra el candidato `(mejor_seq, mejor_id)` reenviado en la ronda y encola el token.
-    fn reenviar_eleccion(&mut self, ronda: u64, mejor_seq: u64, mejor_id: u32) {
+    ///
+    /// Agrega el id local a `vivos` si todavía no estaba.
+    fn reenviar_eleccion(&mut self, ronda: u64, mejor_seq: u64, mejor_id: u32, vivos: &[u32]) {
         self.reenviados.insert((mejor_seq, mejor_id));
         self.enviar(MensajeControl::Eleccion {
             ronda,
             mejor_id,
             mejor_seq,
+            vivos: sumar_nodo(vivos, self.estado.id_propio),
         });
     }
 
-    /// El token propio dio la vuelta: el nodo pasa a líder y anuncia `Coordinador`.
-    fn proclamarse(&mut self, ronda: u64) {
+    /// El token propio dio la vuelta: si `vivos` tiene mayoría, el nodo pasa a líder
+    /// y anuncia `Coordinador` con esa vista. Si no, la ronda sigue abierta hasta el timeout.
+    fn proclamarse(&mut self, ronda: u64, vivos: &[u32]) {
+        let vivos = sumar_nodo(vivos, self.estado.id_propio);
+        if !self.vista_tiene_quorum(&vivos) {
+            println!(
+                "[CONTROL] nodo #{} | ronda {} | {} nodo(s) en la vuelta, sin mayoría: no hay Coordinador",
+                self.estado.id_propio,
+                ronda,
+                vivos.len()
+            );
+            return;
+        }
         let id = self.estado.id_propio;
-        if self.estado.aplicar_coordinador(ronda, id) {
+        if self.estado.aplicar_coordinador(ronda, id, &vivos) {
             self.resolver_ronda(ronda);
             self.enviar(MensajeControl::Coordinador {
                 ronda,
                 lider_id: id,
+                vivos: self.estado.vivos.clone(),
             });
         }
+    }
+
+    /// Indica si `vivos` es mayoría estricta de la membresía configurada.
+    fn vista_tiene_quorum(&self, vivos: &[u32]) -> bool {
+        let ids: Vec<u32> = self.estado.miembros.keys().copied().collect();
+        UbicacionShard::nuevo(ids, 1).tiene_quorum_vista(vivos)
     }
 
     /// Aplica el anuncio del líder y lo reenvía una sola vez por ronda.
     ///
     /// Se ignora si la ronda ya se resolvió (incluye el anuncio propio que vuelve al
-    /// ganador) o si es más vieja que la ronda en curso.
-    fn recibir_coordinador(&mut self, ronda: u64, lider_id: u32) {
+    /// ganador), si es más vieja que la ronda en curso o si `vivos` no tiene quórum.
+    /// Una minoría no puede instalar una vista aunque anuncie un líder.
+    fn recibir_coordinador(&mut self, ronda: u64, lider_id: u32, vivos: &[u32]) {
         if ronda <= self.ronda_resuelta {
+            return;
+        }
+        if !self.vista_tiene_quorum(vivos) {
             return;
         }
         if ronda > self.estado.ronda {
             self.reenviados.clear();
         }
-        if !self.estado.aplicar_coordinador(ronda, lider_id) {
+        if !self.estado.aplicar_coordinador(ronda, lider_id, vivos) {
             return;
         }
 
         self.resolver_ronda(ronda);
         if lider_id != self.estado.id_propio {
-            self.enviar(MensajeControl::Coordinador { ronda, lider_id });
+            self.enviar(MensajeControl::Coordinador {
+                ronda,
+                lider_id,
+                vivos: self.estado.vivos.clone(),
+            });
         }
     }
 
@@ -332,25 +392,48 @@ impl NodoControl {
         let _ = self.enlace.send(mensaje);
     }
 
-    /// Publica la copia del estado si cambió y notifica un cambio de rol.
+    /// Publica la copia del estado si cambió y notifica una vista comprometida o un cambio de rol.
     fn publicar_cambios(&mut self, anterior: &EstadoCluster) {
         if self.estado == *anterior {
             return;
         }
 
-        // Notificamos el cambio de líder ANTES de publicar `RolNodo::Lider` en `publicado` para
-        // que la barrera de promoción esté activa antes de que ningún hilo observe `es_lider`.
-        if self.estado.lider != anterior.lider {
+        let lider_cambio = self.estado.lider != anterior.lider;
+        // Durante la elección la ronda ya avanzó, pero la vista vieja sigue vigente.
+        // El observador corre solo cuando el `Coordinador` cerró la ronda.
+        let vista_comprometida = !self.eleccion_en_curso()
+            && (self.estado.vivos != anterior.vivos
+                || lider_cambio
+                || self.estado.ronda != anterior.ronda);
+
+        if lider_cambio || vista_comprometida {
             let lider = self
                 .estado
                 .lider
                 .map_or_else(|| String::from("desconocido"), |id| format!("#{id}"));
             println!(
-                "[CONTROL] nodo #{} | ronda {} | líder {} | rol {:?}",
-                self.estado.id_propio, self.estado.ronda, lider, self.estado.rol
+                "[CONTROL] nodo #{} | ronda {} | líder {} | rol {:?} | vivos {:?}",
+                self.estado.id_propio, self.estado.ronda, lider, self.estado.rol, self.estado.vivos
             );
-            if let Some(observador) = self.al_cambiar_lider.as_mut() {
-                observador(self.estado.lider, self.estado.rol);
+        }
+
+        // El observador corre ANTES de publicar. Quien asume un shard sube `promoviendo`
+        // antes de que otro hilo lea la vista nueva y acepte escrituras.
+        if vista_comprometida {
+            let antes = VistaControl::nueva(
+                anterior.ronda,
+                anterior.lider,
+                anterior.rol,
+                anterior.vivos.clone(),
+            );
+            let ahora = VistaControl::nueva(
+                self.estado.ronda,
+                self.estado.lider,
+                self.estado.rol,
+                self.estado.vivos.clone(),
+            );
+            if let Some(observador) = self.al_cambiar_vista.as_mut() {
+                observador(&antes, &ahora);
             }
         }
 
@@ -365,6 +448,15 @@ impl NodoControl {
             }
         }
     }
+}
+
+/// Agrega `id` al final de `vivos` si todavía no está.
+fn sumar_nodo(vivos: &[u32], id: u32) -> Vec<u32> {
+    let mut vivos = vivos.to_vec();
+    if !vivos.contains(&id) {
+        vivos.push(id);
+    }
+    vivos
 }
 
 #[cfg(test)]
@@ -439,12 +531,30 @@ mod tests {
         }
     }
 
+    /// La vista comprometida de los nodos que no están en `caidos`.
+    fn assert_vista(anillo: &[NodoSimulado], vivos: &[u32], caidos: &[u32]) {
+        let mut esperados = vivos.to_vec();
+        esperados.sort_unstable();
+        for (nodo, _) in anillo {
+            if caidos.contains(&nodo.estado.id_propio) {
+                continue;
+            }
+            assert_eq!(
+                nodo.estado.ids_vivos(),
+                esperados,
+                "vista del nodo #{}",
+                nodo.estado.id_propio
+            );
+        }
+    }
+
     #[test]
     fn un_solo_iniciador_elige_al_mayor_id() {
         let mut anillo = crear_anillo(&[1, 2, 3]);
         anillo[0].0.iniciar_eleccion();
         let entregas = propagar(&mut anillo, &[]);
         assert_lider(&anillo, 3, &[]);
+        assert_vista(&anillo, &[1, 2, 3], &[]);
         assert_eq!(entregas, 5 + 3, "5 saltos de Eleccion y 3 de Coordinador");
     }
 
@@ -456,6 +566,7 @@ mod tests {
         }
         propagar(&mut anillo, &[]);
         assert_lider(&anillo, 4, &[]);
+        assert_vista(&anillo, &[1, 2, 3, 4], &[]);
         assert!(anillo.iter().all(|(nodo, _)| nodo.estado.ronda == 1));
     }
 
@@ -465,6 +576,7 @@ mod tests {
         anillo[0].0.iniciar_eleccion();
         propagar(&mut anillo, &[]);
         assert_lider(&anillo, 5, &[]);
+        assert_vista(&anillo, &[5], &[]);
     }
 
     #[test]
@@ -480,6 +592,7 @@ mod tests {
         nodo.atender(EventoControl::Mensaje(MensajeControl::Coordinador {
             ronda: 1,
             lider_id: 2,
+            vivos: vec![1, 2, 3],
         }));
         assert_eq!(nodo.estado.lider, Some(3));
         assert!(anillo[0].1.try_recv().is_err(), "no se reenvía");
@@ -495,6 +608,7 @@ mod tests {
         anillo[0].0.atender(EventoControl::SucesorCaido { id: 3 });
         propagar(&mut anillo, &[3]);
         assert_lider(&anillo, 2, &[3]);
+        assert_vista(&anillo, &[1, 2], &[3]);
     }
 
     #[test]
@@ -506,6 +620,7 @@ mod tests {
         anillo[0].0.atender(EventoControl::SucesorCaido { id: 2 });
         assert_eq!(propagar(&mut anillo, &[2]), 0);
         assert_lider(&anillo, 3, &[2]);
+        assert_vista(&anillo, &[1, 2, 3], &[2]);
     }
 
     #[test]
@@ -552,6 +667,7 @@ mod tests {
             ronda: 1,
             mejor_id: 9,
             mejor_seq: 0,
+            vivos: vec![9],
         }));
         assert!(anillo[0].1.try_recv().is_ok());
 
@@ -560,6 +676,7 @@ mod tests {
             ronda: 1,
             mejor_id: 9,
             mejor_seq: 0,
+            vivos: vec![9, 1],
         }));
         assert!(
             anillo[0].1.try_recv().is_err(),
@@ -577,11 +694,13 @@ mod tests {
             ronda: 1,
             mejor_id: 3,
             mejor_seq: 0,
+            vivos: vec![3],
         }));
         nodo.atender(EventoControl::Mensaje(MensajeControl::Eleccion {
             ronda: 1,
             mejor_id: 2,
             mejor_seq: 0,
+            vivos: vec![2],
         }));
         assert_eq!(nodo.estado.lider, None);
         assert_eq!(nodo.estado.rol, RolNodo::Seguidor);
@@ -594,8 +713,10 @@ mod tests {
         nodo.atender(EventoControl::Mensaje(MensajeControl::Coordinador {
             ronda: 1,
             lider_id: 3,
+            vivos: vec![1, 2, 3],
         }));
         assert_eq!(nodo.estado.lider, Some(3));
+        assert_eq!(nodo.estado.ids_vivos(), vec![1, 2, 3]);
         assert!(!nodo.eleccion_en_curso());
     }
 
@@ -617,6 +738,7 @@ mod tests {
                 ronda: 1,
                 mejor_id: 1,
                 mejor_seq: 0,
+                vivos: vec![1],
             }
         );
         anillo[0] = tardio;
@@ -659,5 +781,80 @@ mod tests {
         emisor_eventos.send(EventoControl::Detener).unwrap();
         hilo.join().unwrap();
         assert!(publicado.read().unwrap().es_lider());
+        assert_eq!(publicado.read().unwrap().ids_vivos(), vec![1]);
+    }
+
+    #[test]
+    fn minoria_no_cierra_vista_ni_proclama_lider() {
+        let mut anillo = crear_anillo(&[1, 2, 3, 4, 5]);
+        anillo[0].0.iniciar_eleccion();
+        propagar(&mut anillo, &[3, 4, 5]);
+        for (nodo, _) in anillo.iter().take(2) {
+            assert_eq!(nodo.estado.lider, None, "nodo #{}", nodo.estado.id_propio);
+            assert!(nodo.eleccion_en_curso(), "nodo #{}", nodo.estado.id_propio);
+            assert!(
+                nodo.estado.ids_vivos().is_empty(),
+                "nodo #{}",
+                nodo.estado.id_propio
+            );
+        }
+    }
+
+    #[test]
+    fn mayoria_de_cinco_publica_solo_los_que_vieron_el_token() {
+        let mut anillo = crear_anillo(&[1, 2, 3, 4, 5]);
+        anillo[0].0.iniciar_eleccion();
+        propagar(&mut anillo, &[4, 5]);
+        assert_lider(&anillo, 3, &[4, 5]);
+        assert_vista(&anillo, &[1, 2, 3], &[4, 5]);
+    }
+
+    #[test]
+    fn coordinador_sin_quorum_no_instala_vista() {
+        let mut anillo = crear_anillo(&[1, 2, 3, 4, 5]);
+        anillo[0]
+            .0
+            .atender(EventoControl::Mensaje(MensajeControl::Coordinador {
+                ronda: 1,
+                lider_id: 1,
+                vivos: vec![1, 2],
+            }));
+        assert_eq!(anillo[0].0.estado.lider, None);
+        assert!(anillo[0].0.estado.ids_vivos().is_empty());
+        assert!(anillo[0].1.try_recv().is_err(), "no se reenvía");
+    }
+
+    #[test]
+    fn observador_de_vista_recibe_ronda_y_vivos() {
+        let (emisor_vista, receptor_vista) = mpsc::channel();
+        let pares = [NodoPar::nuevo(1, "127.0.0.1", 8000, 7000)];
+        let estado = EstadoCluster::nuevo(1, &pares).unwrap();
+        let (emisor_eventos, eventos) = mpsc::channel();
+        let (enlace, salida) = mpsc::channel();
+        let nodo = NodoControl::nuevo(estado, eventos, enlace).con_observador_vista(
+            move |antes, ahora| {
+                let _ = emisor_vista.send((
+                    antes.vivos.clone(),
+                    ahora.ronda,
+                    ahora.lider,
+                    ahora.rol,
+                    ahora.vivos.clone(),
+                ));
+            },
+        );
+        let publicado = nodo.estado_publicado();
+        let hilo = nodo.iniciar();
+
+        let token = salida.recv().unwrap();
+        emisor_eventos.send(EventoControl::Mensaje(token)).unwrap();
+        let (vivos_antes, ronda, lider, rol, vivos) = receptor_vista.recv().unwrap();
+        assert!(vivos_antes.is_empty());
+        assert_eq!(ronda, 1);
+        assert_eq!(lider, Some(1));
+        assert_eq!(rol, RolNodo::Lider);
+        assert_eq!(vivos, vec![1]);
+        emisor_eventos.send(EventoControl::Detener).unwrap();
+        hilo.join().unwrap();
+        assert_eq!(publicado.read().unwrap().ids_vivos(), vec![1]);
     }
 }

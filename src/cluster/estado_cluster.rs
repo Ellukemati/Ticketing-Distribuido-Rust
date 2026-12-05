@@ -16,10 +16,15 @@ pub struct EstadoCluster {
     pub rol: RolNodo,
     /// Miembros del cluster indexados por identificador, incluido el nodo local.
     pub miembros: BTreeMap<u32, NodoPar>,
-    /// Identificador del líder actual, o `None` mientras no haya terminado una elección.
+    /// Identificador del líder global actual, o `None` mientras no haya terminado una elección.
     pub lider: Option<u32>,
     /// Ronda de elección más reciente aceptada; descarta mensajes de rondas viejas.
     pub ronda: u64,
+    /// Nodos vivos de la última vista comprometida, ordenados por identificador.
+    ///
+    /// Vacío hasta el primer `Coordinador` aceptado. No es la membresía configurada:
+    /// solo entran los nodos que recorrieron el token de esa elección.
+    pub vivos: Vec<u32>,
 }
 
 impl EstadoCluster {
@@ -55,6 +60,7 @@ impl EstadoCluster {
             miembros,
             lider: None,
             ronda: 0,
+            vivos: Vec::new(),
         })
     }
 
@@ -86,22 +92,41 @@ impl EstadoCluster {
             .collect()
     }
 
-    /// Aplica el anuncio `Coordinador` de una elección y actualiza el rol local.
-    /// Devuelve `false` sin modificar el estado si la ronda es anterior a la
-    /// aceptada o si el líder anunciado no pertenece al cluster.
-    pub fn aplicar_coordinador(&mut self, ronda: u64, lider_id: u32) -> bool {
+    /// Aplica el anuncio `Coordinador` de una elección y actualiza el rol local y la vista.
+    ///
+    /// Devuelve `false` sin modificar el estado si la ronda es anterior a la aceptada,
+    /// si el líder anunciado no pertenece al cluster o si, después de quedarse solo
+    /// con miembros conocidos, ese líder no está en `vivos`.
+    pub fn aplicar_coordinador(&mut self, ronda: u64, lider_id: u32, vivos: &[u32]) -> bool {
         if ronda < self.ronda || !self.miembros.contains_key(&lider_id) {
+            return false;
+        }
+        let vivos = self.normalizar_vivos(vivos);
+        if !vivos.contains(&lider_id) {
             return false;
         }
 
         self.ronda = ronda;
         self.lider = Some(lider_id);
+        self.vivos = vivos;
         self.rol = if lider_id == self.id_propio {
             RolNodo::Lider
         } else {
             RolNodo::Seguidor
         };
         true
+    }
+
+    /// Conserva miembros conocidos, sin repetidos, ordenados por identificador.
+    fn normalizar_vivos(&self, vivos: &[u32]) -> Vec<u32> {
+        let mut normalizados: Vec<u32> = vivos
+            .iter()
+            .copied()
+            .filter(|id| self.miembros.contains_key(id))
+            .collect();
+        normalizados.sort_unstable();
+        normalizados.dedup();
+        normalizados
     }
 
     /// Devuelve la dirección donde el líder atiende clientes, si hay uno conocido.
@@ -111,12 +136,12 @@ impl EstadoCluster {
             .map(NodoPar::direccion_clientes)
     }
 
-    /// Devuelve la lista ordenada de identificadores de nodos actualmente considerados vivos.
+    /// Devuelve la vista de nodos vivos comprometida por el último `Coordinador`.
     ///
-    /// Hasta que el plano de control incorpore la vista dinámica `(ronda, vivos)` en
-    /// `Eleccion`/`Coordinador`, devuelve todos los miembros configurados en orden de anillo.
+    /// Vacía mientras no haya una elección aceptada. El orden es el de los
+    /// identificadores, no el del recorrido del token.
     pub fn ids_vivos(&self) -> Vec<u32> {
-        self.miembros.keys().copied().collect()
+        self.vivos.clone()
     }
 
     /// Devuelve la información de red del nodo local.

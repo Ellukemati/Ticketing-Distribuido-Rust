@@ -9,8 +9,9 @@ use crate::protocolo::{
 use crate::red::escenario_carga::EscenarioCarga;
 use crate::red::pedido_al_lider::pedir_al_lider;
 use crate::red::resultado_carga::ResultadoCarga;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,7 +19,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// qué les respondió el sistema.
 ///
 /// Todos esperan en una barrera y salen juntos, para que compitan de verdad. Cada cliente
-/// sigue la redirección al líder si el nodo al que apunta no lo es.
+/// sigue la redirección al líder si el nodo al que apunta no lo es. La última dirección
+/// que respondió queda cacheada por `evento_id`: los clientes siguientes de la misma
+/// ráfaga, y una ráfaga posterior sobre otro evento, arrancan directo en ese líder.
+/// Si el líder cacheado no contesta, el pedido reintenta contra la dirección configurada.
+/// Un clon del cliente comparte la misma caché.
 #[derive(Debug, Clone)]
 pub struct ClienteCarga {
     /// Dirección `host:puerto` del nodo al que se conectan los clientes.
@@ -46,6 +51,11 @@ pub struct ClienteCarga {
     pub email_aleatorio: bool,
     /// Tiempo máximo que espera cada cliente cada paso de su pedido.
     pub timeout: Duration,
+    /// Última dirección de líder que respondió, por `evento_id`.
+    ///
+    /// El `Mutex` se toma solo para leer o guardar una dirección, nunca durante el
+    /// viaje TCP. Así dos hilos no se bloquean entre sí mientras esperan al nodo.
+    cache_lideres: Arc<Mutex<HashMap<u32, String>>>,
 }
 
 impl ClienteCarga {
@@ -72,6 +82,7 @@ impl ClienteCarga {
             email: None,
             email_aleatorio: false,
             timeout: Duration::from_secs(30),
+            cache_lideres: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -231,7 +242,7 @@ impl ClienteCarga {
             ),
         };
 
-        match pedir_al_lider(&self.direccion, self.timeout, &solicitud) {
+        match self.pedir_con_cache(&solicitud) {
             Ok((RespuestaServidor::ResultadoReserva(respuesta), _)) => Ok(respuesta.exito),
             Ok((RespuestaServidor::ResultadoIngreso(respuesta), _)) => Ok(respuesta.permitido),
             Ok((RespuestaServidor::Error { mensaje }, _)) => {
@@ -240,6 +251,52 @@ impl ClienteCarga {
             Ok((otra, _)) => Err(format!("respuesta inesperada: {otra:?}")),
             Err(error) => Err(error),
         }
+    }
+
+    /// Manda el pedido al líder cacheado de este evento, o a la dirección configurada
+    /// si todavía no hay uno. Guarda la dirección que respondió para el próximo cliente.
+    ///
+    /// Si la dirección cacheada falla, se olvida y se reintenta una vez contra la
+    /// dirección configurada. El `Mutex` no se sostiene durante `pedir_al_lider`.
+    fn pedir_con_cache(
+        &self,
+        solicitud: &SolicitudCliente,
+    ) -> Result<(RespuestaServidor, String), String> {
+        let direcciones = {
+            let cache = self
+                .cache_lideres
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            direcciones_de_intento(&cache, self.evento_id, &self.direccion)
+        };
+        let mut ultimo_error = String::from("sin dirección de contacto");
+        for (indice, direccion) in direcciones.iter().enumerate() {
+            match pedir_al_lider(direccion, self.timeout, solicitud) {
+                Ok((respuesta, destino)) => {
+                    let mut cache = self
+                        .cache_lideres
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    recordar_lider(&mut cache, self.evento_id, &destino);
+                    return Ok((respuesta, destino));
+                }
+                Err(error) => {
+                    if indice == 0 && direcciones.len() > 1 {
+                        let mut cache = self
+                            .cache_lideres
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if cache.get(&self.evento_id).map(String::as_str)
+                            == Some(direccion.as_str())
+                        {
+                            cache.remove(&self.evento_id);
+                        }
+                    }
+                    ultimo_error = error;
+                }
+            }
+        }
+        Err(ultimo_error)
     }
 
     /// Cuenta los resultados de todos los clientes y calcula sus latencias.
@@ -289,9 +346,29 @@ impl ClienteCarga {
     }
 }
 
+/// Direcciones a probar, en orden: el líder cacheado de `evento_id` y, si es otra,
+/// la dirección configurada como respaldo.
+fn direcciones_de_intento(
+    cache: &HashMap<u32, String>,
+    evento_id: u32,
+    configurada: &str,
+) -> Vec<String> {
+    match cache.get(&evento_id) {
+        Some(cacheada) if cacheada != configurada => {
+            vec![cacheada.clone(), configurada.to_owned()]
+        }
+        _ => vec![configurada.to_owned()],
+    }
+}
+
+/// Guarda la dirección que respondió como líder de `evento_id`.
+fn recordar_lider(cache: &mut HashMap<u32, String>, evento_id: u32, destino: &str) {
+    cache.insert(evento_id, destino.to_owned());
+}
+
 #[cfg(test)]
 mod tests {
-    use super::ClienteCarga;
+    use super::{direcciones_de_intento, recordar_lider, ClienteCarga};
 
     #[test]
     fn sin_configurar_no_hay_correo() {
@@ -320,5 +397,43 @@ mod tests {
         assert!(segundo.starts_with("carga-2-"));
         assert!(primero.ends_with("@fi.uba.ar"));
         assert_ne!(primero, segundo);
+    }
+
+    #[test]
+    fn la_cache_guarda_un_lider_por_evento_y_reserva_la_direccion_base() {
+        let cliente = ClienteCarga::nuevo("127.0.0.1:1", 1);
+        let mut cache = cliente
+            .cache_lideres
+            .lock()
+            .expect("la caché arranca sin envenenar");
+        assert_eq!(
+            direcciones_de_intento(&cache, 1, &cliente.direccion),
+            vec![String::from("127.0.0.1:1")]
+        );
+
+        recordar_lider(&mut cache, 1, "127.0.0.1:9000");
+        recordar_lider(&mut cache, 2, "127.0.0.1:9002");
+        assert_eq!(
+            direcciones_de_intento(&cache, 1, &cliente.direccion),
+            vec![String::from("127.0.0.1:9000"), String::from("127.0.0.1:1")]
+        );
+        assert_eq!(
+            direcciones_de_intento(&cache, 2, &cliente.direccion),
+            vec![String::from("127.0.0.1:9002"), String::from("127.0.0.1:1")]
+        );
+        assert_eq!(
+            direcciones_de_intento(&cache, 3, &cliente.direccion),
+            vec![String::from("127.0.0.1:1")]
+        );
+
+        recordar_lider(&mut cache, 1, "127.0.0.1:1");
+        assert_eq!(
+            direcciones_de_intento(&cache, 1, &cliente.direccion),
+            vec![String::from("127.0.0.1:1")],
+            "si el líder cacheado es la dirección base no se prueba dos veces"
+        );
+        recordar_lider(&mut cache, 1, "127.0.0.1:9001");
+        assert_eq!(cache.get(&1).map(String::as_str), Some("127.0.0.1:9001"));
+        assert_eq!(cache.get(&2).map(String::as_str), Some("127.0.0.1:9002"));
     }
 }

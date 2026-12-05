@@ -16,6 +16,7 @@ pub mod servidor_control;
 pub mod sincronizador_wal;
 mod trabajo_replicacion;
 pub mod ubicacion_shard;
+pub mod vista_control;
 
 pub use aplicador_wal::AplicadorWal;
 pub use enlace_sucesor::EnlaceSucesor;
@@ -31,3 +32,4 @@ pub use rol_nodo::RolNodo;
 pub use servidor_control::ServidorControl;
 pub use sincronizador_wal::SincronizadorWal;
 pub use ubicacion_shard::UbicacionShard;
+pub use vista_control::VistaControl;

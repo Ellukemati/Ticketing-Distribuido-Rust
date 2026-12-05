@@ -17,16 +17,29 @@ pub enum MensajeControl {
         ronda: u64,
         /// Identificador del mejor candidato visto hasta el momento en esta ronda.
         mejor_id: u32,
-        /// Suma de secuencias WAL (conservado por compatibilidad con el anillo existente).
+        /// Suma de secuencias WAL (conservado: el actor todavía desempata por frescura
+        /// si alguien configura un proveedor; `nodo_backend` no lo hace).
         #[serde(default)]
         mejor_seq: u64,
+        /// Nodos que ya reenviaron este token, en el orden en que se sumaron.
+        ///
+        /// Si el campo no viene en el JSON, se lee como lista vacía: cada nodo se
+        /// agrega al propagar el token.
+        #[serde(default)]
+        vivos: Vec<u32>,
     },
-    /// Anuncio del líder electo que recorre el anillo una vez.
+    /// Anuncio del líder electo y de la vista `(ronda, vivos)` que recorre el anillo una vez.
     Coordinador {
         /// Ronda de elección que produjo este líder.
         ronda: u64,
-        /// Identificador del nodo electo como líder.
+        /// Identificador del nodo electo como líder global.
         lider_id: u32,
+        /// Nodos vivos con los que se cerró la ronda.
+        ///
+        /// Si el campo no viene en el JSON, se lee como lista vacía. Esa lista no
+        /// tiene quórum, así que el actor no aplica el anuncio.
+        #[serde(default)]
+        vivos: Vec<u32>,
     },
     /// Señal periódica de vida enviada al sucesor en el anillo.
     Heartbeat,
@@ -98,10 +111,12 @@ mod tests {
             ronda: 7,
             mejor_id: 3,
             mejor_seq: 42,
+            vivos: vec![1, 3, 4],
         };
         let coordinador = MensajeControl::Coordinador {
             ronda: 7,
             lider_id: 3,
+            vivos: vec![1, 3, 4],
         };
         assert_eq!(ida_y_vuelta(&eleccion), eleccion);
         assert_eq!(ida_y_vuelta(&coordinador), coordinador);
@@ -114,6 +129,29 @@ mod tests {
         assert_eq!(
             ida_y_vuelta(&MensajeControl::Heartbeat),
             MensajeControl::Heartbeat
+        );
+    }
+
+    #[test]
+    fn eleccion_y_coordinador_sin_vivos_se_leen_con_lista_vacia() {
+        let eleccion = r#"{"control":"Eleccion","ronda":1,"mejor_id":2,"mejor_seq":4}"#;
+        let coordinador = r#"{"control":"Coordinador","ronda":1,"lider_id":2}"#;
+        assert_eq!(
+            MensajeControl::desde_linea_ndjson(eleccion).unwrap(),
+            MensajeControl::Eleccion {
+                ronda: 1,
+                mejor_id: 2,
+                mejor_seq: 4,
+                vivos: Vec::new(),
+            }
+        );
+        assert_eq!(
+            MensajeControl::desde_linea_ndjson(coordinador).unwrap(),
+            MensajeControl::Coordinador {
+                ronda: 1,
+                lider_id: 2,
+                vivos: Vec::new(),
+            }
         );
     }
 
