@@ -296,7 +296,7 @@ servidor (y por qué en la presentación convivían referencias a *mutex* y *act
 | **Analytics y cartelera** | **Foto compartida con refresco perezoso *single-flight* + *scatter-gather*** | `CacheAnalytics` + `FotoEventos` (`RwLock` + `AtomicBool`) combinados con `PedirResumen` hacia líderes de otros shards. |
 | **Persistencia WAL y replicación** | **Actores con canales `mpsc` (*group commit* + workers por par)** | `EscritorWal` (actor dueño de los WAL con *group commit*) + `ReplicadorCluster` (1 worker TCP persistente con `sync_channel(64)` por réplica) + `GestorWal` con lecturas *lock-free*. |
 | **Plano de control del cluster** | **Modelo de actores** | `NodoControl` (hilo único dueño de `EstadoCluster` alimentado por canales `mpsc` de heartbeats y elección Chang-Roberts). |
-| **Red de clientes** | **I/O asíncrono con contrapresión acotada** | `ServidorTcpAsync` (`Tokio` + `Semaphore(1024)` antes de `accept()`) + `spawn_blocking` hacia `SesionCliente`. |
+| **Red de clientes** | **I/O asíncrono sin límite artificial de conexiones** | `ServidorTcpAsync` (`Tokio` con timeouts de `60 s` y tope de `64 KiB` por línea) + `spawn_blocking` hacia `SesionCliente`. |
 | **Prototipos comparados (no usados en producción)** | **Líneas base históricas y test diferencial** | `MotorMutex` y `MotorMpsc` se conservan únicamente para reproducir los benchmarks comparativos y la suite diferencial. |
 
 ---

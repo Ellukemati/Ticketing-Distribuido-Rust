@@ -56,9 +56,6 @@ pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
 /// Tamaño máximo, en bytes, de una línea NDJSON recibida por el nodo backend.
 pub const MAX_BYTES_LINEA_SOLICITUD: usize = 64 * 1024;
 
-/// Límite de conexiones TCP simultáneas atendidas por el servidor de clientes.
-pub const MAX_CONEXIONES_CLIENTES: usize = 1_024;
-
 /// Timeout máximo, en segundos, por lectura o escritura en una conexión de cliente.
 pub const TIMEOUT_IO_CLIENTE_SEGUNDOS: u64 = 60;
 
