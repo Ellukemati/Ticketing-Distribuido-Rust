@@ -11,9 +11,9 @@ para reflejar la arquitectura vigente).
 | Observación de la cátedra | Solución implementada | Evidencia / Archivos clave | Estado |
 | :--- | :--- | :--- | :--- |
 | **1. Analytics de lectura bloquean operaciones sobre el evento** | Eliminación de pedidos históricos (`reservas_activas`) + caché perezosa *single-flight* [`CacheAnalytics`](../src/concurrencia/cache_analytics.rs) (TTL `250 ms` configurable, sin hilos extra). | [`03_analytics/reporte.md`](experimentos/03_analytics/reporte.md), `src/concurrencia/cache_analytics.rs`, `src/concurrencia/foto_eventos.rs`, `src/red/sesion_cliente.rs` | Implementado y medido |
-| **2. Falta consenso completo con 5 o más nodos** | *(Pendiente de completar)* | *(Pendiente de completar)* | Pendiente |
-| **3. Todos los nodos tienen toda la data de todos los eventos** | *(Pendiente de completar)* | *(Pendiente de completar)* | Pendiente |
-| **4. Lock del evento durante cualquier operación** | **En memoria:** [`MotorDesacoplado`](../src/concurrencia/motor_desacoplado.rs) separa `Mutex<Evento>` (asientos) de [`RegistroTickets`](../src/concurrencia/registro_tickets.rs) **100 % *lock-free*** (molinetes). **En WAL:** desacople del lock durante I/O en `MotorConWal` *(pendiente)*. | [`02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md), `src/concurrencia/motor_desacoplado.rs`, `src/concurrencia/registro_tickets.rs`, `src/red/motor_recuperado.rs`, `src/bin/nodo_backend.rs` | Capa en memoria lista; capa WAL pendiente |
+| **2. Falta consenso completo con 5 o más nodos** | Separación persistido vs. comprometido (`commit_seq`, `AvanzarCommit`), no reutilización de `seq` (`OperacionIncierta`), *fencing* por `epoca` persistida y truncado de sufijo no comprometido (`Divergencia`), sin implementar Raft. | [`09_reentrega_persistencia_quorum_sharding.md`](diseno/09_reentrega_persistencia_quorum_sharding.md), `src/persistencia/wal_evento.rs`, `src/cluster/sincronizador_wal.rs`, `tests/test_reentrega_persistencia_cluster.rs` | Implementado y verificado |
+| **3. Todos los nodos tienen toda la data de todos los eventos** | Sharding determinístico por evento sobre el anillo ([`UbicacionShard`](../src/cluster/ubicacion_shard.rs)) con `factor_replicacion` configurable (`3` por defecto), carga parcial, replicación por grupo, `PedidoId` por evento y *scatter-gather* (`PedirResumen`). | [`09_reentrega_persistencia_quorum_sharding.md`](diseno/09_reentrega_persistencia_quorum_sharding.md), `src/cluster/ubicacion_shard.rs`, `src/cluster/replicador_cluster.rs`, `src/red/sesion_cliente.rs`, `src/bin/nodo_backend.rs` | Implementado (falta integrar vista `(ronda, vivos)` en `NodoControl`) |
+| **4. Lock del evento durante cualquier operación** | **En memoria:** [`MotorDesacoplado`](../src/concurrencia/motor_desacoplado.rs) separa `Mutex<Evento>` (asientos) de [`RegistroTickets`](../src/concurrencia/registro_tickets.rs) **100 % *lock-free*** (molinetes). **En WAL:** estados tentativos + actor [`EscritorWal`](../src/persistencia/escritor_wal.rs) con *group commit* + lecturas *lock-free* en [`GestorWal`](../src/persistencia/gestor_wal.rs); ningún lock cruza I/O de disco ni de red. | [`02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md), `src/concurrencia/motor_desacoplado.rs`, `src/dominio/motor_transaccional.rs`, `src/persistencia/escritor_wal.rs`, `src/persistencia/motor_con_wal.rs` | Implementado y verificado |
 | **Nota: Idempotencia y almacenamiento de pedidos históricos** | Se reemplazó `Evento.pedidos` por `reservas_activas`: al confirmar una venta el pedido se elimina de memoria (`contar_por_estado` pasa a $O(\text{activas})$). | [`04_reglas_dominio.md`](diseno/04_reglas_dominio.md), `src/dominio/evento.rs` | Implementado y medido |
 | **Nota: Claridad del modelo de concurrencia de eventos** | Mapa único y explícito por capa (eventos en RAM vs. actores del plano de control vs. red Tokio vs. prototipos de comparación). | Sección 6 de este documento, [`informe_final.md`](informe_final.md) y [`09_mapa_tecnico_del_sistema.md`](desarrollo/09_mapa_tecnico_del_sistema.md) | Documentado |
 
@@ -76,17 +76,102 @@ Detalle completo en [`docs/experimentos/03_analytics/reporte.md`](experimentos/0
 
 ---
 
-## 2. Consenso completo con 5 o más nodos
+## 2. Consistencia con 5 o más nodos (sin implementar Raft)
 
-Pendiente de completar con la implementación de consenso para clusters de 5 o más
-nodos, los archivos modificados y las pruebas de verificación.
+### Diagnóstico
+
+En el diseño anterior, con 5 nodos (quórum de 2 ACKs de réplicas), si solo una
+réplica contestaba ACK antes del timeout, el líder truncaba su WAL y reutilizaba
+el mismo `seq` en la siguiente operación. Como esa réplica ya había aplicado el
+registro viejo en RAM y disco, descartaba el nuevo `seq` por idempotencia basada
+únicamente en el número de secuencia y quedaba divergente de forma silenciosa y
+permanente. Además, la elección por `total_seq` favorecía justamente a esa réplica
+con registros no comprometidos.
+
+### Corrección implementada
+
+Siguiendo la indicación de la cátedra de resolver la falla de diseño sin
+implementar Raft completo (`RequestVote`, timeouts aleatorios ni elección por
+log), conservamos la elección Chang-Roberts en anillo e incorporamos cuatro
+garantías de *primary-backup* con quórum:
+
+1. **Persistir en disco no es aplicar en RAM (`commit_seq`):** cada `SyncWal`
+   transporta `commit_seq` y `AvanzarCommit` propaga avances cuando no hay
+   tráfico nuevo. Las réplicas escriben en disco y responden `Ack`, pero solo
+   aplican en RAM los registros con `seq <= commit_seq`. En el catch-up,
+   `RegistrosSync` también incluye `commits` para aplicar registros que la réplica
+   ya tenía persistidos.
+2. **Nunca revocar ni reutilizar `seq`:** si no se alcanza quórum dentro del
+   timeout, el líder no trunca su WAL ni reutiliza ese número de secuencia;
+   responde `ErrorReserva::OperacionIncierta` y el registro queda pendiente hasta
+   comprometerse o resolverse ante un cambio de líder.
+3. ***Fencing* por época e idempotencia por `(seq, epoca)`:** cada
+   `RegistroWalEvento` lleva `epoca` (la ronda de vista del cluster). Cada evento
+   persiste `epoca_maxima` en `epoca_evento_{id}.meta` y rechaza mensajes de
+   épocas obsoletas (`ErrorPersistencia::EpocaObsoleta`). En el sufijo no
+   comprometido (`seq > commit_seq`), si llega el mismo `seq` con una época mayor,
+   la réplica trunca ese sufijo (que nunca tocó RAM) y adopta el registro nuevo.
+4. **Reincorporación con `Divergencia` y desacople de `total_seq`:** `PedirSync`
+   envía `(ultimo_seq, epoca_ultimo)` por evento. Si el líder tiene una época
+   estrictamente mayor sobre un sufijo divergente, responde
+   `RespuestaControl::Divergencia { evento_id, commit_seq }`; la réplica trunca
+   hasta `commit_seq` y reconstruye en RAM solo ese evento. Al asumir un nuevo
+   líder dentro de la barrera `promoviendo`, sincroniza con las réplicas vivas y
+   ejecuta `comprometer_pendientes_locales`. `nodo_backend` dejó de pasar
+   `total_seq` a `NodoControl`.
+
+Verificado en `tests/test_reentrega_persistencia_cluster.rs` (escenario de 5 nodos
+con 1 solo ACK, rechazo por época obsoleta y truncado de sufijo en líder depuesto).
 
 ---
 
-## 3. Particionamiento de eventos entre nodos
+## 3. Particionamiento de eventos entre nodos (sharding)
 
-Pendiente de completar con el esquema de distribución de eventos entre nodos, el
-enrutamiento de peticiones, los archivos modificados y las pruebas.
+### Cómo funciona el flujo y la replicación parcial
+
+En lugar de que todos los nodos carguen y repliquen el 100 % de la cartelera, los
+eventos se particionan de forma determinística con factor de replicación
+configurable (`[cluster] factor_replicacion` o `--factor-replicacion`, **`3` por
+defecto**, con $R_{\text{efectivo}} = \min(R, N)$ para mantener compatibilidad
+con clusters de 1 y 2 nodos):
+
+```mermaid
+flowchart LR
+    C["Clientes / Analytics"] -->|"Compra evento E"| N["Nodo cualquiera"]
+    N -->|"Si no es líder de E:\nNoSoyLider { evento_id, dir }"| L["Líder del shard de E\n(1ª réplica viva del grupo)"]
+    L -->|"SyncWal (quórum R/2 + 1)"| R1["Réplica 1 de E"]
+    L -->|"SyncWal (quórum R/2 + 1)"| R2["Réplica 2 de E"]
+    N -.->|"PedirResumen (scatter-gather)\npara ListarEventos / Analytics"| L
+```
+
+- **Asignación determinística ([`UbicacionShard`](../src/cluster/ubicacion_shard.rs)):**
+  ordenando los nodos del anillo por `id`, las réplicas de un evento `e` son los
+  $R_{\text{efectivo}}$ nodos consecutivos empezando en `e mod N`. Por ejemplo, en
+  un cluster de 5 nodos con `R = 3`, cada nodo almacena en memoria y en disco solo
+  **3/5 de los eventos**. El **líder del shard** de `e` es la primera réplica del
+  grupo presente en la vista de nodos vivos.
+- **Carga parcial y replicación por grupo:** `nodo_backend` abre y persiste
+  únicamente los eventos donde el nodo es réplica. `ReplicadorCluster::con_sharding`
+  envía `SyncWal` solo a las réplicas del grupo del evento exigiendo quórum
+  $R_{\text{efectivo}} / 2 + 1$, y `PedirSync` filtra por los eventos locales del
+  nodo.
+- **`PedidoId` por evento y enrutamiento:** cada `Evento` mantiene su propio
+  contador `ultimo_pedido` (reconstruido desde su WAL), evitando colisiones de
+  `TX-{evento}-P{pedido}` cuando conviven múltiples líderes de shard. Si un nodo
+  recibe una escritura de un evento ajeno, responde
+  `RespuestaServidor::NoSoyLider { lider, direccion, evento_id }`, que los
+  clientes siguen automáticamente.
+- **Listado de cartelera y analytics (*scatter-gather*):** `SesionCliente`
+  combina los resúmenes locales (desde `CacheAnalytics`) con `PedirResumen`
+  enviado a los líderes remotos con timeout acotado, marcando `[no disponible]` si
+  el líder de algún shard no responde.
+
+> **Estado de integración del plano de control:** toda la capa de sharding,
+> replicación por grupo, redirección y *scatter-gather* está implementada y
+> verificada en `tests/test_reentrega_persistencia_cluster.rs`; resta conectar la
+> propagación de la vista dinámica `(ronda, vivos)` en `Eleccion`/`Coordinador`
+> dentro de `NodoControl` (detallado en
+> [`docs/desarrollo/10_guia_integracion_reentrega_equipo.md`](desarrollo/10_guia_integracion_reentrega_equipo.md)).
 
 ---
 
@@ -136,12 +221,37 @@ starvation* de `pthread_rwlock` en Linux.
 
 Detalle completo en [`docs/experimentos/02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md).
 
-### 4.2 Capa de persistencia (`MotorConWal`)
+### 4.2 Capa de persistencia (`MotorConWal` sin locks durante I/O)
 
-Pendiente de completar: desacople del `Mutex` por evento en `MotorConWal`
-(`src/persistencia/`) durante la escritura en disco (`sync_data()`) y la
-replicación TCP de quórum. El motor en memoria (`MotorDesacoplado`) ya desacopló
-los molinetes y queda preparado para esa integración.
+En la versión anterior, `MotorConWal` retenía un `Mutex` por evento mientras
+escribía en disco (`sync_data`) y esperaba los ACKs de red, y `GestorWal` retenía
+`Mutex<WalEvento>` bloqueando lecturas de catch-up.
+
+Se rediseñó la capa de persistencia con **estados tentativos + actor escritor con
+*group commit***:
+
+1. **Estados tentativos en memoria ([`MotorTransaccional`](../src/dominio/motor_transaccional.rs)):**
+   `EstadoAsiento` incorpora `PendienteReserva`, `Confirmando` y `Liberando`, y
+   `RegistroTickets` incorpora `ESTADO_VALIDANDO` mediante CAS atómico. Mientras
+   un recurso está en estado tentativo, ninguna otra operación puede tocarlo; así
+   dos operaciones concurrentes sobre el mismo evento jamás comparten recursos y
+   **conmutan** en el WAL.
+2. **Actor [`EscritorWal`](../src/persistencia/escritor_wal.rs) con *group commit*:**
+   único dueño de los archivos `WalEvento` (se eliminó `Mutex<WalEvento>`). Drena
+   hasta 64 escrituras pendientes por pasada, mueve los payloads sin clonar y
+   ejecuta un único `write_all` + `sync_data` por evento. Las lecturas de
+   [`GestorWal`](../src/persistencia/gestor_wal.rs) operan en streaming
+   *lock-free* sin esperar al `fsync`.
+3. **Pipeline `preparar → WAL → replicar → completar` ([`MotorConWal`](../src/persistencia/motor_con_wal.rs) + [`AplicadorCommits`](../src/persistencia/aplicador_commits.rs)):**
+   `preparar` toma un lock corto (o CAS en molinetes) y lo suelta antes del WAL y
+   de la replicación TCP. Al alcanzarse quórum, `completar` aplica la transición
+   final de forma infalible (eliminando el riesgo de divergencia WAL/RAM).
+
+Verificado con un test de disco lento simulado en
+`tests/test_reentrega_persistencia_cluster.rs` que comprueba que lecturas en RAM y
+lecturas del WAL completan en milisegundos mientras una escritura espera un
+`fsync` artificialmente demorado. Detalle de diseño en
+[`docs/diseno/09_reentrega_persistencia_quorum_sharding.md`](diseno/09_reentrega_persistencia_quorum_sharding.md).
 
 ---
 
@@ -168,7 +278,10 @@ Cambio aplicado en [`src/dominio/evento.rs`](../src/dominio/evento.rs) y
   asientos `Vendido`.
 - La idempotencia frente a reintentos de cobro y *failover* sigue resuelta donde
   corresponde: en el `transaccion_id` determinista (`TX-{evento}-P{pedido}`)
-  junto al caché de idempotencia y modo `solo_consulta` de `mock_pagos`.
+  junto al caché de idempotencia y modo `solo_consulta` de `mock_pagos`, mientras
+  que el historial de compras confirmadas vive en el WAL
+  ([`EstadoCompraWal`](../src/persistencia/estado_compra_wal.rs), usado por
+  `ResolutorHuerfanas::resolver_con_wal`) y ya no ocupa memoria en `Evento`.
 
 ---
 
@@ -180,7 +293,8 @@ servidor (y por qué en la presentación convivían referencias a *mutex* y *act
 | Capa del sistema | Modelo de concurrencia | Componentes concretos |
 | :--- | :--- | :--- |
 | **Inventario y molinetes en RAM** | **Memoria compartida desacoplada + atómicos *lock-free*** | `MotorDesacoplado`: `Mutex<Evento>` por evento (asientos y `reservas_activas`) + `RegistroTickets` *lock-free* (molinetes). |
-| **Analytics y cartelera** | **Foto compartida con refresco perezoso *single-flight*** | `CacheAnalytics` + `FotoEventos`: `RwLock<Option<FotoEventos>>` + `AtomicBool`, sin hilos extra. |
+| **Analytics y cartelera** | **Foto compartida con refresco perezoso *single-flight* + *scatter-gather*** | `CacheAnalytics` + `FotoEventos` (`RwLock` + `AtomicBool`) combinados con `PedirResumen` hacia líderes de otros shards. |
+| **Persistencia WAL y replicación** | **Actores con canales `mpsc` (*group commit* + workers por par)** | `EscritorWal` (actor dueño de los WAL con *group commit*) + `ReplicadorCluster` (1 worker TCP persistente con `sync_channel(64)` por réplica) + `GestorWal` con lecturas *lock-free*. |
 | **Plano de control del cluster** | **Modelo de actores** | `NodoControl` (hilo único dueño de `EstadoCluster` alimentado por canales `mpsc` de heartbeats y elección Chang-Roberts). |
 | **Red de clientes** | **I/O asíncrono con contrapresión acotada** | `ServidorTcpAsync` (`Tokio` + `Semaphore(1024)` antes de `accept()`) + `spawn_blocking` hacia `SesionCliente`. |
 | **Prototipos comparados (no usados en producción)** | **Líneas base históricas y test diferencial** | `MotorMutex` y `MotorMpsc` se conservan únicamente para reproducir los benchmarks comparativos y la suite diferencial. |
@@ -195,6 +309,7 @@ python3 scripts/auditar_reglas.py
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo test --test test_reentrega_persistencia_cluster
 cargo doc --no-deps
 
 # Demo automática completa con analytics en vivo (16 verificaciones)
