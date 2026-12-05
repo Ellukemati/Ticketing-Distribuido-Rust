@@ -3,10 +3,10 @@
 use crate::cluster::nodo_par::NodoPar;
 use crate::constantes::{
     CACHE_ANALYTICS_MS_DEFAULT, DIR_DATOS_DEFAULT, EVENTO_DEFAULT_ASIENTOS_POR_FILA,
-    EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID, EVENTO_DEFAULT_NOMBRE, HOST_LOCAL_LOOPBACK,
-    PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT, PUERTO_NODO_BACKEND_DEFAULT,
-    RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT, TIMEOUT_MAIL_MS_DEFAULT,
-    TTL_RESERVA_SEGUNDOS_DEFAULT,
+    EVENTO_DEFAULT_FILAS, EVENTO_DEFAULT_ID, EVENTO_DEFAULT_NOMBRE, FACTOR_REPLICACION_DEFAULT,
+    HOST_LOCAL_LOOPBACK, PUERTO_MOCK_MAIL_DEFAULT, PUERTO_MOCK_PAGOS_DEFAULT,
+    PUERTO_NODO_BACKEND_DEFAULT, RUTA_CONFIGURACION_DEFAULT, TIMEOUT_COBRO_MS_DEFAULT,
+    TIMEOUT_MAIL_MS_DEFAULT, TTL_RESERVA_SEGUNDOS_DEFAULT,
 };
 use crate::dominio::Evento;
 use ini::Ini;
@@ -25,6 +25,8 @@ pub struct ConfigRed {
     pub cache_analytics_ms: u64,
     /// Nodos configurados para formar parte del cluster, incluido el nodo local.
     pub nodos_cluster: Vec<NodoPar>,
+    /// Factor de replicación por evento en modo sharding (`R`, efectivo = `min(R, N)`).
+    pub factor_replicacion: usize,
     /// Eventos de la cartelera que el nodo ofrece al arrancar.
     pub eventos: Vec<Evento>,
     /// Si es `false`, las compras no se cobran: se confirman en el acto.
@@ -59,6 +61,7 @@ impl Default for ConfigRed {
             ttl_reserva_segundos: TTL_RESERVA_SEGUNDOS_DEFAULT,
             cache_analytics_ms: CACHE_ANALYTICS_MS_DEFAULT,
             nodos_cluster: Vec::new(),
+            factor_replicacion: FACTOR_REPLICACION_DEFAULT,
             eventos: vec![Self::evento_default()],
             cobrar: true,
             direccion_pagos: format!("{HOST_LOCAL_LOOPBACK}:{PUERTO_MOCK_PAGOS_DEFAULT}"),
@@ -151,6 +154,22 @@ impl ConfigRed {
         }
 
         config.nodos_cluster = Self::leer_nodos_cluster(&ini, ruta)?;
+        if let Some(cluster) = ini.section(Some("cluster")) {
+            if let Some(valor) = cluster.get("factor_replicacion") {
+                config.factor_replicacion = valor.parse().map_err(|error| {
+                    format!(
+                        "factor_replicacion inválido en [cluster] de '{}': {error}",
+                        ruta.display()
+                    )
+                })?;
+                if config.factor_replicacion == 0 {
+                    return Err(format!(
+                        "factor_replicacion debe ser al menos 1 en '{}'",
+                        ruta.display()
+                    ));
+                }
+            }
+        }
         if !config.nodos_cluster.is_empty() {
             let nodo_local = config
                 .nodos_cluster
@@ -497,6 +516,18 @@ impl ConfigRed {
                     self.trazar_peticiones = true;
                     self.trazar_todo = true;
                     indice += 1;
+                }
+                "--factor-replicacion" => {
+                    let r: usize = Self::valor_argumento(args, indice, "--factor-replicacion")?
+                        .parse()
+                        .map_err(|error| {
+                            format!("Valor inválido para --factor-replicacion: {error}")
+                        })?;
+                    if r == 0 {
+                        return Err(String::from("--factor-replicacion debe ser al menos 1"));
+                    }
+                    self.factor_replicacion = r;
+                    indice += 2;
                 }
                 argumento if argumento.starts_with("--") => {
                     return Err(format!("Argumento desconocido: {argumento}"));

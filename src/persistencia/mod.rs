@@ -1,18 +1,19 @@
 //! Motor de persistencia en disco (Sharded WAL), recuperación tras caídas y procesos batch.
 //!
-//! Implementa los entregables del **Integrante B** definidos en
-//! `docs/diseno/03_plan_trabajo_distribuido_en_pasos.md`:
-//! - **Sharded WAL** ([`GestorWal`] / [`WalEvento`]): archivos append-only
-//!   `data/wal_evento_{id}.jsonl` en NDJSON con sincronización en disco (`sync_data`).
+//! Implementa los entregables de persistencia, consistencia y batch:
+//! - **Sharded WAL sin locks durante I/O** ([`EscritorWal`], [`GestorWal`], [`WalEvento`],
+//!   [`SeguidorCommit`], [`AplicadorCommits`]): actor escritor con *group commit*, lecturas
+//!   *lock-free* en streaming y fencing por época.
 //! - **Crash Recovery y Failover** ([`ReconstructorWal`], [`EstadoRecuperado`],
-//!   [`OperacionHuerfana`]): reconstruye [`EstadoEvento`](crate::concurrencia::EstadoEvento)
-//!   tolerando colas truncadas y detecta reservas en vuelo pendientes de verificación contra pagos.
-//! - **Decorador de Motor** ([`MotorConWal`]): envuelve cualquier
-//!   [`MotorReserva`](crate::dominio::MotorReserva) con persistencia Write-Ahead.
+//!   [`OperacionHuerfana`], [`EstadoCompraWal`], [`ResolutorHuerfanas`]).
+//! - **Decorador Transaccional** ([`MotorConWal`]): pipeline *preparar → encolar → esperar → completar*.
 //! - **Batch Impositivo** ([`LoggerBatch`], [`ProcesadorBatch`], [`ReporteDiario`],
 //!   [`ReporteMensual`]): logs estructurados y reportes concurrentes MapReduce.
 
+pub mod aplicador_commits;
 pub mod error_persistencia;
+pub mod escritor_wal;
+pub mod estado_compra_wal;
 pub mod estado_recuperado;
 pub mod fecha_utc;
 pub mod gestor_wal;
@@ -32,10 +33,15 @@ pub mod resolutor_huerfanas;
 pub mod resumen_estado_pago;
 pub mod resumen_evento_diario;
 pub mod resumen_failover;
+pub mod seguidor_commit;
+pub mod solicitud_escritura;
 pub mod tipo_operacion_wal;
 pub mod wal_evento;
 
+pub use aplicador_commits::AplicadorCommits;
 pub use error_persistencia::ErrorPersistencia;
+pub use escritor_wal::EscritorWal;
+pub use estado_compra_wal::EstadoCompraWal;
 pub use estado_recuperado::EstadoRecuperado;
 pub use fecha_utc::FechaUtc;
 pub use gestor_wal::GestorWal;
@@ -55,5 +61,7 @@ pub use resolutor_huerfanas::ResolutorHuerfanas;
 pub use resumen_estado_pago::ResumenEstadoPago;
 pub use resumen_evento_diario::ResumenEventoDiario;
 pub use resumen_failover::ResumenFailover;
+pub use seguidor_commit::SeguidorCommit;
+pub use solicitud_escritura::SolicitudEscritura;
 pub use tipo_operacion_wal::TipoOperacionWal;
 pub use wal_evento::WalEvento;

@@ -5,21 +5,19 @@ use serde::{Deserialize, Serialize};
 
 /// Mensaje que un nodo envía a otro por el puerto de control, discriminado por `control`.
 ///
-/// Circulan mensajes del plano de control (elección Chang-Roberts por `(mejor_seq, mejor_id)`,
-/// anuncio del líder y heartbeat) y de replicación/sincronización del WAL (`SyncWal`, `PedirSync`).
-/// Las peticiones de los clientes viajan por el puerto de clientes, no por este canal.
+/// Circulan mensajes del plano de control (`Eleccion`, `Coordinador`, `Heartbeat`), de
+/// replicación/consistencia del WAL (`SyncWal`, `AvanzarCommit`, `PedirSync`) y de agregación
+/// de resúmenes entre shards (`PedirResumen`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "control")]
 pub enum MensajeControl {
     /// Token de elección Chang-Roberts que circula por el anillo.
-    ///
-    /// Compara primero `mejor_seq` (frescura del WAL) y usa `mejor_id` como desempate.
     Eleccion {
         /// Ronda de elección a la que pertenece el token.
         ronda: u64,
         /// Identificador del mejor candidato visto hasta el momento en esta ronda.
         mejor_id: u32,
-        /// Suma de secuencias WAL (`total_seq`) del mejor candidato visto en esta ronda.
+        /// Suma de secuencias WAL (conservado por compatibilidad con el anillo existente).
         #[serde(default)]
         mejor_seq: u64,
     },
@@ -32,15 +30,40 @@ pub enum MensajeControl {
     },
     /// Señal periódica de vida enviada al sucesor en el anillo.
     Heartbeat,
-    /// Replicación de un registro del WAL desde el Líder hacia los Followers.
+    /// Replicación de un registro del WAL desde el líder hacia las réplicas del grupo.
     SyncWal {
-        /// Registro WAL a persistir en disco y aplicar en RAM.
+        /// Registro WAL a persistir en disco (con `epoca` para fencing y ).
         registro: RegistroWalEvento,
+        /// Último `seq` comprometido por el líder: el follower solo aplica en RAM hasta aquí.
+        #[serde(default)]
+        commit_seq: u64,
     },
-    /// Solicitud de catch-up enviada por un Follower (al arrancar o cambiar de Líder).
+    /// Anuncio de avance de `commit_seq` para que las réplicas apliquen registros ya persistidos.
+    AvanzarCommit {
+        /// Evento cuyo `commit_seq` avanzó.
+        evento_id: u32,
+        /// Época del líder emisor.
+        epoca: u64,
+        /// Nuevo `commit_seq` comprometido.
+        commit_seq: u64,
+    },
+    /// Solicitud de catch-up enviada por una réplica (al arrancar, ante gap o al reincorporarse).
     PedirSync {
-        /// Progreso actual del Follower como pares `(evento_id, ultimo_seq)`.
+        /// Progreso actual de la réplica como pares `(evento_id, ultimo_seq)`.
         progreso: Vec<(u32, u64)>,
+        /// Época del último registro por evento `(evento_id, epoca_ultimo)` para detectar divergencia.
+        #[serde(default)]
+        epocas: Vec<(u32, u64)>,
+        /// Subconjunto opcional de `evento_id` que posee este nodo.
+        #[serde(default)]
+        eventos_filtro: Option<Vec<u32>>,
+    },
+    /// Consulta de resúmenes de eventos remotos para *scatter-gather* en `ListarEventos` / `Analytics`.
+    PedirResumen {
+        /// Identificadores de eventos cuyo resumen se solicita a este líder.
+        eventos: Vec<u32>,
+        /// Timestamp Unix en milisegundos para evaluar vencimientos.
+        ahora: u64,
     },
 }
 
@@ -98,5 +121,20 @@ mod tests {
     fn linea_sin_etiqueta_control_es_rechazada() {
         let linea = "{\"tipo\":\"SugerirAsientos\",\"evento_id\":1,\"cantidad\":3}";
         assert!(MensajeControl::desde_linea_ndjson(linea).is_err());
+    }
+
+    #[test]
+    fn avanzar_commit_y_pedir_resumen_conservan_campos() {
+        let commit = MensajeControl::AvanzarCommit {
+            evento_id: 2,
+            epoca: 5,
+            commit_seq: 19,
+        };
+        let resumen = MensajeControl::PedirResumen {
+            eventos: vec![1, 3],
+            ahora: 99_000,
+        };
+        assert_eq!(ida_y_vuelta(&commit), commit);
+        assert_eq!(ida_y_vuelta(&resumen), resumen);
     }
 }

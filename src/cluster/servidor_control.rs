@@ -126,8 +126,11 @@ fn atender_conexion(
 
         let respuesta = match mensaje {
             MensajeControl::Heartbeat => RespuestaControl::Ack,
-            MensajeControl::SyncWal { registro } => match aplicador_wal {
-                Some(aplicador) => match aplicador.aplicar_sync(&registro) {
+            MensajeControl::SyncWal {
+                registro,
+                commit_seq,
+            } => match aplicador_wal {
+                Some(aplicador) => match aplicador.aplicar_sync_con_commit(&registro, commit_seq) {
                     Ok(()) => RespuestaControl::Ack,
                     Err(mensaje) => RespuestaControl::Error { mensaje },
                 },
@@ -135,16 +138,57 @@ fn atender_conexion(
                     mensaje: String::from("Nodo sin aplicador WAL configurado"),
                 },
             },
-            MensajeControl::PedirSync { progreso } => match aplicador_wal {
+            MensajeControl::AvanzarCommit {
+                evento_id,
+                epoca,
+                commit_seq,
+            } => match aplicador_wal {
+                Some(aplicador) => match aplicador.avanzar_commit(evento_id, epoca, commit_seq) {
+                    Ok(()) => RespuestaControl::Ack,
+                    Err(mensaje) => RespuestaControl::Error { mensaje },
+                },
+                None => RespuestaControl::Error {
+                    mensaje: String::from("Nodo sin aplicador WAL configurado"),
+                },
+            },
+            MensajeControl::PedirSync {
+                progreso,
+                epocas,
+                eventos_filtro,
+            } => match aplicador_wal {
                 Some(aplicador) => {
                     let mapa: std::collections::HashMap<u32, u64> = progreso.into_iter().collect();
-                    match aplicador.registros_faltantes(&mapa) {
-                        Ok(registros) => RespuestaControl::RegistrosSync { registros },
+                    let mapa_epocas: std::collections::HashMap<u32, u64> =
+                        epocas.into_iter().collect();
+                    match aplicador.detectar_divergencia(&mapa, &mapa_epocas) {
+                        Ok(Some((evento_id, commit_seq))) => RespuestaControl::Divergencia {
+                            evento_id,
+                            commit_seq,
+                        },
+                        Ok(None) => match aplicador
+                            .registros_faltantes_filtrados(&mapa, eventos_filtro.as_deref())
+                        {
+                            Ok(registros) => RespuestaControl::RegistrosSync {
+                                registros,
+                                commits: aplicador.commits_locales(),
+                            },
+                            Err(mensaje) => RespuestaControl::Error { mensaje },
+                        },
                         Err(mensaje) => RespuestaControl::Error { mensaje },
                     }
                 }
                 None => RespuestaControl::RegistrosSync {
                     registros: Vec::new(),
+                    commits: Vec::new(),
+                },
+            },
+            MensajeControl::PedirResumen { eventos, ahora } => match aplicador_wal {
+                Some(aplicador) => match aplicador.resumenes_eventos(&eventos, ahora) {
+                    Ok(resumenes) => RespuestaControl::ResumenesEventos { resumenes },
+                    Err(mensaje) => RespuestaControl::Error { mensaje },
+                },
+                None => RespuestaControl::ResumenesEventos {
+                    resumenes: Vec::new(),
                 },
             },
             mensaje => {

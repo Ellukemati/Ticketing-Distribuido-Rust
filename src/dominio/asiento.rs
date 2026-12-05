@@ -37,11 +37,16 @@ impl Asiento {
     /// Retorna `true` si el asiento puede sugerirse o reservarse en el instante `ahora`.
     ///
     /// Un asiento `Reservado` cuya reserva ya venció (`vence <= ahora`) cuenta como libre.
+    /// Los asientos en estado tentativo (`PendienteReserva`, `Confirmando`, `Liberando`) o
+    /// `Vendido` nunca cuentan como libres.
     pub fn esta_libre(&self, ahora: u64) -> bool {
         match self.estado {
             EstadoAsiento::Libre => true,
             EstadoAsiento::Reservado { vence, .. } => vence <= ahora,
-            EstadoAsiento::Vendido { .. } => false,
+            EstadoAsiento::PendienteReserva { .. }
+            | EstadoAsiento::Confirmando { .. }
+            | EstadoAsiento::Liberando { .. }
+            | EstadoAsiento::Vendido { .. } => false,
         }
     }
 }

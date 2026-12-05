@@ -38,6 +38,13 @@ pub enum ErrorPersistencia {
     Recuperacion(String),
     /// Parámetro o argumento de entrada inválido (por ejemplo en el proceso batch).
     ArgumentoInvalido(String),
+    /// Registro o mensaje recibido de un líder con época inferior a la máxima vista.
+    EpocaObsoleta {
+        /// Época máxima ya persistida localmente.
+        actual: u64,
+        /// Época recibida en el mensaje rechazado.
+        recibida: u64,
+    },
 }
 
 impl fmt::Display for ErrorPersistencia {
@@ -63,6 +70,10 @@ impl fmt::Display for ErrorPersistencia {
                 write!(f, "Error al reconstruir estado desde WAL: {detalle}")
             }
             Self::ArgumentoInvalido(detalle) => write!(f, "Argumento inválido: {detalle}"),
+            Self::EpocaObsoleta { actual, recibida } => write!(
+                f,
+                "Época obsoleta rechazada por fencing: recibida {recibida} < actual {actual}"
+            ),
         }
     }
 }

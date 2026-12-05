@@ -81,7 +81,7 @@ pub trait MotorReserva: Send + Sync {
     /// Libera la reserva activa del `pedido`, por ejemplo si el pago fue rechazado.
     ///
     /// Si el pedido no tiene una reserva activa (ya fue liberado, ya se confirmó o nunca
-    /// existió), no modifica asientos vendidos y devuelve `Ok(())`.
+    /// existió), no modifica asientos vendidos y devuelve `Ok()`.
     fn liberar_reserva(&self, evento_id: u32, pedido: PedidoId) -> Result<(), ErrorReserva>;
 
     /// Consulta sin mutar si un ticket existe y aún no fue utilizado en `evento_id`.

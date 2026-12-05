@@ -201,7 +201,9 @@ impl NodoControl {
             EventoControl::Mensaje(
                 MensajeControl::Heartbeat
                 | MensajeControl::SyncWal { .. }
-                | MensajeControl::PedirSync { .. },
+                | MensajeControl::AvanzarCommit { .. }
+                | MensajeControl::PedirSync { .. }
+                | MensajeControl::PedirResumen { .. },
             )
             | EventoControl::Detener => {}
         }
@@ -337,7 +339,7 @@ impl NodoControl {
         }
 
         // Notificamos el cambio de líder ANTES de publicar `RolNodo::Lider` en `publicado` para
-        // que la barrera de promoción esté activa antes de que ningún hilo observe `es_lider()`.
+        // que la barrera de promoción esté activa antes de que ningún hilo observe `es_lider`.
         if self.estado.lider != anterior.lider {
             let lider = self
                 .estado

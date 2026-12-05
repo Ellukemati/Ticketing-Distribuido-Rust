@@ -8,7 +8,7 @@ use std::thread;
 use std::time::Duration;
 use tp_besteffort::cluster::{
     AplicadorWal, EstadoCluster, MonitorHeartbeat, NodoControl, ReplicadorCluster, RolNodo,
-    ServidorControl, SincronizadorWal,
+    ServidorControl, SincronizadorWal, UbicacionShard,
 };
 use tp_besteffort::compra::{
     ConfiguracionColaMail, GestorPagosTcp, NotificadorMailEnCola, NotificadorMailTcp,
@@ -61,7 +61,23 @@ type SesionInicial = (SesionCliente, Option<Arc<MotorConWal>>, String);
 /// `{dir_datos}/nodo_{id}/` y cada operación se escribe en disco (y se replica con quórum de
 /// mayoría si hay cluster) antes de confirmarse. Con `--sin-wal` el estado vive solo en memoria.
 fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
-    let eventos = config.eventos.clone();
+    let ubicacion = if config.nodos_cluster.is_empty() {
+        None
+    } else {
+        Some(UbicacionShard::desde_pares(
+            &config.nodos_cluster,
+            config.factor_replicacion,
+        ))
+    };
+    let eventos: Vec<_> = match &ubicacion {
+        Some(ub) => config
+            .eventos
+            .iter()
+            .filter(|ev| ub.es_replica(ev.id(), config.id_nodo))
+            .cloned()
+            .collect(),
+        None => config.eventos.clone(),
+    };
     let ttl_ms = config.ttl_reserva_segundos.saturating_mul(1_000);
     if !config.usar_wal {
         let motor: Arc<dyn MotorReserva> =
@@ -73,14 +89,19 @@ fn crear_motor(config: &ConfigRed) -> Result<MotorInicial, String> {
         .map_err(|error| format!("No se pudo abrir el WAL en '{}': {error}", config.dir_datos))?;
     let directorio = wal.directorio().display().to_string();
 
-    let (replicador, desc_quorum): (Option<Arc<dyn ReplicadorWal>>, String) =
-        if config.nodos_cluster.is_empty() {
-            (None, String::new())
-        } else {
-            let rep = ReplicadorCluster::desde_nodos(config.id_nodo, &config.nodos_cluster);
+    let (replicador, desc_quorum): (Option<Arc<dyn ReplicadorWal>>, String) = match &ubicacion {
+        None => (None, String::new()),
+        Some(ub) => {
+            let rep = ReplicadorCluster::desde_nodos(config.id_nodo, &config.nodos_cluster)
+                .con_sharding(ub.clone());
             let acks = rep.acks_requeridos();
-            (Some(Arc::new(rep)), format!(", quórum {acks} ACK(s)"))
-        };
+            let r_ef = ub.r_efectivo();
+            (
+                Some(Arc::new(rep)),
+                format!(", sharding R={r_ef}, quórum {acks} ACK(s)"),
+            )
+        }
+    };
 
     let recuperado =
         MotorRecuperado::desde_wal_con_opciones(Arc::new(wal), eventos, replicador, ttl_ms)?;
@@ -110,10 +131,13 @@ fn crear_sesion(config: &ConfigRed) -> Result<SesionInicial, String> {
         .iter()
         .map(|evento| (evento.id(), evento.precio_asiento()))
         .collect();
-    let sesion = SesionCliente::nuevo(motor)
+    let mut sesion = SesionCliente::nuevo(motor)
         .con_cache_analytics(Duration::from_millis(config.cache_analytics_ms))
         .con_precios_eventos(precios_eventos)
         .con_ultimo_pedido(ultimo_pedido);
+    if let Some(ref mw) = motor_wal {
+        sesion = sesion.con_motor_wal(Arc::clone(mw));
+    }
     let cache_analytics = if config.cache_analytics_ms == 0 {
         String::from("sin caché analytics")
     } else {
@@ -248,14 +272,23 @@ fn iniciar_cluster(
     let dir_pagos_failover = config.direccion_pagos.clone();
     let timeout_cobro_failover = Duration::from_millis(config.timeout_cobro_ms);
 
+    let ubicacion = UbicacionShard::desde_pares(&config.nodos_cluster, config.factor_replicacion);
+    let ids_catalogo: Vec<u32> = config.eventos.iter().map(|ev| ev.id()).collect();
+    let eventos_locales = ubicacion.eventos_del_nodo(id_propio, &ids_catalogo);
+
     let mut servidor_control = ServidorControl::nuevo(&direccion_control, eventos.clone())?;
     if let Some(motor_wal) = motor_wal {
-        let wal_seq = Arc::clone(motor_wal.wal());
         let motor_gap = Arc::clone(&motor_wal);
         let motor_failover = Arc::clone(&motor_wal);
+        let motor_epoca = Arc::clone(&motor_wal);
+        let eventos_locales_gap = eventos_locales.clone();
+        let eventos_locales_control = eventos_locales.clone();
+        let eventos_locales_sync = eventos_locales.clone();
+        let eventos_locales_failover = eventos_locales.clone();
         let contador_gap = sesion.contador_pedidos();
         let contador_sync = sesion.contador_pedidos();
         let publicado_gap = Arc::clone(&publicado);
+        let publicado_obs = Arc::clone(&publicado);
         let sincronizando_gap = Arc::new(AtomicBool::new(false));
         let disparador_gap: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if sincronizando_gap
@@ -282,7 +315,8 @@ fn iniciar_cluster(
             };
             let direccion_lider = par_lider.direccion_cluster();
             let aplicador_gap =
-                AplicadorWalNodo::nuevo(Arc::clone(&motor_gap), Arc::clone(&contador_gap));
+                AplicadorWalNodo::nuevo(Arc::clone(&motor_gap), Arc::clone(&contador_gap))
+                    .con_eventos_locales(eventos_locales_gap.clone());
             let flag_fin = Arc::clone(&sincronizando_gap);
             thread::spawn(move || {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -311,95 +345,110 @@ fn iniciar_cluster(
 
         let aplicador_control: Arc<dyn AplicadorWal> = Arc::new(
             AplicadorWalNodo::nuevo(Arc::clone(&motor_wal), sesion.contador_pedidos())
+                .con_eventos_locales(eventos_locales_control)
                 .con_disparador_gap(disparador_gap),
         );
         // Aplicador sin disparador_gap para las rutinas de `SincronizadorWal` (evita recursión).
-        let aplicador_sync: Arc<dyn AplicadorWal> =
-            Arc::new(AplicadorWalNodo::nuevo(motor_wal, contador_sync));
+        let aplicador_sync: Arc<dyn AplicadorWal> = Arc::new(
+            AplicadorWalNodo::nuevo(motor_wal, contador_sync)
+                .con_eventos_locales(eventos_locales_sync),
+        );
         let promoviendo_obs = Arc::clone(&promoviendo);
         servidor_control = servidor_control.con_aplicador_wal(aplicador_control);
-        nodo = nodo
-            .con_proveedor_seq(Arc::new(move || wal_seq.total_seq()))
-            .con_observador_lider(move |lider_id, rol| {
-                let aplicador_clon = Arc::clone(&aplicador_sync);
-                let timeout = Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT);
-                if rol == RolNodo::Lider {
-                    promoviendo_obs.fetch_add(1, Ordering::AcqRel);
-                    let promoviendo_hilo = Arc::clone(&promoviendo_obs);
-                    let motor_hilo = Arc::clone(&motor_failover);
-                    let dir_pagos_hilo = dir_pagos_failover.clone();
-                    let direcciones_pares: Vec<String> = miembros_sync
-                        .values()
-                        .filter(|par| par.id != id_propio)
-                        .map(|par| par.direccion_cluster())
-                        .collect();
-                    thread::spawn(move || {
-                        let _ = catch_unwind(AssertUnwindSafe(|| {
-                            let n = SincronizadorWal::sincronizar_con_pares(
-                                &direcciones_pares,
-                                aplicador_clon.as_ref(),
-                                timeout,
+        // : la elección global ya no depende de `total_seq`; la frescura se resuelve por shard.
+        nodo = nodo.con_observador_lider(move |lider_id, rol| {
+            let ronda_actual = publicado_obs
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .ronda
+                .saturating_add(1);
+            motor_epoca.actualizar_epoca(ronda_actual);
+
+            let aplicador_clon = Arc::clone(&aplicador_sync);
+            let timeout = Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT);
+            if rol == RolNodo::Lider {
+                promoviendo_obs.fetch_add(1, Ordering::AcqRel);
+                let promoviendo_hilo = Arc::clone(&promoviendo_obs);
+                let motor_hilo = Arc::clone(&motor_failover);
+                let dir_pagos_hilo = dir_pagos_failover.clone();
+                let eventos_hilo = eventos_locales_failover.clone();
+                let direcciones_pares: Vec<String> = miembros_sync
+                    .values()
+                    .filter(|par| par.id != id_propio)
+                    .map(|par| par.direccion_cluster())
+                    .collect();
+                thread::spawn(move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let n = SincronizadorWal::sincronizar_con_pares(
+                            &direcciones_pares,
+                            aplicador_clon.as_ref(),
+                            timeout,
+                        );
+                        if n > 0 {
+                            println!(
+                                "[SYNC] Nuevo líder #{id_propio} absorbió {n} registros faltantes de los pares"
                             );
-                            if n > 0 {
-                                println!(
-                                    "[SYNC] Nuevo líder #{id_propio} absorbió {n} registros faltantes de los pares"
+                        }
+                        // : comprometer cualquier sufijo local pendiente en los shards propios.
+                        for &ev_id in &eventos_hilo {
+                            let _ = motor_hilo.comprometer_pendientes_locales(ev_id);
+                        }
+                        if cobrar_failover {
+                            let a_resolver = motor_hilo.huerfanas_activas();
+                            if !a_resolver.is_empty() {
+                                let pagos = GestorPagosTcp::nuevo(
+                                    dir_pagos_hilo,
+                                    timeout_cobro_failover,
                                 );
-                            }
-                            if cobrar_failover {
-                                let a_resolver = motor_hilo.huerfanas_activas();
-                                if !a_resolver.is_empty() {
-                                    let pagos = GestorPagosTcp::nuevo(
-                                        dir_pagos_hilo,
-                                        timeout_cobro_failover,
+                                let resumen = ResolutorHuerfanas::resolver_con_wal(
+                                    &a_resolver,
+                                    motor_hilo.as_ref(),
+                                    motor_hilo.wal().as_ref(),
+                                    &pagos,
+                                );
+                                if !resumen.confirmadas.is_empty()
+                                    || !resumen.liberadas.is_empty()
+                                {
+                                    println!(
+                                        "[FAILOVER] Huérfanas resueltas por nodo #{id_propio}: {} confirmada(s), {} liberada(s), {} pendiente(s)",
+                                        resumen.confirmadas.len(),
+                                        resumen.liberadas.len(),
+                                        resumen.pendientes.len()
                                     );
-                                    let resumen = ResolutorHuerfanas::resolver(
-                                        &a_resolver,
-                                        motor_hilo.as_ref(),
-                                        &pagos,
-                                    );
-                                    if !resumen.confirmadas.is_empty()
-                                        || !resumen.liberadas.is_empty()
-                                    {
-                                        println!(
-                                            "[FAILOVER] Huérfanas resueltas por líder #{id_propio}: {} confirmada(s), {} liberada(s), {} pendiente(s)",
-                                            resumen.confirmadas.len(),
-                                            resumen.liberadas.len(),
-                                            resumen.pendientes.len()
-                                        );
-                                    }
                                 }
                             }
-                        }));
-                        promoviendo_hilo.fetch_sub(1, Ordering::AcqRel);
-                    });
-                    return;
-                }
-                let Some(id_lider) = lider_id else {
-                    return;
-                };
-                if id_lider == id_propio {
-                    return;
-                }
-                let Some(par_lider) = miembros_sync.get(&id_lider) else {
-                    return;
-                };
-                let direccion_lider = par_lider.direccion_cluster();
-                thread::spawn(move || {
-                    match SincronizadorWal::sincronizar_con_lider(
-                        &direccion_lider,
-                        aplicador_clon.as_ref(),
-                        timeout,
-                    ) {
-                        Ok(n) if n > 0 => {
-                            println!("[SYNC] Catch-up completado desde líder #{id_lider}: {n} registros aplicados");
                         }
-                        Ok(_) => {}
-                        Err(err) => {
-                            eprintln!("[SYNC] No se pudo sincronizar con líder #{id_lider}: {err}");
-                        }
-                    }
+                    }));
+                    promoviendo_hilo.fetch_sub(1, Ordering::AcqRel);
                 });
+                return;
+            }
+            let Some(id_lider) = lider_id else {
+                return;
+            };
+            if id_lider == id_propio {
+                return;
+            }
+            let Some(par_lider) = miembros_sync.get(&id_lider) else {
+                return;
+            };
+            let direccion_lider = par_lider.direccion_cluster();
+            thread::spawn(move || {
+                match SincronizadorWal::sincronizar_con_lider(
+                    &direccion_lider,
+                    aplicador_clon.as_ref(),
+                    timeout,
+                ) {
+                    Ok(n) if n > 0 => {
+                        println!("[SYNC] Catch-up completado desde nodo #{id_lider}: {n} registros aplicados");
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!("[SYNC] No se pudo sincronizar con nodo #{id_lider}: {err}");
+                    }
+                }
             });
+        });
     }
 
     println!("[CONTROL] escuchando en {direccion_control}");
@@ -409,7 +458,12 @@ fn iniciar_cluster(
     monitor.iniciar();
     nodo.iniciar();
 
-    let sesion = Arc::new(sesion.con_cluster(publicado).con_promoviendo(promoviendo));
+    let sesion = Arc::new(
+        sesion
+            .con_cluster(publicado)
+            .con_promoviendo(promoviendo)
+            .con_sharding(ubicacion, &config.eventos),
+    );
     let resultado = servir_clientes(sesion, direccion_clientes, descripcion);
     drop(parada_monitor);
     drop(eventos);

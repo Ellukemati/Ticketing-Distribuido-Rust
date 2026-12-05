@@ -73,9 +73,10 @@ impl ReconstructorWal {
 
             match &registro.tipo {
                 TipoOperacionWal::ReservaTemporal {
+                    cliente_id,
+                    monto,
                     asientos,
                     expira_ts,
-                    ..
                 } => {
                     let pedido_id = resolver_pedido_id(
                         &registro.transaccion_id,
@@ -84,7 +85,14 @@ impl ReconstructorWal {
                     );
                     let ttl_ms = expira_ts.saturating_sub(registro.timestamp);
                     estado
-                        .reservar(pedido_id, asientos, registro.timestamp, ttl_ms)
+                        .reservar_con_datos(
+                            pedido_id,
+                            asientos,
+                            *cliente_id,
+                            *monto,
+                            registro.timestamp,
+                            ttl_ms,
+                        )
                         .map_err(|err| {
                             ErrorPersistencia::Recuperacion(format!(
                                 "seq {} (ReservaTemporal {}): {err}",

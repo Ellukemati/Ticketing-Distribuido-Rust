@@ -36,6 +36,10 @@ pub enum ErrorReserva {
     AsientoInconsistente(u32),
     /// Invariante rota: el índice de un pedido no concuerda con el estado de sus asientos.
     PedidoInconsistente(PedidoId),
+    /// El pedido tiene una operación en vuelo pendiente de commit en WAL/replicación.
+    OperacionPendiente(PedidoId),
+    /// La operación se escribió/envió pero no obtuvo quórum dentro del timeout (resultado incierto).
+    OperacionIncierta(String),
 }
 
 impl fmt::Display for ErrorReserva {
@@ -79,6 +83,15 @@ impl fmt::Display for ErrorReserva {
                 f,
                 "Estado inconsistente: el índice del pedido {} no concuerda con sus asientos",
                 pedido
+            ),
+            Self::OperacionPendiente(pedido) => write!(
+                f,
+                "El pedido {} ya tiene una operación pendiente de confirmación durable",
+                pedido
+            ),
+            Self::OperacionIncierta(detalle) => write!(
+                f,
+                "Resultado incierto: no se pudo confirmar el quórum ({detalle})"
             ),
         }
     }

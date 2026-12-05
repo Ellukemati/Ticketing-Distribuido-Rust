@@ -54,6 +54,7 @@ pub fn resumir_respuesta(respuesta: &RespuestaServidor) -> String {
         RespuestaServidor::NoSoyLider {
             lider_id: Some(id),
             direccion: Some(direccion),
+            ..
         } => format!("NoSoyLider (líder #{id} en {direccion})"),
         RespuestaServidor::NoSoyLider { .. } => String::from("NoSoyLider (todavía no hay líder)"),
         RespuestaServidor::Error { mensaje } => format!("ERROR: {mensaje}"),

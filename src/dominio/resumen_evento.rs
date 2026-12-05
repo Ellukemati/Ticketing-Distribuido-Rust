@@ -1,11 +1,13 @@
 //! Resumen de la disponibilidad de un evento en un instante.
 
+use serde::{Deserialize, Serialize};
+
 /// Estado de un evento: su nombre, cuántos asientos hay en cada estado y cuántos ya ingresaron.
 ///
 /// Es una foto de un único evento tomada de forma consistente (con su lock o desde su hilo
 /// dueño): `libres + reservados + vendidos == total`. Entre dos resúmenes de eventos
 /// distintos no hay ninguna garantía de simultaneidad.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumenEvento {
     /// Identificador del evento.
     pub evento_id: u32,
