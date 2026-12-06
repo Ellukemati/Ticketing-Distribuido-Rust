@@ -1,23 +1,40 @@
 //! Sobre NDJSON con el que un nodo contesta un [`crate::cluster::MensajeControl`].
 
+use crate::dominio::ResumenEvento;
 use crate::persistencia::RegistroWalEvento;
 use serde::{Deserialize, Serialize};
 
 /// Respuesta por el puerto de control, discriminada por `control`.
 ///
-/// - `Eleccion`, `Coordinador`, `Heartbeat` y `SyncWal` exitosos se contestan con `Ack`.
-/// - `PedirSync` se contesta con `RegistrosSync` (un lote acotado de registros faltantes).
-/// - Un fallo al aplicar `SyncWal` o leer el WAL devuelve `Error` para que el Líder no lo
-///   cuente como ACK válido de quórum.
+/// - `Eleccion`, `Coordinador`, `Heartbeat`, `SyncWal` y `AvanzarCommit` exitosos se contestan con `Ack`.
+/// - `PedirSync` se contesta con `RegistrosSync` o `Divergencia`.
+/// - `PedirResumen` se contesta con `ResumenesEventos`.
+/// - Un fallo al aplicar `SyncWal` o leer el WAL devuelve `Error`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "control")]
 pub enum RespuestaControl {
     /// Confirmación de recepción/aplicación de un mensaje de control o replicación.
     Ack,
-    /// Lote de registros WAL enviados por el Líder durante el catch-up de un Follower.
+    /// Lote de registros WAL enviados por el líder durante el catch-up de una réplica.
     RegistrosSync {
         /// Registros faltantes ordenados por `(evento_id, seq)`.
         registros: Vec<RegistroWalEvento>,
+        /// Mapa `(evento_id, commit_seq)` del emisor para avanzar commits ya persistidos.
+        #[serde(default)]
+        commits: Vec<(u32, u64)>,
+    },
+    /// Señal de divergencia de sufijo no comprometido: la réplica debe truncar `evento_id` hasta
+    /// `commit_seq`, reconstruir ese evento en RAM y volver a pedir sync.
+    Divergencia {
+        /// Evento cuyo WAL divergió respecto al líder.
+        evento_id: u32,
+        /// Prefijo común seguro hasta el cual truncar.
+        commit_seq: u64,
+    },
+    /// Resúmenes de disponibilidad devueltos por un líder ante `PedirResumen`.
+    ResumenesEventos {
+        /// Fotos consistentes de los eventos solicitados que este nodo sirve.
+        resumenes: Vec<ResumenEvento>,
     },
     /// Fallo al procesar una operación de replicación o sincronización.
     Error {
@@ -59,11 +76,18 @@ mod tests {
     }
 
     #[test]
-    fn registros_sync_y_error_conservan_sus_campos() {
+    fn registros_sync_divergencia_y_error_conservan_sus_campos() {
         let vacio = RespuestaControl::RegistrosSync {
             registros: Vec::new(),
+            commits: Vec::new(),
         };
         assert_eq!(ida_y_vuelta(&vacio), vacio);
+
+        let div = RespuestaControl::Divergencia {
+            evento_id: 3,
+            commit_seq: 12,
+        };
+        assert_eq!(ida_y_vuelta(&div), div);
 
         let err = RespuestaControl::Error {
             mensaje: String::from("disco lleno"),

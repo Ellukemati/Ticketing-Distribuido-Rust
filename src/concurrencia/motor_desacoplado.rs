@@ -14,13 +14,18 @@ use crate::constantes::TTL_RESERVA_MS_DEFAULT;
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::evento::Evento;
 use crate::dominio::motor_reserva::MotorReserva;
+use crate::dominio::motor_transaccional::MotorTransaccional;
+use crate::dominio::operacion_motor::OperacionMotor;
+use crate::dominio::preparacion::Preparacion;
 use crate::dominio::resultado_reserva::ResultadoReserva;
 use crate::dominio::resumen_evento::ResumenEvento;
 use crate::dominio::sugerencia::Sugerencia;
 use crate::dominio::ticket::Ticket;
 use crate::dominio::PedidoId;
+use crate::persistencia::{OperacionHuerfana, RegistroWalEvento, TipoOperacionWal};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Motor de reservas que desacopla el inventario de asientos (`Mutex<Evento>`) de la validación
 /// de tickets en molinetes ([`RegistroTickets`] *lock-free*).
@@ -32,7 +37,7 @@ use std::sync::Mutex;
 ///   dentro de `confirmar_reserva` (operación atómica infalible sin locks ni alocaciones) antes
 ///   de soltar el `Mutex<Evento>`.
 /// - **Sin deadlock:** nunca se adquiere más de un lock por operación (se rompe *Hold and Wait*).
-/// - **Foto coherente (`ingresados <= vendidos`):** `listar_eventos` lee `tickets.ingresados()`
+/// - **Foto coherente (`ingresados <= vendidos`):** `listar_eventos` lee `tickets.ingresados`
 ///   **antes** de tomar el `Mutex<Evento>`. Como ambos contadores son monotónicos y ningún ticket
 ///   se habilita antes de confirmarse la venta, `ingresados` nunca supera a `vendidos`.
 pub struct MotorDesacoplado {
@@ -182,5 +187,295 @@ impl MotorReserva for MotorDesacoplado {
             Some((_, tickets)) => Ok(tickets.validar_ingreso(ticket_id)),
             None => Ok(false),
         }
+    }
+}
+
+impl MotorTransaccional for MotorDesacoplado {
+    fn preparar(&self, op: OperacionMotor) -> Result<Preparacion, ErrorReserva> {
+        let ahora_ms = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0)
+        };
+        match op {
+            OperacionMotor::Reservar {
+                evento_id,
+                asientos,
+                pedido,
+                cliente_id,
+                monto,
+                ahora,
+            } => {
+                let (ordenados, vence, ya_aplicada) =
+                    self.entrada(evento_id)?.0.lock()?.preparar_reserva(
+                        pedido,
+                        &asientos,
+                        cliente_id,
+                        monto,
+                        ahora,
+                        self.ttl_reserva_ms,
+                    )?;
+                let resultado = ResultadoReserva {
+                    pedido,
+                    evento_id,
+                    asientos: ordenados.clone(),
+                    vence,
+                };
+                let tipo_wal = if ya_aplicada {
+                    None
+                } else {
+                    Some(TipoOperacionWal::ReservaTemporal {
+                        cliente_id,
+                        monto,
+                        asientos: ordenados,
+                        expira_ts: vence,
+                    })
+                };
+                Ok(Preparacion {
+                    evento_id,
+                    pedido,
+                    timestamp: ahora,
+                    transaccion_id: format!("TX-{evento_id}-P{pedido}"),
+                    tipo_wal,
+                    resultado_reserva: Some(resultado),
+                    tickets: Vec::new(),
+                    ingreso_permitido: false,
+                    vence_previo: vence,
+                })
+            }
+            OperacionMotor::Confirmar { evento_id, pedido } => {
+                let (asientos, vence_previo) = self
+                    .entrada(evento_id)?
+                    .0
+                    .lock()?
+                    .preparar_confirmacion(pedido)?;
+                let tickets: Vec<Ticket> = asientos
+                    .iter()
+                    .map(|&asiento| Ticket::emitir(evento_id, asiento, pedido))
+                    .collect();
+                let ticket_ids = tickets.iter().map(|t| t.ticket_id.clone()).collect();
+                Ok(Preparacion {
+                    evento_id,
+                    pedido,
+                    timestamp: ahora_ms(),
+                    transaccion_id: format!("TX-{evento_id}-P{pedido}"),
+                    tipo_wal: Some(TipoOperacionWal::VentaConfirmada {
+                        asientos,
+                        ticket_ids,
+                    }),
+                    resultado_reserva: None,
+                    tickets,
+                    ingreso_permitido: false,
+                    vence_previo,
+                })
+            }
+            OperacionMotor::Liberar { evento_id, pedido } => {
+                let preparado = self
+                    .entrada(evento_id)?
+                    .0
+                    .lock()?
+                    .preparar_liberacion(pedido)?;
+                let (tipo_wal, vence_previo) = match preparado {
+                    Some((asientos, vence)) => (
+                        Some(TipoOperacionWal::ReservaCancelada {
+                            asientos,
+                            motivo: String::from("Reserva liberada"),
+                        }),
+                        vence,
+                    ),
+                    None => (None, 0),
+                };
+                Ok(Preparacion {
+                    evento_id,
+                    pedido,
+                    timestamp: ahora_ms(),
+                    transaccion_id: format!("TX-{evento_id}-P{pedido}"),
+                    tipo_wal,
+                    resultado_reserva: None,
+                    tickets: Vec::new(),
+                    ingreso_permitido: false,
+                    vence_previo,
+                })
+            }
+            OperacionMotor::ValidarIngreso {
+                evento_id,
+                ticket_id,
+                molinete_id,
+            } => {
+                let permitido = self
+                    .eventos
+                    .get(&evento_id)
+                    .is_some_and(|(_, tickets)| tickets.preparar_validacion(&ticket_id));
+                let tipo_wal = permitido.then(|| TipoOperacionWal::MolineteIngreso {
+                    ticket_id: ticket_id.clone(),
+                    molinete_id,
+                });
+                Ok(Preparacion {
+                    evento_id,
+                    pedido: 0,
+                    timestamp: ahora_ms(),
+                    transaccion_id: format!("MOL-{evento_id}-{molinete_id}-{ticket_id}"),
+                    tipo_wal,
+                    resultado_reserva: None,
+                    tickets: Vec::new(),
+                    ingreso_permitido: permitido,
+                    vence_previo: 0,
+                })
+            }
+        }
+    }
+
+    fn completar(&self, prep: &Preparacion) {
+        let Some(tipo) = &prep.tipo_wal else {
+            return;
+        };
+        let Some((asientos_lock, tickets)) = self.eventos.get(&prep.evento_id) else {
+            return;
+        };
+        match tipo {
+            TipoOperacionWal::ReservaTemporal {
+                cliente_id,
+                monto,
+                asientos,
+                expira_ts,
+            } => {
+                let mut evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                evento.completar_reserva(prep.pedido, asientos, *expira_ts, *cliente_id, *monto);
+            }
+            TipoOperacionWal::VentaConfirmada { asientos, .. } => {
+                let mut evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                evento.completar_confirmacion(prep.pedido, asientos);
+                for &asiento in asientos {
+                    tickets.emitir(asiento, prep.pedido);
+                }
+            }
+            TipoOperacionWal::ReservaCancelada { asientos, .. } => {
+                let mut evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                evento.completar_liberacion(prep.pedido, asientos);
+            }
+            TipoOperacionWal::MolineteIngreso { ticket_id, .. } => {
+                tickets.completar_validacion(ticket_id);
+            }
+        }
+    }
+
+    fn descartar(&self, prep: &Preparacion) {
+        let Some(tipo) = &prep.tipo_wal else {
+            return;
+        };
+        let Some((asientos_lock, tickets)) = self.eventos.get(&prep.evento_id) else {
+            return;
+        };
+        match tipo {
+            TipoOperacionWal::ReservaTemporal { asientos, .. } => {
+                let mut evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                evento.descartar_reserva(prep.pedido, asientos);
+            }
+            TipoOperacionWal::VentaConfirmada { asientos, .. } => {
+                let mut evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                evento.descartar_confirmacion(prep.pedido, asientos, prep.vence_previo);
+            }
+            TipoOperacionWal::ReservaCancelada { asientos, .. } => {
+                let mut evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+                evento.descartar_liberacion(prep.pedido, asientos, prep.vence_previo);
+            }
+            TipoOperacionWal::MolineteIngreso { ticket_id, .. } => {
+                tickets.descartar_validacion(ticket_id);
+            }
+        }
+    }
+
+    fn aplicar_comprometido(&self, registro: &RegistroWalEvento) -> Result<(), ErrorReserva> {
+        let (asientos_lock, tickets) = self.entrada(registro.evento_id)?;
+        match &registro.tipo {
+            TipoOperacionWal::ReservaTemporal {
+                cliente_id,
+                monto,
+                asientos,
+                expira_ts,
+            } => {
+                let pedido = registro
+                    .pedido_id()
+                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                let ttl_ms = expira_ts.saturating_sub(registro.timestamp);
+                asientos_lock.lock()?.reservar_con_datos(
+                    pedido,
+                    asientos,
+                    *cliente_id,
+                    *monto,
+                    registro.timestamp,
+                    ttl_ms,
+                )?;
+            }
+            TipoOperacionWal::VentaConfirmada { .. } => {
+                let pedido = registro
+                    .pedido_id()
+                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                let mut evento = asientos_lock.lock()?;
+                let asientos = evento.confirmar(pedido)?;
+                for &asiento in &asientos {
+                    tickets.emitir(asiento, pedido);
+                }
+            }
+            TipoOperacionWal::ReservaCancelada { .. } => {
+                let pedido = registro
+                    .pedido_id()
+                    .ok_or(ErrorReserva::PedidoInconsistente(0))?;
+                asientos_lock.lock()?.liberar(pedido)?;
+            }
+            TipoOperacionWal::MolineteIngreso { ticket_id, .. } => {
+                tickets.completar_validacion(ticket_id);
+            }
+        }
+        Ok(())
+    }
+
+    fn reservas_en_vuelo(&self) -> Vec<OperacionHuerfana> {
+        let mut resultado = Vec::new();
+        for (&evento_id, (asientos_lock, _)) in &self.eventos {
+            let evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            for (pedido_id, activa) in evento.reservas_activas_snapshot() {
+                resultado.push(OperacionHuerfana {
+                    evento_id,
+                    seq: 0,
+                    timestamp: 0,
+                    pedido_id,
+                    transaccion_id: format!("TX-{evento_id}-P{pedido_id}"),
+                    cliente_id: activa.cliente_id,
+                    monto: activa.monto,
+                    asientos: activa.asientos,
+                    expira_ts: activa.vence,
+                });
+            }
+        }
+        resultado
+    }
+
+    fn reemplazar_evento(&self, estado: EstadoEvento) -> Result<(), ErrorReserva> {
+        let (nuevo_evento, tickets_recuperados) = estado.en_partes();
+        let evento_id = nuevo_evento.id();
+        let (asientos_lock, tickets) = self.entrada(evento_id)?;
+        let mut guard = asientos_lock.lock()?;
+        *guard = nuevo_evento;
+        tickets.reemplazar_desde_tickets(tickets_recuperados.values());
+        Ok(())
+    }
+
+    fn siguiente_pedido_evento(&self, evento_id: u32) -> Result<PedidoId, ErrorReserva> {
+        Ok(self.entrada(evento_id)?.0.lock()?.siguiente_pedido())
+    }
+
+    fn actualizar_ultimo_pedido_evento(&self, evento_id: u32, pedido: PedidoId) {
+        if let Some((asientos_lock, _)) = self.eventos.get(&evento_id) {
+            let mut evento = asientos_lock.lock().unwrap_or_else(PoisonError::into_inner);
+            evento.actualizar_ultimo_pedido(pedido);
+        }
+    }
+
+    fn resumen_evento(&self, evento_id: u32, ahora: u64) -> Result<ResumenEvento, ErrorReserva> {
+        let (asientos_lock, tickets) = self.entrada(evento_id)?;
+        let ingresados = tickets.ingresados();
+        Ok(asientos_lock.lock()?.resumen(ahora, ingresados))
     }
 }

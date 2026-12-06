@@ -67,7 +67,7 @@ Todas las decisiones centrales se evaluaron con prototipos y benchmarks reproduc
 - **Mapa claro de modelos de concurrencia del sistema:**
   - **Eventos en memoria:** `MotorDesacoplado` (`Mutex<Evento>` + `RegistroTickets` *lock-free*) + `CacheAnalytics` (foto compartida).
   - **Plano de control del cluster:** modelo de actores en `NodoControl` (hilo único + canales de eventos de red).
-  - **Red de clientes:** Tokio `async` + `spawn_blocking` acotado con `Semaphore(1024)`.
+  - **Red de clientes:** Tokio `async` + `spawn_blocking` hacia `SesionCliente`.
   - **`MotorMutex` y `MotorMpsc`:** se conservan únicamente como prototipos comparados y referencia de pruebas diferenciales.
 
 ### 3.3 Analytics, cartelera y eliminación del historial de pedidos
@@ -98,7 +98,7 @@ Todas las decisiones centrales se evaluaron con prototipos y benchmarks reproduc
 
 ### 3.7 Concurrencia de red y estabilidad bajo carga
 
-- **`ServidorTcpAsync` (`Tokio`):** aplica *backpressure* real adquiriendo el `Semaphore(1024)` antes de `accept()` (encolando excedentes en el backlog TCP sin descartar clientes), timeouts de I/O de `60 s` y apagado ordenado ante `SIGINT`/`SIGTERM`.
+- **`ServidorTcpAsync` (`Tokio`):** atiende cada conexión en una tarea Tokio liviana sin límite artificial de conexiones, con timeouts de I/O de `60 s`, tope de `64 KiB` por línea y apagado ordenado ante `SIGINT`/`SIGTERM`.
 - **`ClienteCarga`:** usa un pool acotado de `256` workers con cursor atómico para despachar ráfagas de miles de clientes sin agotar `RLIMIT_NPROC`.
 
 ---

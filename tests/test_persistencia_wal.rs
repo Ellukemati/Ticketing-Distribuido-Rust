@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use tp_besteffort::concurrencia::MotorMutex;
-use tp_besteffort::dominio::{EstadoAsiento, Evento, MotorReserva};
+use tp_besteffort::dominio::{
+    ErrorReserva, EstadoAsiento, Evento, MotorReserva, MotorTransaccional,
+};
 use tp_besteffort::persistencia::{
     ErrorPersistencia, GestorWal, MotorConWal, ReconstructorWal, RegistroWalEvento,
     TipoOperacionWal, WalEvento,
@@ -392,7 +394,7 @@ fn motor_con_wal_persiste_y_recupera_estado_completo() {
 
     {
         let evento = Evento::nuevo(1, "Partido", 2, 5).expect("evento");
-        let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+        let motor_interno: Arc<dyn MotorTransaccional> = Arc::new(MotorMutex::nuevo(vec![evento]));
         let gestor_wal = Arc::new(GestorWal::nuevo(&dir).expect("wal"));
         let motor = MotorConWal::nuevo(motor_interno, gestor_wal);
 
@@ -471,10 +473,9 @@ fn motor_con_wal_replica_y_revierte_si_falla_quorum() {
         fallar: false,
         recibidos: Mutex::new(Vec::new()),
     });
-    let motor_interno: Arc<dyn MotorReserva> =
-        Arc::new(MotorMutex::nuevo(vec![
-            Evento::nuevo(1, "Evento", 2, 4).expect("evento")
-        ]));
+    let motor_interno: Arc<dyn MotorTransaccional> = Arc::new(MotorMutex::nuevo(vec![
+        Evento::nuevo(1, "Evento", 2, 4).expect("evento"),
+    ]));
     let motor_ok = MotorConWal::con_replicador(
         Arc::clone(&motor_interno),
         Arc::clone(&wal_nodo1),
@@ -486,22 +487,28 @@ fn motor_con_wal_replica_y_revierte_si_falla_quorum() {
         .expect("reserva replicada");
     assert_eq!(replicador_ok.recibidos.lock().unwrap().len(), 1);
 
-    // Si falla la replicación (ej. sin quórum), debe devolver error y revertir la reserva en RAM
+    // Regla: sin quórum devuelve OperacionIncierta, NO trunca ni reutiliza `seq` y
+    // mantiene los asientos 3 y 4 en estado tentativo (PendienteReserva) bloqueados.
     let replicador_falla = Arc::new(ReplicadorMock {
         fallar: true,
         recibidos: Mutex::new(Vec::new()),
     });
     let motor_falla = MotorConWal::con_replicador(
         Arc::clone(&motor_interno),
-        wal_nodo1,
+        Arc::clone(&wal_nodo1),
         replicador_falla as Arc<dyn ReplicadorWal>,
     );
-    assert!(motor_falla.reservar_asientos(1, &[3, 4], 2, 2000).is_err());
-
-    // Los asientos 3 y 4 deben seguir libres en el motor interno tras el rollback
-    assert!(motor_interno
-        .reservar_asientos(1, &[3, 4], 99, 2500)
-        .is_ok());
+    let err = motor_falla
+        .reservar_asientos(1, &[3, 4], 2, 2000)
+        .expect_err("sin quórum debe responder OperacionIncierta");
+    assert!(matches!(err, ErrorReserva::OperacionIncierta(_)));
+    assert_eq!(wal_nodo1.ultimo_seq(1).unwrap(), 2, "seq=2 no se revoca");
+    assert!(
+        motor_interno
+            .reservar_asientos(1, &[3, 4], 99, 2500)
+            .is_err(),
+        "asientos pendientes no pueden ser tocados por otro pedido"
+    );
 
     let _ = fs::remove_dir_all(&dir_base);
 }
@@ -532,7 +539,7 @@ fn resolutor_huerfanas_confirma_libera_y_deja_pendientes_segun_pagos() {
     let dir = crear_dir_temporal("wal_failover");
     let wal = Arc::new(GestorWal::para_nodo(&dir, 2).expect("wal nodo 2"));
     let evento = Evento::nuevo(1, "Evento", 2, 5).expect("evento");
-    let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+    let motor_interno: Arc<dyn MotorTransaccional> = Arc::new(MotorMutex::nuevo(vec![evento]));
     let motor = MotorConWal::nuevo(motor_interno, Arc::clone(&wal));
 
     // Tres reservas que quedan en vuelo
@@ -575,7 +582,7 @@ fn motor_con_wal_mantiene_orden_exacto_bajo_contencion_en_mismo_asiento() {
     let dir = crear_dir_temporal("wal_orden_concurrente");
     let wal = Arc::new(GestorWal::nuevo_con_sincronizacion(&dir, false).expect("wal"));
     let evento = Evento::nuevo(1, "Evento Caliente", 1, 2).expect("evento");
-    let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+    let motor_interno: Arc<dyn MotorTransaccional> = Arc::new(MotorMutex::nuevo(vec![evento]));
     let motor = Arc::new(MotorConWal::nuevo(motor_interno, Arc::clone(&wal)));
 
     let mut handles = Vec::new();
@@ -640,7 +647,7 @@ fn motor_con_wal_fallo_al_confirmar_no_muta_memoria_a_vendido() {
         fallar: AtomicBool::new(false),
     });
     let evento = Evento::nuevo(1, "Final", 1, 4).expect("evento");
-    let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+    let motor_interno: Arc<dyn MotorTransaccional> = Arc::new(MotorMutex::nuevo(vec![evento]));
     let motor = MotorConWal::con_replicador(
         Arc::clone(&motor_interno),
         wal,
@@ -652,15 +659,31 @@ fn motor_con_wal_fallo_al_confirmar_no_muta_memoria_a_vendido() {
         .reservar_asientos(1, &[1, 2], 1, 1000)
         .expect("reservar");
 
-    // 2. Activar fallo antes de confirmar: debe fallar SIN pasar la memoria a Vendido
+    // 2. Activar fallo antes de confirmar: devuelve OperacionIncierta SIN pasar a Vendido en RAM,
+    //  y mantiene el pedido en `Confirmando` (nadie puede liberarlo ni desalojarlo).
     replicador.fallar.store(true, Ordering::SeqCst);
-    assert!(motor.confirmar_reserva(1, 1).is_err());
+    let err = motor
+        .confirmar_reserva(1, 1)
+        .expect_err("sin quórum debe responder OperacionIncierta");
+    assert!(matches!(err, ErrorReserva::OperacionIncierta(_)));
+    let resumen = motor.listar_eventos(1000).expect("listar");
+    assert_eq!(resumen[0].vendidos, 0, "no debe quedar Vendido sin quórum");
+    assert!(
+        matches!(
+            motor.liberar_reserva(1, 1),
+            Err(ErrorReserva::OperacionPendiente(1))
+        ),
+        "una confirmación en vuelo no puede ser liberada"
+    );
 
-    // 3. Como la memoria siguió en Reservado (no Vendido), se puede liberar o reintentar al recuperarse
+    // 3. Al recuperarse el quórum y comprometerse una nueva operación (seq=3), el pipeline
+    //  completa en orden seq=2 (Confirmar) y seq=3 (Reservar asientos 3..4).
     replicador.fallar.store(false, Ordering::SeqCst);
     motor
-        .liberar_reserva(1, 1)
-        .expect("si no quedó Vendido en RAM, liberar debe funcionar");
+        .reservar_asientos(1, &[3, 4], 2, 2000)
+        .expect("nueva operación compromete seq=2 y seq=3 en orden");
+    let resumen_final = motor.listar_eventos(2000).expect("listar final");
+    assert_eq!(resumen_final[0].vendidos, 2);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -674,7 +697,7 @@ fn motor_con_wal_preserva_asientos_de_reservas_recuperadas_al_liberar() {
     // Simular un nodo previo que dejó una reserva en vuelo
     {
         let evento = Evento::nuevo(1, "Evento", 1, 4).expect("evento");
-        let motor_interno: Arc<dyn MotorReserva> = Arc::new(MotorMutex::nuevo(vec![evento]));
+        let motor_interno: Arc<dyn MotorTransaccional> = Arc::new(MotorMutex::nuevo(vec![evento]));
         let motor = MotorConWal::nuevo(motor_interno, Arc::clone(&wal));
         motor
             .reservar_asientos(1, &[2, 3], 7, 5000)
@@ -686,10 +709,9 @@ fn motor_con_wal_preserva_asientos_de_reservas_recuperadas_al_liberar() {
     let recuperado = ReconstructorWal::reconstruir_evento(&wal, evento_base).expect("reconstruir");
     assert_eq!(recuperado.operaciones_huerfanas.len(), 1);
 
-    let motor_interno: Arc<dyn MotorReserva> =
-        Arc::new(MotorMutex::nuevo(vec![
-            Evento::nuevo(1, "Evento", 1, 4).unwrap()
-        ]));
+    let motor_interno: Arc<dyn MotorTransaccional> = Arc::new(MotorMutex::nuevo(vec![
+        Evento::nuevo(1, "Evento", 1, 4).unwrap(),
+    ]));
     motor_interno
         .reservar_asientos(1, &[2, 3], 7, 5000)
         .expect("estado equivalente en motor");

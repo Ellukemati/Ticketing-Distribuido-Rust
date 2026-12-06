@@ -41,6 +41,11 @@ impl EstadoEvento {
         &self.evento
     }
 
+    /// Evento subyacente, mutable para operaciones transaccionales internas.
+    pub(crate) fn evento_mut(&mut self) -> &mut Evento {
+        &mut self.evento
+    }
+
     /// Desarma el estado en su [`Evento`] y sus tickets recuperados para motores que sincronizan
     /// ambos dominios por separado.
     pub(crate) fn en_partes(self) -> (Evento, HashMap<String, Ticket>) {
@@ -81,6 +86,40 @@ impl EstadoEvento {
             asientos: ordenados,
             vence,
         })
+    }
+
+    /// Reserva (todo o nada) los asientos para `pedido` guardando además `cliente_id` y `monto`.
+    pub fn reservar_con_datos(
+        &mut self,
+        pedido: PedidoId,
+        asientos: &[u32],
+        cliente_id: u32,
+        monto: u64,
+        ahora: u64,
+        ttl_ms: u64,
+    ) -> Result<ResultadoReserva, ErrorReserva> {
+        let vence = self
+            .evento
+            .reservar_con_datos(pedido, asientos, cliente_id, monto, ahora, ttl_ms)?;
+        let mut ordenados = asientos.to_vec();
+        ordenados.sort_unstable();
+        Ok(ResultadoReserva {
+            pedido,
+            evento_id: self.evento.id(),
+            asientos: ordenados,
+            vence,
+        })
+    }
+
+    /// Registra los tickets emitidos de `pedido` tras una confirmación completada en dos fases.
+    pub(crate) fn registrar_tickets_confirmados(&mut self, pedido: PedidoId, asientos: &[u32]) {
+        let evento_id = self.evento.id();
+        for &asiento in asientos {
+            let ticket = Ticket::emitir(evento_id, asiento, pedido);
+            self.tickets
+                .entry(ticket.ticket_id.clone())
+                .or_insert(ticket);
+        }
     }
 
     /// Confirma la compra de `pedido`, emite un ticket por asiento y cierra la reserva activa.

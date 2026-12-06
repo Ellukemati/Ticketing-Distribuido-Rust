@@ -56,13 +56,10 @@ pub const PRECIO_ASIENTO_DEFAULT: u64 = 1000;
 /// Tamaño máximo, en bytes, de una línea NDJSON recibida por el nodo backend.
 pub const MAX_BYTES_LINEA_SOLICITUD: usize = 64 * 1024;
 
-/// Límite de conexiones TCP simultáneas atendidas por el servidor de clientes.
-pub const MAX_CONEXIONES_CLIENTES: usize = 1_024;
-
 /// Timeout máximo, en segundos, por lectura o escritura en una conexión de cliente.
 pub const TIMEOUT_IO_CLIENTE_SEGUNDOS: u64 = 60;
 
-/// Pausa breve, en milisegundos, tras un error transitorio en `accept()` (`EMFILE`, `ECONNRESET`).
+/// Pausa breve, en milisegundos, tras un error transitorio en `accept` (`EMFILE`, `ECONNRESET`).
 pub const PAUSA_ERROR_ACCEPT_MS: u64 = 50;
 
 /// Capacidad máxima de la cola acotada de comandos por hilo dueño en `MotorMpsc`.
@@ -120,7 +117,13 @@ pub const MAX_REGISTROS_SYNC_LOTE: usize = 64;
 pub const PRESUPUESTO_BYTES_SYNC: usize = 48 * 1024;
 
 /// Capacidad máxima de la cola acotada de replicación por par en `ReplicadorCluster`.
-pub const CAPACIDAD_COLA_REPLICACION_PAR: usize = 64;
+pub const CAPACIDAD_COLA_REPLICACION_PAR: usize = 256;
+
+/// Factor de replicación por evento por defecto en sharding (R = 3, efectivo = min(R, N)).
+pub const FACTOR_REPLICACION_DEFAULT: usize = 3;
+
+/// Timeout máximo (en milisegundos) por par al recolectar resúmenes en scatter-gather (`PedirResumen`).
+pub const TIMEOUT_SCATTER_GATHER_MS: u64 = 500;
 
 /// Máximo de conexiones TCP simultáneas aceptadas en el puerto de control del cluster.
 pub const MAX_CONEXIONES_CONTROL: usize = 128;

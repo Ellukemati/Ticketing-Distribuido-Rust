@@ -1,8 +1,7 @@
 //! Servidor TCP asíncrono que atiende una tarea Tokio por conexión.
 
 use crate::constantes::{
-    MAX_BYTES_LINEA_SOLICITUD, MAX_CONEXIONES_CLIENTES, PAUSA_ERROR_ACCEPT_MS,
-    TIMEOUT_IO_CLIENTE_SEGUNDOS,
+    MAX_BYTES_LINEA_SOLICITUD, PAUSA_ERROR_ACCEPT_MS, TIMEOUT_IO_CLIENTE_SEGUNDOS,
 };
 use crate::protocolo::RespuestaServidor;
 use crate::red::sesion_cliente::SesionCliente;
@@ -12,20 +11,18 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 /// Listener TCP asíncrono que crea una tarea Tokio por cada conexión de cliente.
 ///
 /// Se puede detener desde cualquier hilo con [`ServidorTcpAsync::detener`]: `servir`
 /// espera a la vez el próximo `accept` y la señal de detención, y termina en cuanto
-/// llega la señal. Acota las conexiones simultáneas con un [`Semaphore`] y aplica
-/// timeouts de lectura/escritura por conexión.
+/// llega la señal. Aplica timeouts de lectura/escritura y tope de bytes por línea.
 pub struct ServidorTcpAsync {
     listener: TcpListener,
     sesion: Arc<SesionCliente>,
     detencion: watch::Sender<bool>,
-    semaforo_conexiones: Arc<Semaphore>,
 }
 
 impl ServidorTcpAsync {
@@ -39,7 +36,6 @@ impl ServidorTcpAsync {
             listener,
             sesion,
             detencion,
-            semaforo_conexiones: Arc::new(Semaphore::new(MAX_CONEXIONES_CLIENTES)),
         })
     }
 
@@ -51,21 +47,11 @@ impl ServidorTcpAsync {
     /// Acepta conexiones y crea una tarea Tokio por cada una, hasta que se llame a
     /// [`ServidorTcpAsync::detener`].
     ///
-    /// Aplica contrapresión real: espera un cupo en el semáforo **antes** de llamar a
-    /// `accept()`, dejando que el kernel encole en el backlog TCP las conexiones excedentes
-    /// en lugar de descartarlas. Los errores transitorios en `accept()` se registran sin
-    /// tumbar el servidor.
+    /// Los errores transitorios en `accept()` (por ejemplo `EMFILE` o `ECONNRESET`) se
+    /// registran y pausan brevemente sin tumbar el servidor.
     pub async fn servir(&self) -> io::Result<()> {
         let mut detencion = self.detencion.subscribe();
         loop {
-            let permiso = tokio::select! {
-                biased;
-                _ = detencion.wait_for(|detenido| *detenido) => return Ok(()),
-                adquirido = Arc::clone(&self.semaforo_conexiones).acquire_owned() => match adquirido {
-                    Ok(permiso) => permiso,
-                    Err(_) => return Ok(()),
-                },
-            };
             let aceptada = tokio::select! {
                 biased;
                 _ = detencion.wait_for(|detenido| *detenido) => return Ok(()),
@@ -74,7 +60,6 @@ impl ServidorTcpAsync {
             let (conexion, _) = match aceptada {
                 Ok(par) => par,
                 Err(error) => {
-                    drop(permiso);
                     eprintln!("[RED] Error transitorio en accept(): {error}");
                     sleep(Duration::from_millis(PAUSA_ERROR_ACCEPT_MS)).await;
                     continue;
@@ -82,7 +67,6 @@ impl ServidorTcpAsync {
             };
             let sesion = Arc::clone(&self.sesion);
             tokio::spawn(async move {
-                let _permiso = permiso;
                 let _ = atender_conexion(conexion, sesion).await;
             });
         }

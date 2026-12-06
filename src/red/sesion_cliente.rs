@@ -1,16 +1,19 @@
 //! Despacho de solicitudes NDJSON recibidas en una conexión de cliente.
 
 use crate::cluster::estado_cluster::EstadoCluster;
+use crate::cluster::sincronizador_wal::SincronizadorWal;
+use crate::cluster::ubicacion_shard::UbicacionShard;
 use crate::compra::{
     EstadisticasCompras, GestorPagos, GestorPagosSinCobro, NotificadorMail,
     NotificadorMailSinEnvio, OrquestadorCompra, RegistroCompras, RegistroComprasMultiple,
     RegistroComprasSinRegistro, ResultadoCompra, ResumenCompras, SolicitudCompra,
 };
 use crate::concurrencia::CacheAnalytics;
-use crate::constantes::PRECIO_ASIENTO_DEFAULT;
+use crate::constantes::{PRECIO_ASIENTO_DEFAULT, TIMEOUT_SCATTER_GATHER_MS};
 use crate::dominio::error_reserva::ErrorReserva;
 use crate::dominio::motor_reserva::MotorReserva;
-use crate::dominio::{PedidoId, ResumenEvento};
+use crate::dominio::{Evento, PedidoId, ResumenEvento};
+use crate::persistencia::MotorConWal;
 use crate::protocolo::{
     AnalyticsResponseJson, ComprasAnalyticsJson, EstadoNodoJson, EventoAnalyticsJson,
     EventoResumenJson, IngresoResponseJson, ListarEventosResponseJson, ReservarRequestJson,
@@ -53,6 +56,12 @@ pub struct SesionCliente {
     traza: Option<Arc<TrazaPeticiones>>,
     /// Precio por asiento de cada evento cargado en el motor (en caché para no consultar en cada compra).
     precios_eventos: HashMap<u32, u64>,
+    /// Referencia opcional al `MotorConWal` para numeración de `PedidoId` por evento.
+    motor_wal: Option<Arc<MotorConWal>>,
+    /// Ubicación determinística de shards cuando opera en cluster con sharding.
+    ubicacion_shard: Option<UbicacionShard>,
+    /// Catálogo completo del cluster `(evento_id, nombre, total_asientos, precio)` para scatter-gather.
+    catalogo_eventos: Vec<(u32, String, usize, u64)>,
 }
 
 impl SesionCliente {
@@ -90,6 +99,9 @@ impl SesionCliente {
             ultimo_pedido: Arc::new(Mutex::new(0)),
             traza: None,
             precios_eventos: HashMap::new(),
+            motor_wal: None,
+            ubicacion_shard: None,
+            catalogo_eventos: Vec::new(),
         }
     }
 
@@ -205,17 +217,75 @@ impl SesionCliente {
         self
     }
 
-    /// Devuelve la redirección al líder si la sesión está en un cluster y el nodo
-    /// local no es líder (o todavía está completando el catch-up de promoción).
-    ///
-    /// El lock de lectura se suelta antes de devolver: si el rol cambia mientras se
-    /// ejecuta la petición, esta termina sobre el motor local.
-    fn redireccion(&self) -> Option<RespuestaServidor> {
+    /// Vincula el [`MotorConWal`] para asignar `PedidoId` independientes por evento.
+    pub fn con_motor_wal(mut self, motor_wal: Arc<MotorConWal>) -> Self {
+        self.motor_wal = Some(motor_wal);
+        self
+    }
+
+    /// Activa el ruteo y *scatter-gather* por shard con el catálogo completo del cluster.
+    pub fn con_sharding(mut self, ubicacion: UbicacionShard, catalogo: &[Evento]) -> Self {
+        self.catalogo_eventos = catalogo
+            .iter()
+            .map(|ev| {
+                (
+                    ev.id(),
+                    ev.nombre().to_owned(),
+                    ev.cantidad_asientos(),
+                    ev.precio_asiento(),
+                )
+            })
+            .collect();
+        self.ubicacion_shard = Some(ubicacion);
+        self
+    }
+
+    /// Devuelve la redirección al líder del shard de `evento_id` si corresponde.
+    fn redireccion_para_evento(
+        &self,
+        evento_id: Option<u32>,
+        requiere_lider: bool,
+    ) -> Option<RespuestaServidor> {
         let estado = self
             .estado_cluster
             .as_ref()?
             .read()
             .unwrap_or_else(PoisonError::into_inner);
+
+        if let (Some(ubicacion), Some(ev_id)) = (&self.ubicacion_shard, evento_id) {
+            let vivos = estado.ids_vivos();
+            let lider_shard = ubicacion.lider(ev_id, &vivos);
+            let direccion = lider_shard
+                .and_then(|id| estado.miembros.get(&id))
+                .map(|par| par.direccion_clientes());
+            if requiere_lider {
+                if lider_shard != Some(estado.id_propio) {
+                    return Some(RespuestaServidor::no_soy_lider_para_evento(
+                        lider_shard,
+                        direccion,
+                        ev_id,
+                    ));
+                }
+                if self.promoviendo.load(Ordering::Acquire) > 0 {
+                    return Some(RespuestaServidor::no_soy_lider_para_evento(
+                        lider_shard,
+                        None,
+                        ev_id,
+                    ));
+                }
+            } else if !ubicacion.es_replica(ev_id, estado.id_propio) {
+                return Some(RespuestaServidor::no_soy_lider_para_evento(
+                    lider_shard,
+                    direccion,
+                    ev_id,
+                ));
+            }
+            return None;
+        }
+
+        if !requiere_lider {
+            return None;
+        }
         if !estado.es_lider() {
             return Some(RespuestaServidor::no_soy_lider(
                 estado.lider,
@@ -228,11 +298,97 @@ impl SesionCliente {
         None
     }
 
-    /// Asigna el siguiente identificador de pedido, único dentro de la sesión.
-    fn nuevo_pedido(&self) -> Result<PedidoId, ErrorReserva> {
+    /// Asigna el siguiente identificador de pedido: por evento si hay `MotorConWal`, o global
+    /// en modo sin WAL.
+    fn nuevo_pedido_para_evento(&self, evento_id: u32) -> Result<PedidoId, ErrorReserva> {
+        if let Some(motor_wal) = &self.motor_wal {
+            return motor_wal.siguiente_pedido_evento(evento_id);
+        }
         let mut ultimo = self.ultimo_pedido.lock()?;
         *ultimo += 1;
         Ok(*ultimo)
+    }
+
+    /// Reúne resúmenes locales (desde `CacheAnalytics`) y remotos (vía `PedirResumen`) en modo
+    /// sharding por evento, marcando como `[no disponible]` los eventos cuyo líder no responda.
+    fn recolectar_resumenes(
+        &self,
+        ahora: u64,
+    ) -> Result<(Vec<ResumenEvento>, Option<u64>), ErrorReserva> {
+        let foto = self.cache_analytics.obtener(ahora)?;
+        let edad_ms = self.cache_analytics.esta_activa().then(|| foto.edad_ms());
+
+        let (Some(ubicacion), Some(estado_lock)) = (&self.ubicacion_shard, &self.estado_cluster)
+        else {
+            return Ok((foto.resumenes.to_vec(), edad_ms));
+        };
+
+        if self.catalogo_eventos.is_empty() {
+            return Ok((foto.resumenes.to_vec(), edad_ms));
+        }
+
+        let (id_propio, miembros, vivos) = {
+            let estado = estado_lock.read().unwrap_or_else(PoisonError::into_inner);
+            (
+                estado.id_propio,
+                estado.miembros.clone(),
+                estado.ids_vivos(),
+            )
+        };
+
+        let mut mapa_resumenes: HashMap<u32, ResumenEvento> = foto
+            .resumenes
+            .iter()
+            .cloned()
+            .map(|r| (r.evento_id, r))
+            .collect();
+
+        // Agrupar eventos cuyo líder es otro nodo para hacer un único `PedirResumen` por líder.
+        let mut por_lider: HashMap<u32, Vec<u32>> = HashMap::new();
+        for &(ev_id, _, _, _) in &self.catalogo_eventos {
+            if let Some(lider_id) = ubicacion.lider(ev_id, &vivos) {
+                if lider_id != id_propio {
+                    por_lider.entry(lider_id).or_default().push(ev_id);
+                }
+            }
+        }
+
+        let timeout = Duration::from_millis(TIMEOUT_SCATTER_GATHER_MS);
+        for (lider_id, eventos_remotos) in por_lider {
+            if let Some(par) = miembros.get(&lider_id) {
+                if let Ok(remotos) = SincronizadorWal::pedir_resumenes(
+                    &par.direccion_cluster(),
+                    eventos_remotos,
+                    ahora,
+                    timeout,
+                ) {
+                    for resumen in remotos {
+                        mapa_resumenes.insert(resumen.evento_id, resumen);
+                    }
+                }
+            }
+        }
+
+        // Completar cualquier evento faltante del catálogo como `[no disponible]`.
+        let mut resultado = Vec::with_capacity(self.catalogo_eventos.len());
+        for (ev_id, nombre, total, precio) in &self.catalogo_eventos {
+            if let Some(resumen) = mapa_resumenes.remove(ev_id) {
+                resultado.push(resumen);
+            } else {
+                resultado.push(ResumenEvento {
+                    evento_id: *ev_id,
+                    nombre: format!("{nombre} [no disponible]"),
+                    total: *total,
+                    libres: 0,
+                    reservados: 0,
+                    vendidos: 0,
+                    ingresados: 0,
+                    precio_asiento: *precio,
+                });
+            }
+        }
+        resultado.sort_unstable_by_key(|r| r.evento_id);
+        Ok((resultado, edad_ms))
     }
 
     /// Compra los asientos: reserva, cobra y confirma (o libera) con el orquestador.
@@ -244,22 +400,29 @@ impl SesionCliente {
             .get(&solicitud.evento_id)
             .copied()
             .unwrap_or(PRECIO_ASIENTO_DEFAULT);
-        let compra = self.nuevo_pedido().and_then(|pedido| {
-            let monto = monto_total(precio_asiento, solicitud.asientos.len());
-            let mut compra = SolicitudCompra::nuevo(
-                pedido,
-                solicitud.evento_id,
-                solicitud.asientos,
-                solicitud.cliente_id,
-                monto,
-            );
-            compra.email = solicitud.email;
-            let resultado = self.orquestador.comprar(&compra, ahora_unix_ms())?;
-            Ok((compra.transaccion_id(), resultado))
-        });
+        let compra = self
+            .nuevo_pedido_para_evento(solicitud.evento_id)
+            .and_then(|pedido| {
+                let monto = monto_total(precio_asiento, solicitud.asientos.len());
+                let mut compra = SolicitudCompra::nuevo(
+                    pedido,
+                    solicitud.evento_id,
+                    solicitud.asientos,
+                    solicitud.cliente_id,
+                    monto,
+                );
+                compra.email = solicitud.email;
+                let resultado = self.orquestador.comprar(&compra, ahora_unix_ms())?;
+                Ok((compra.transaccion_id(), resultado))
+            });
 
         match compra {
             Ok((transaccion_id, resultado)) => respuesta_de_compra(transaccion_id, resultado),
+            Err(ErrorReserva::OperacionIncierta(detalle)) => {
+                RespuestaServidor::ResultadoReserva(ReservarResponseJson::fallida(format!(
+                    "Resultado incierto (sin quórum confirmado): {detalle}"
+                )))
+            }
             Err(error) if es_rechazo_de_negocio(&error) => RespuestaServidor::ResultadoReserva(
                 ReservarResponseJson::fallida(error.to_string()),
             ),
@@ -292,14 +455,14 @@ impl SesionCliente {
     /// La recaudación de un evento es el precio por asiento por las entradas vendidas, igual
     /// que el monto que se cobra en cada compra.
     fn analytics(&self) -> RespuestaServidor {
-        match self.cache_analytics.obtener(ahora_unix_ms()) {
-            Ok(foto) => {
+        match self.recolectar_resumenes(ahora_unix_ms()) {
+            Ok((resumenes, edad_ms)) => {
                 let mut respuesta = AnalyticsResponseJson::nuevo(
-                    foto.resumenes.iter().map(evento_analytics_json).collect(),
+                    resumenes.iter().map(evento_analytics_json).collect(),
                     compras_analytics_json(&self.estadisticas.resumen()),
                 );
-                if self.cache_analytics.esta_activa() {
-                    respuesta = respuesta.con_edad_ms(foto.edad_ms());
+                if let Some(edad) = edad_ms {
+                    respuesta = respuesta.con_edad_ms(edad);
                 }
                 RespuestaServidor::Analytics(respuesta)
             }
@@ -351,27 +514,39 @@ impl SesionCliente {
     /// escrituras (`ReservarAsientos`, `ValidarIngreso`) y `ConsultarAnalytics` requieren que
     /// el nodo local sea Líder activo y no esté en barrera de promoción.
     pub fn procesar_solicitud(&self, solicitud: SolicitudCliente) -> RespuestaServidor {
-        let requiere_lider = matches!(
-            solicitud,
-            SolicitudCliente::ReservarAsientos(_)
-                | SolicitudCliente::ValidarIngreso(_)
-                | SolicitudCliente::ConsultarAnalytics
-        );
-        if requiere_lider {
-            if let Some(redireccion) = self.redireccion() {
-                return redireccion;
+        match &solicitud {
+            SolicitudCliente::ReservarAsientos(req) => {
+                if let Some(redireccion) = self.redireccion_para_evento(Some(req.evento_id), true) {
+                    return redireccion;
+                }
             }
+            SolicitudCliente::ValidarIngreso(req) => {
+                if let Some(redireccion) = self.redireccion_para_evento(Some(req.evento_id), true) {
+                    return redireccion;
+                }
+            }
+            SolicitudCliente::SugerirAsientos(req) => {
+                if let Some(redireccion) = self.redireccion_para_evento(Some(req.evento_id), false)
+                {
+                    return redireccion;
+                }
+            }
+            SolicitudCliente::ConsultarAnalytics if self.ubicacion_shard.is_none() => {
+                if let Some(redireccion) = self.redireccion_para_evento(None, true) {
+                    return redireccion;
+                }
+            }
+            _ => {}
         }
 
         match solicitud {
             SolicitudCliente::ConsultarEstado => self.estado_nodo(),
             SolicitudCliente::ConsultarAnalytics => self.analytics(),
             SolicitudCliente::ListarEventos => self
-                .cache_analytics
-                .obtener(ahora_unix_ms())
-                .map(|foto| {
+                .recolectar_resumenes(ahora_unix_ms())
+                .map(|(resumenes, _)| {
                     RespuestaServidor::EventosListados(ListarEventosResponseJson::nuevo(
-                        foto.resumenes.iter().map(evento_resumen_json).collect(),
+                        resumenes.iter().map(evento_resumen_json).collect(),
                     ))
                 })
                 .unwrap_or_else(|error| RespuestaServidor::error(error.to_string())),

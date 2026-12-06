@@ -15,7 +15,7 @@ pub struct LineaTraza {
     pub etiqueta: String,
     /// Resumen de la solicitud, por ejemplo `ValidarIngreso evento=1 ticket=EV1-S1-P1 molinete=2`.
     pub solicitud: String,
-    /// Resumen de la respuesta, por ejemplo `INGRESO DENEGADO: ...`.
+    /// Resumen de la respuesta, por ejemplo `INGRESO DENEGADO:...`.
     pub respuesta: String,
     /// Lo que tardó el nodo en resolverla.
     pub duracion: Duration,
@@ -55,7 +55,7 @@ fn operacion(solicitud: &str) -> &str {
 
 /// Clase de resultado de una respuesta, sin los datos propios de cada petición.
 ///
-/// `COMPRA RECHAZADA: el asiento 3 ...` y `COMPRA RECHAZADA: el asiento 9 ...` son la misma
+/// `COMPRA RECHAZADA: el asiento 3...` y `COMPRA RECHAZADA: el asiento 9...` son la misma
 /// clase, y `COMPRA OK TX-1-P2 (3 ticket(s))` y `COMPRA OK TX-1-P7 (1 ticket(s))`, también.
 fn clase_de_resultado(respuesta: &str) -> String {
     let mut palabras = respuesta.split_whitespace();

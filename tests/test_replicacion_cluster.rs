@@ -100,9 +100,16 @@ fn replicacion_quorum_mayoria_replica_disco_ram_y_tolera_una_caida() {
         .validar_ingreso(1, &tickets[0].ticket_id, 7)
         .expect("molinete con quórum"));
 
-    // El Follower vivo debe tener los 3 registros en disco, el mismo estado en RAM y pedido = 1
+    // El Follower vivo debe tener los 3 registros en disco y recibir el `AvanzarCommit(3)` en RAM.
     assert_eq!(rec_follower.motor_wal.wal().ultimo_seq(1).unwrap(), 3);
     assert_eq!(*contador_follower.lock().unwrap(), 1);
+    let inicio_espera = Instant::now();
+    while rec_follower.motor_wal.commit_seq(1) < 3
+        && inicio_espera.elapsed() < Duration::from_millis(500)
+    {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(rec_follower.motor_wal.commit_seq(1), 3);
     // El ticket 0 ya fue consumido en RAM del Follower; el ticket 1 sigue válido
     assert!(!rec_follower
         .motor
@@ -112,9 +119,10 @@ fn replicacion_quorum_mayoria_replica_disco_ram_y_tolera_una_caida() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Si se pierde el quórum (0 ACKs en cluster de 3 nodos), el Líder aborta y revierte RAM.
+/// Regla: si se pierde el quórum (0 ACKs en cluster de 3 nodos), el líder responde
+/// `OperacionIncierta`, NO trunca el WAL ni reutiliza `seq`, y el siguiente pedido usa `seq = 2`.
 #[test]
-fn replicacion_sin_quorum_aborta_y_revierte_reserva_en_ram() {
+fn replicacion_sin_quorum_responde_incierto_y_no_reutiliza_seq() {
     let dir = dir_temporal("sin_quorum");
     let nodos = vec![
         NodoPar::nuevo(1, "127.0.0.1", 0, 0),
@@ -133,18 +141,21 @@ fn replicacion_sin_quorum_aborta_y_revierte_reserva_en_ram() {
     )
     .expect("motor lider");
 
-    // Sin ningún follower respondiendo, la reserva debe fallar
-    assert!(rec_lider
+    // Sin ningún follower respondiendo, la reserva devuelve OperacionIncierta sin truncar seq=1.
+    let err = rec_lider
         .motor
         .reservar_asientos(1, &[1, 2], 1, 10_000)
-        .is_err());
+        .expect_err("sin quórum debe responder OperacionIncierta");
+    assert!(matches!(
+        err,
+        tp_besteffort::dominio::ErrorReserva::OperacionIncierta(_)
+    ));
+    assert_eq!(rec_lider.motor_wal.wal().ultimo_seq(1).unwrap(), 1);
+    assert_eq!(rec_lider.motor_wal.commit_seq(1), 0);
 
-    // Al revertirse la reserva en RAM y truncar el WAL local, los 4 asientos siguen libres
-    // y el WAL del Líder queda en seq = 0 (coherente con RAM y Followers).
-    let resumen = rec_lider.motor.listar_eventos(10_000).expect("listar");
-    assert_eq!(resumen[0].libres, 4);
-    assert_eq!(rec_lider.motor_wal.wal().ultimo_seq(1).unwrap(), 0);
-    assert!(rec_lider.motor_wal.wal().leer_evento(1).unwrap().is_empty());
+    // La siguiente operación sobre otros asientos usa seq=2 (nunca reutiliza seq=1).
+    let _ = rec_lider.motor.reservar_asientos(1, &[3], 2, 10_500);
+    assert_eq!(rec_lider.motor_wal.wal().ultimo_seq(1).unwrap(), 2);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -353,10 +364,11 @@ fn gap_en_sync_wal_dispara_catchup_reactivo() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Verifica el Write-Ahead real en `validar_ingreso`: si falla el quórum al validar un ticket,
-/// el ticket NO se consume en RAM y el WAL local se trunca sin dejar un ingreso fantasma.
+/// Verifica + en `validar_ingreso`: si falla el quórum al validar un ticket, el ticket
+/// queda en `Validando` (no consumido ni reutilizable concurrentemente) y el WAL conserva `seq = 3`
+/// sin reutilizarlo; al recuperarse el quórum con una operación posterior, ambos se comprometen.
 #[test]
-fn validar_ingreso_sin_quorum_no_consume_ticket_en_ram_ni_wal() {
+fn validar_ingreso_sin_quorum_responde_incierto_y_no_consume_sin_commit() {
     struct ReplicadorConInterruptor(Arc<AtomicBool>);
     impl ReplicadorWal for ReplicadorConInterruptor {
         fn replicar(
@@ -390,21 +402,26 @@ fn validar_ingreso_sin_quorum_no_consume_ticket_en_ram_ni_wal() {
     let tickets = rec.motor.confirmar_reserva(1, 1).unwrap();
     assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 2);
 
-    // Cortamos el quórum antes de validar el ingreso.
+    // Cortamos el quórum antes de validar el ingreso: devuelve OperacionIncierta y no revoca seq=3.
     interruptor.store(false, Ordering::Release);
-    assert!(rec
+    let err = rec
         .motor
         .validar_ingreso(1, &tickets[0].ticket_id, 1)
-        .is_err());
-
-    // El WAL sigue en seq = 2 y el ticket sigue disponible en RAM.
-    assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 2);
-    interruptor.store(true, Ordering::Release);
-    assert!(rec
-        .motor
-        .validar_ingreso(1, &tickets[0].ticket_id, 1)
-        .unwrap());
+        .expect_err("sin quórum debe responder OperacionIncierta");
+    assert!(matches!(
+        err,
+        tp_besteffort::dominio::ErrorReserva::OperacionIncierta(_)
+    ));
     assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 3);
+    // Mientras está en Validando, otro molinete no puede validarlo en paralelo.
+    assert!(!rec.motor.puede_ingresar(1, &tickets[0].ticket_id).unwrap());
+
+    // Al recuperarse el quórum y comprometerse seq=4, el ingreso pendiente (seq=3) se completa.
+    interruptor.store(true, Ordering::Release);
+    rec.motor.reservar_asientos(1, &[2], 2, 11_000).unwrap();
+    let resumen = rec.motor.listar_eventos(11_000).unwrap();
+    assert_eq!(resumen[0].ingresados, 1);
+    assert_eq!(rec.motor_wal.wal().ultimo_seq(1).unwrap(), 4);
 
     let _ = fs::remove_dir_all(&dir);
 }

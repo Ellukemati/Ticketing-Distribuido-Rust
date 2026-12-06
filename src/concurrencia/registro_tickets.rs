@@ -12,6 +12,9 @@ const ESTADO_EMITIDO: u8 = 1;
 /// El ticket ya fue consumido en un molinete; no puede volver a habilitarse.
 const ESTADO_USADO: u8 = 2;
 
+/// El ticket está siendo validado en un molinete mientras su ingreso se persiste/replica.
+const ESTADO_VALIDANDO: u8 = 3;
+
 /// Registro de entradas de un único evento, completamente *lock-free* para los molinetes.
 ///
 /// Aprovecha dos propiedades del dominio:
@@ -143,6 +146,91 @@ impl RegistroTickets {
             true
         } else {
             false
+        }
+    }
+
+    /// Fase 1: transiciona atómicamente `EMITIDO` → `VALIDANDO` sin tomar locks.
+    ///
+    /// Devuelve `true` solo al hilo que gana el CAS, evitando que otro molinete valide el mismo
+    /// ticket mientras se persiste y replica en el WAL.
+    pub fn preparar_validacion(&self, ticket_id: &str) -> bool {
+        let Some((pos, pedido)) = self.parsear_ticket(ticket_id) else {
+            return false;
+        };
+        if self.estados[pos].load(Ordering::Acquire) != ESTADO_EMITIDO {
+            return false;
+        }
+        if self.duenos[pos].load(Ordering::Relaxed) != pedido {
+            return false;
+        }
+        self.estados[pos]
+            .compare_exchange(
+                ESTADO_EMITIDO,
+                ESTADO_VALIDANDO,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    /// Fase 2 (infalible): promueve `VALIDANDO` (o `EMITIDO` en replay/follower) a `USADO`.
+    pub fn completar_validacion(&self, ticket_id: &str) {
+        let Some((pos, pedido)) = self.parsear_ticket(ticket_id) else {
+            return;
+        };
+        if self.duenos[pos].load(Ordering::Relaxed) != pedido {
+            return;
+        }
+        if self.estados[pos]
+            .compare_exchange(
+                ESTADO_VALIDANDO,
+                ESTADO_USADO,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+            || self.estados[pos]
+                .compare_exchange(
+                    ESTADO_EMITIDO,
+                    ESTADO_USADO,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            self.ingresados.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Reversión de una validación tentativa (`VALIDANDO` → `EMITIDO`) si no llegó a enviarse.
+    pub fn descartar_validacion(&self, ticket_id: &str) {
+        let Some((pos, pedido)) = self.parsear_ticket(ticket_id) else {
+            return;
+        };
+        if self.duenos[pos].load(Ordering::Relaxed) != pedido {
+            return;
+        }
+        let _ = self.estados[pos].compare_exchange(
+            ESTADO_VALIDANDO,
+            ESTADO_EMITIDO,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+
+    /// Reinicia completamente el registro con `tickets` recuperados (usado al truncar/reconstruir
+    /// un único evento tras una divergencia en reincorporación).
+    pub fn reemplazar_desde_tickets<'a>(&self, tickets: impl IntoIterator<Item = &'a Ticket>) {
+        for pos in 0..self.estados.len() {
+            self.estados[pos].store(ESTADO_NO_EMITIDO, Ordering::Release);
+            self.duenos[pos].store(0, Ordering::Relaxed);
+        }
+        self.ingresados.store(0, Ordering::Relaxed);
+        for ticket in tickets {
+            if ticket.evento_id != self.evento_id {
+                continue;
+            }
+            self.restaurar(ticket.asiento_id, ticket.pedido_id, ticket.usado);
         }
     }
 

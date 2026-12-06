@@ -259,9 +259,9 @@ consultas de analytics y cartelera en `SesionCliente`):
   hilos adicionales y sin riesgo de deadlock.
 - Mantiene claro el mapa de modelos de concurrencia del sistema:
   - **Eventos (asientos + molinetes + analytics):** `MotorDesacoplado` (`Mutex<Evento>`
-    + `RegistroTickets` *lock-free*) + `CacheAnalytics` (foto compartida).
+    y `RegistroTickets` *lock-free*) + `CacheAnalytics` (foto compartida).
   - **Plano de control del cluster:** modelo de actores en `NodoControl`.
-  - **Red de clientes:** Tokio `async` + `spawn_blocking` acotado con `Semaphore(1024)`.
+  - **Red de clientes:** Tokio `async` + `spawn_blocking` hacia `SesionCliente`.
   - **`MotorMutex` y `MotorMpsc`:** se conservan en el repositorio únicamente como
     variantes evaluadas de referencia y prueba diferencial.
 

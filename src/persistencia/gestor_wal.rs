@@ -1,27 +1,27 @@
-//! Gestor concurrente de Sharded WAL (un archivo y lock independiente por evento).
+//! Gestor del Sharded WAL: lecturas *lock-free* en streaming y escrituras vía [`EscritorWal`].
 
 use crate::constantes::{PREFIJO_WAL_EVENTO, PRESUPUESTO_BYTES_SYNC};
 use crate::persistencia::error_persistencia::ErrorPersistencia;
+use crate::persistencia::escritor_wal::EscritorWal;
+use crate::persistencia::estado_compra_wal::EstadoCompraWal;
 use crate::persistencia::registro_wal_evento::RegistroWalEvento;
 use crate::persistencia::tipo_operacion_wal::TipoOperacionWal;
 use crate::persistencia::wal_evento::WalEvento;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
-/// Gestor thread-safe de archivos WAL particionados por `evento_id`.
+/// Gestor concurrente del Sharded WAL sin `Mutex<WalEvento>`.
 ///
-/// # Estrategia de Concurrencia (Sin Deadlocks)
-/// - El mapa de eventos está protegido por un `RwLock` y guarda `Arc<Mutex<WalEvento>>`.
-/// - Para escribir en el WAL de un evento, primero se obtiene y clona el `Arc` bajo el lock del
-///   mapa y **se suelta el `RwLock` antes de tomar el `Mutex` del archivo**.
-/// - Al nunca sostener dos locks a la vez ni bloquear eventos distintos entre sí, las escrituras
-///   sobre diferentes eventos avanzan en paralelo y es imposible formar espera circular.
+/// # Separación lecturas / escrituras
+/// - **Lecturas (`leer_evento`, `leer_desde_seq`, `ultimo_seq`, `registros_faltantes`,
+///   `consultar_estado_compra`):** acceden al archivo NDJSON en streaming de solo lectura sin
+///   tomar ningún lock; nunca esperan al `fsync` del escritor.
+/// - **Escrituras:** se canalizan a través del actor único [`EscritorWal`] con *group commit*.
 pub struct GestorWal {
     directorio: PathBuf,
-    sincronizar_disco: bool,
-    wals: RwLock<HashMap<u32, Arc<Mutex<WalEvento>>>>,
+    escritor: EscritorWal,
 }
 
 impl GestorWal {
@@ -31,9 +31,6 @@ impl GestorWal {
     }
 
     /// Crea un gestor aislado para un nodo específico en `{dir_base}/nodo_{id_nodo}/`.
-    ///
-    /// Evita colisiones de archivos WAL cuando múltiples instancias de `nodo_backend` corren
-    /// en la misma máquina simulando discos independientes.
     pub fn para_nodo(dir_base: impl AsRef<Path>, id_nodo: u32) -> Result<Self, ErrorPersistencia> {
         let dir_nodo = dir_base.as_ref().join(format!("nodo_{id_nodo}"));
         Self::nuevo(dir_nodo)
@@ -44,12 +41,22 @@ impl GestorWal {
         directorio: impl Into<PathBuf>,
         sincronizar_disco: bool,
     ) -> Result<Self, ErrorPersistencia> {
+        Self::nuevo_con_demora(directorio, sincronizar_disco, Duration::ZERO)
+    }
+
+    /// Crea un gestor con una demora artificial de `fsync` (para tests de disco lento).
+    pub fn nuevo_con_demora(
+        directorio: impl Into<PathBuf>,
+        sincronizar_disco: bool,
+        demora_fsync: Duration,
+    ) -> Result<Self, ErrorPersistencia> {
         let directorio = directorio.into();
         fs::create_dir_all(&directorio)?;
+        let escritor =
+            EscritorWal::iniciar_con_demora(directorio.clone(), sincronizar_disco, demora_fsync);
         Ok(Self {
             directorio,
-            sincronizar_disco,
-            wals: RwLock::new(HashMap::new()),
+            escritor,
         })
     }
 
@@ -58,12 +65,17 @@ impl GestorWal {
         &self.directorio
     }
 
+    /// Referencia al actor [`EscritorWal`] que serializa escrituras con *group commit*.
+    pub fn escritor(&self) -> &EscritorWal {
+        &self.escritor
+    }
+
     /// Ruta del archivo WAL correspondiente a `evento_id`.
     pub fn ruta_wal_evento(&self, evento_id: u32) -> PathBuf {
         WalEvento::ruta_para_evento(&self.directorio, evento_id)
     }
 
-    /// Persiste una nueva mutación en el WAL del evento y devuelve el registro con su `seq`.
+    /// Persiste una nueva mutación a través del actor escritor y devuelve el registro con su `seq`.
     pub fn registrar(
         &self,
         evento_id: u32,
@@ -71,92 +83,117 @@ impl GestorWal {
         transaccion_id: impl Into<String>,
         tipo: TipoOperacionWal,
     ) -> Result<RegistroWalEvento, ErrorPersistencia> {
-        let wal = self.obtener_o_abrir_wal(evento_id)?;
-        let mut guard = wal.lock()?;
-        guard.registrar(timestamp, transaccion_id, tipo)
+        let (reg, _) =
+            self.escritor
+                .escribir_local(evento_id, timestamp, transaccion_id.into(), tipo)?;
+        let _ = self.escritor.avanzar_commit(evento_id, reg.epoca, reg.seq);
+        Ok(reg)
     }
 
-    /// Persiste una nueva mutación y devuelve el registro junto con el offset previo en bytes,
-    /// permitiendo revertirla con [`revertir_ultimo`](Self::revertir_ultimo) si falla el quórum.
-    pub fn registrar_con_offset(
-        &self,
-        evento_id: u32,
-        timestamp: u64,
-        transaccion_id: impl Into<String>,
-        tipo: TipoOperacionWal,
-    ) -> Result<(RegistroWalEvento, u64), ErrorPersistencia> {
-        let wal = self.obtener_o_abrir_wal(evento_id)?;
-        let mut guard = wal.lock()?;
-        guard.registrar_con_offset(timestamp, transaccion_id, tipo)
-    }
-
-    /// Revierte el último registro escrito en el WAL de `evento_id` truncando hasta
-    /// `offset_previo` y restaurando `ultimo_seq` a `seq_previo`.
-    pub fn revertir_ultimo(
-        &self,
-        evento_id: u32,
-        offset_previo: u64,
-        seq_previo: u64,
-    ) -> Result<(), ErrorPersistencia> {
-        let wal = self.obtener_o_abrir_wal(evento_id)?;
-        let mut guard = wal.lock()?;
-        guard.truncar_hasta(offset_previo, seq_previo)
-    }
-
-    /// Persiste en disco un registro replicado desde el Líder (operación idempotente por `seq`).
+    /// Persiste en disco un registro replicado desde el líder (idempotente por `(seq, epoca)`).
     ///
-    /// Devuelve `Ok(true)` si el registro era nuevo y se persistió, o `Ok(false)` si ya existía.
+    /// Devuelve `Ok(true)` si era nuevo o avanzó el log, o `Ok(false)` si ya existía con igual época.
     pub fn aplicar_replicado(
         &self,
         registro: &RegistroWalEvento,
     ) -> Result<bool, ErrorPersistencia> {
-        let wal = self.obtener_o_abrir_wal(registro.evento_id)?;
-        let mut guard = wal.lock()?;
-        guard.aplicar_replicado(registro)
+        let antes = self.ultimo_seq(registro.evento_id)?;
+        let _ = self
+            .escritor
+            .aplicar_replicado(registro.clone(), registro.seq)?;
+        let despues = self.ultimo_seq(registro.evento_id)?;
+        Ok(despues > antes)
     }
 
-    /// Igual que [`aplicar_replicado`](Self::aplicar_replicado), devolviendo `Ok(Some(offset_previo))`
-    /// cuando el registro era nuevo para permitir revertirlo si falla la mutación en RAM.
-    pub fn aplicar_replicado_con_offset(
-        &self,
-        registro: &RegistroWalEvento,
-    ) -> Result<Option<u64>, ErrorPersistencia> {
-        let wal = self.obtener_o_abrir_wal(registro.evento_id)?;
-        let mut guard = wal.lock()?;
-        guard.aplicar_replicado_con_offset(registro)
+    /// Actualiza la época activa para futuras escrituras locales y fencing.
+    pub fn actualizar_epoca(&self, epoca: u64) {
+        self.escritor.actualizar_epoca(epoca);
+    }
+
+    /// Trunca el archivo WAL de `evento_id` conservando solo `seq <= hasta_seq`.
+    pub fn truncar_a_seq(&self, evento_id: u32, hasta_seq: u64) -> Result<(), ErrorPersistencia> {
+        self.escritor.truncar_hasta(evento_id, hasta_seq)
     }
 
     /// Devuelve el último número de secuencia persistido para `evento_id` (`0` si no hay registros).
+    ///
+    /// Lectura pura en streaming: nunca espera al `fsync` del escritor.
     pub fn ultimo_seq(&self, evento_id: u32) -> Result<u64, ErrorPersistencia> {
-        let wal = self.obtener_o_abrir_wal(evento_id)?;
-        let guard = wal.lock()?;
-        Ok(guard.ultimo_seq())
+        let ruta = self.ruta_wal_evento(evento_id);
+        Ok(WalEvento::leer_seq_y_epoca_en_ruta(ruta)?.0)
     }
 
-    /// Lee todos los registros válidos del WAL de `evento_id` desde disco bajo su `Mutex`.
+    /// Devuelve `(ultimo_seq, ultima_epoca)` persistidos para `evento_id` sin tomar locks.
+    pub fn ultimo_seq_y_epoca(&self, evento_id: u32) -> Result<(u64, u64), ErrorPersistencia> {
+        let ruta = self.ruta_wal_evento(evento_id);
+        WalEvento::leer_seq_y_epoca_en_ruta(ruta)
+    }
+
+    /// Lee todos los registros válidos del WAL de `evento_id` desde disco sin locks.
     pub fn leer_evento(&self, evento_id: u32) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
         let ruta = self.ruta_wal_evento(evento_id);
-        if !ruta.exists() {
-            return Ok(Vec::new());
-        }
-        let wal = self.obtener_o_abrir_wal(evento_id)?;
-        let guard = wal.lock()?;
-        guard.leer_todos()
+        WalEvento::leer_registros_desde_ruta(ruta)
     }
 
-    /// Devuelve todos los registros del WAL de `evento_id` con `seq > desde_seq` en streaming.
+    /// Devuelve todos los registros del WAL de `evento_id` con `seq > desde_seq` en streaming sin locks.
     pub fn leer_desde_seq(
         &self,
         evento_id: u32,
         desde_seq: u64,
     ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
         let ruta = self.ruta_wal_evento(evento_id);
+        WalEvento::leer_desde_seq_en_ruta(ruta, desde_seq)
+    }
+
+    /// Consulta el estado histórico de `transaccion_id` en el WAL de `evento_id` (sin locks).
+    ///
+    /// Permite a [`ResolutorHuerfanas`](crate::persistencia::ResolutorHuerfanas) y reintentos
+    /// distinguir una compra ya confirmada de una inexistente o cancelada sin guardar el historial
+    /// en `Evento`.
+    pub fn consultar_estado_compra(
+        &self,
+        evento_id: u32,
+        transaccion_id: &str,
+    ) -> Result<EstadoCompraWal, ErrorPersistencia> {
+        let ruta = self.ruta_wal_evento(evento_id);
         if !ruta.exists() {
-            return Ok(Vec::new());
+            return Ok(EstadoCompraWal::Inexistente);
         }
-        let wal = self.obtener_o_abrir_wal(evento_id)?;
-        let guard = wal.lock()?;
-        guard.leer_desde_seq(desde_seq)
+        let mut estado = EstadoCompraWal::Inexistente;
+        WalEvento::recorrer_streaming(&ruta, |reg| {
+            if reg.transaccion_id != transaccion_id {
+                return;
+            }
+            match reg.tipo {
+                TipoOperacionWal::ReservaTemporal {
+                    cliente_id,
+                    monto,
+                    asientos,
+                    expira_ts,
+                } => {
+                    estado = EstadoCompraWal::Reservada {
+                        asientos,
+                        expira_ts,
+                        cliente_id,
+                        monto,
+                    };
+                }
+                TipoOperacionWal::VentaConfirmada {
+                    asientos,
+                    ticket_ids,
+                } => {
+                    estado = EstadoCompraWal::Confirmada {
+                        asientos,
+                        ticket_ids,
+                    };
+                }
+                TipoOperacionWal::ReservaCancelada { .. } => {
+                    estado = EstadoCompraWal::Cancelada;
+                }
+                TipoOperacionWal::MolineteIngreso { .. } => {}
+            }
+        })?;
+        Ok(estado)
     }
 
     /// Devuelve el mapa `{ evento_id -> ultimo_seq }` de todos los eventos presentes en disco.
@@ -170,7 +207,65 @@ impl GestorWal {
         Ok(progreso)
     }
 
-    /// Suma de `ultimo_seq` de todos los eventos locales, usada para comparar frescura en elecciones.
+    /// Devuelve el mapa `{ evento_id -> (ultimo_seq, ultima_epoca) }` para detectar divergencias.
+    pub fn progreso_local_con_epoca(&self) -> Result<HashMap<u32, (u64, u64)>, ErrorPersistencia> {
+        let eventos = self.listar_eventos_en_disco()?;
+        let mut progreso = HashMap::with_capacity(eventos.len());
+        for evento_id in eventos {
+            let par = self.ultimo_seq_y_epoca(evento_id)?;
+            progreso.insert(evento_id, par);
+        }
+        Ok(progreso)
+    }
+
+    /// Verifica si el par `(seq_remoto, epoca_remota)` de un follower diverge del log local.
+    ///
+    /// Solo reporta divergencia cuando el nodo local tiene autoridad (época mayor) sobre el
+    /// sufijo del solicitante:
+    /// - Si el registro local en `seq_remoto` tiene una época estrictamente mayor a `epoca_remota`.
+    /// - Si `seq_remoto` excede nuestro `ultimo_seq` y nuestra `epoca_maxima` es estrictamente
+    ///   mayor a `epoca_remota` (caso de líder depuesto con sufijo no comprometido).
+    pub fn detectar_divergencia(
+        &self,
+        evento_id: u32,
+        seq_remoto: u64,
+        epoca_remota: u64,
+    ) -> Result<Option<u64>, ErrorPersistencia> {
+        if seq_remoto == 0 {
+            return Ok(None);
+        }
+        let epoca_meta = WalEvento::leer_epoca_maxima_en_dir(&self.directorio, evento_id);
+        let ruta = self.ruta_wal_evento(evento_id);
+        if !ruta.exists() {
+            return if epoca_meta > epoca_remota {
+                Ok(Some(0))
+            } else {
+                Ok(None)
+            };
+        }
+        let mut ultimo_comun = 0u64;
+        let mut epoca_max_local = epoca_meta;
+        let mut epoca_en_seq: Option<u64> = None;
+        WalEvento::recorrer_streaming(&ruta, |reg| {
+            if reg.epoca > epoca_max_local {
+                epoca_max_local = reg.epoca;
+            }
+            if reg.seq == seq_remoto {
+                epoca_en_seq = Some(reg.epoca);
+            }
+            if reg.seq < seq_remoto && reg.epoca <= epoca_remota {
+                ultimo_comun = reg.seq;
+            }
+        })?;
+        match epoca_en_seq {
+            Some(ep_local) if ep_local > epoca_remota => Ok(Some(ultimo_comun)),
+            Some(_) => Ok(None),
+            None if epoca_max_local > epoca_remota => Ok(Some(ultimo_comun)),
+            None => Ok(None),
+        }
+    }
+
+    /// Suma de `ultimo_seq` de todos los eventos locales.
     pub fn total_seq(&self) -> u64 {
         self.progreso_local()
             .map(|mapa| mapa.values().copied().fold(0u64, u64::saturating_add))
@@ -178,11 +273,21 @@ impl GestorWal {
     }
 
     /// Recolecta hasta `max_registros` registros faltantes respecto a `progreso_remoto`,
-    /// respetando además un presupuesto de bytes serializados (`48 KiB`) para no exceder el
-    /// límite de línea de control (`64 KiB`).
+    /// respetando el presupuesto de bytes serializados (`48 KiB`).
     pub fn registros_faltantes(
         &self,
         progreso_remoto: &HashMap<u32, u64>,
+        max_registros: usize,
+    ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
+        self.registros_faltantes_filtrados(progreso_remoto, None, max_registros)
+    }
+
+    /// Recolecta registros faltantes opcionalmente restringidos a los eventos de `eventos_filtro`
+    /// (usado por sharding en `PedirSync`).
+    pub fn registros_faltantes_filtrados(
+        &self,
+        progreso_remoto: &HashMap<u32, u64>,
+        eventos_filtro: Option<&[u32]>,
         max_registros: usize,
     ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
         let eventos = self.listar_eventos_en_disco()?;
@@ -190,6 +295,11 @@ impl GestorWal {
         let mut bytes_acumulados: usize = 0;
 
         for evento_id in eventos {
+            if let Some(filtro) = eventos_filtro {
+                if !filtro.contains(&evento_id) {
+                    continue;
+                }
+            }
             if faltantes.len() >= max_registros {
                 break;
             }
@@ -230,29 +340,5 @@ impl GestorWal {
         }
         eventos.sort_unstable();
         Ok(eventos)
-    }
-
-    /// Obtiene el `Arc<Mutex<WalEvento>>` del mapa o abre el archivo si es la primera vez.
-    fn obtener_o_abrir_wal(
-        &self,
-        evento_id: u32,
-    ) -> Result<Arc<Mutex<WalEvento>>, ErrorPersistencia> {
-        {
-            let lectura = self.wals.read()?;
-            if let Some(wal) = lectura.get(&evento_id) {
-                return Ok(Arc::clone(wal));
-            }
-        }
-
-        let mut escritura = self.wals.write()?;
-        if let Some(wal) = escritura.get(&evento_id) {
-            return Ok(Arc::clone(wal));
-        }
-
-        let wal =
-            WalEvento::abrir_con_opciones(&self.directorio, evento_id, self.sincronizar_disco)?;
-        let compartido = Arc::new(Mutex::new(wal));
-        escritura.insert(evento_id, Arc::clone(&compartido));
-        Ok(compartido)
     }
 }

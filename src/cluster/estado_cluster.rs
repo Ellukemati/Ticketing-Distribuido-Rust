@@ -111,6 +111,14 @@ impl EstadoCluster {
             .map(NodoPar::direccion_clientes)
     }
 
+    /// Devuelve la lista ordenada de identificadores de nodos actualmente considerados vivos.
+    ///
+    /// Hasta que el plano de control incorpore la vista dinámica `(ronda, vivos)` en
+    /// `Eleccion`/`Coordinador`, devuelve todos los miembros configurados en orden de anillo.
+    pub fn ids_vivos(&self) -> Vec<u32> {
+        self.miembros.keys().copied().collect()
+    }
+
     /// Devuelve la información de red del nodo local.
     fn nodo_propio(&self) -> &NodoPar {
         &self.miembros[&self.id_propio]

@@ -32,10 +32,13 @@ pub enum RespuestaServidor {
     /// Ambos campos son `None` mientras hay una elección en curso: el cliente debe
     /// esperar y probar otro nodo.
     NoSoyLider {
-        /// Identificador del líder conocido.
+        /// Identificador del líder o líder de shard conocido.
         lider_id: Option<u32>,
-        /// Dirección `host:puerto` donde el líder atiende clientes.
+        /// Dirección `host:puerto` donde el líder o líder atiende clientes.
         direccion: Option<String>,
+        /// Evento al que aplica la redirección en modo sharding por evento.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evento_id: Option<u32>,
     },
     /// La petición no pudo procesarse (JSON inválido, evento inexistente, etc.).
     Error {
@@ -57,6 +60,20 @@ impl RespuestaServidor {
         Self::NoSoyLider {
             lider_id,
             direccion,
+            evento_id: None,
+        }
+    }
+
+    /// Construye la redirección hacia el líder de un `evento_id` específico.
+    pub fn no_soy_lider_para_evento(
+        lider_id: Option<u32>,
+        direccion: Option<String>,
+        evento_id: u32,
+    ) -> Self {
+        Self::NoSoyLider {
+            lider_id,
+            direccion,
+            evento_id: Some(evento_id),
         }
     }
 }

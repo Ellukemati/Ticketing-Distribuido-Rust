@@ -21,7 +21,7 @@ use std::time::Duration;
 /// - **Primera foto síncrona:** al crearse con `ttl > 0`, toma una foto inicial del motor para que
 ///   la caché nunca arranque vacía.
 /// - **Sin hilos extra (refresco perezoso de turno único):** los lectores dentro del `ttl` solo
-///   toman `read()` sobre la foto, clonan el [`Arc`] y sueltan el lock antes de serializar. Al
+///   toman `read` sobre la foto, clonan el [`Arc`] y sueltan el lock antes de serializar. Al
 ///   vencer el `ttl`, un único lector gana el turno con `compare_exchange` sobre `refrescando` y
 ///   consulta el motor; los demás lectores concurrentes reciben de inmediato la foto anterior sin
 ///   esperar.

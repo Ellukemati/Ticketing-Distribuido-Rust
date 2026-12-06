@@ -25,7 +25,7 @@ Documento de referencia para el informe final y la defensa oral. Reúne los camb
 - **Lecturas en Followers (`SesionCliente`):** los Followers atienden localmente consultas de solo lectura (`ConsultarEstado`, `ListarEventos` y `SugerirAsientos`) sobre su réplica sincronizada (consistencia eventual), descargando al Líder sin riesgo de sobreventa porque toda escritura (`ReservarAsientos`, `ValidarIngreso`) y `ConsultarAnalytics` se redirigen al Líder.
 - **Apagado ordenado (`SIGINT`/`SIGTERM`) y concurrencia acotada:**
   - `nodo_backend` escucha `SIGINT` (`Ctrl+C`) y `SIGTERM` mediante `tokio::signal` para detener `ServidorTcpAsync` limpiamente y drenar `NotificadorMailEnCola`.
-  - `ServidorTcpAsync` aplica contrapresión real con `Semaphore(1024)` (`acquire_owned().await` antes de `accept()`, encolando excedentes en el backlog TCP sin descartar clientes), timeouts de lectura/escritura (`60 s`) y tolera errores transitorios en `accept()`.
+  - `ServidorTcpAsync` atiende cada conexión en una tarea Tokio liviana sin tope artificial de conexiones, aplicando timeouts de lectura/escritura (`60 s`), tope de `64 KiB` por línea y tolerancia a errores transitorios en `accept()`.
   - `ServidorControl` acota conexiones concurrentes (`128`, blindadas con `catch_unwind`) con timeout de inactividad de `60 s`; `MotorMpsc` usa canales acotados `sync_channel(4096)` y fan-out paralelo en `listar_eventos`.
 - **Hardening de mocks, clientes, constantes y CLI:**
   - `ServidorMockPagos` y `ServidorMockMail` aplican timeouts TCP (`30 s`), tope de bytes al leer, reutilizan el `File` de log, eliminan `try_clone()`, sacan `println!` del lock de caché, usan desalojo FIFO en el caché de idempotencia (`100 000` entradas) y responden error ante JSON inválido.
