@@ -1,6 +1,7 @@
 //! Ubicación determinística de shards por evento sobre el anillo del cluster.
 
 use crate::cluster::nodo_par::NodoPar;
+use std::collections::BTreeSet;
 
 /// Función determinística de asignación de réplicas y líder de shard por `evento_id`.
 ///
@@ -91,6 +92,9 @@ impl UbicacionShard {
     }
 
     /// Verifica si el conjunto `vivos` conforma una vista válida (mayoría estricta del cluster).
+    ///
+    /// Cuenta cada identificador de la membresía una sola vez: repetirlo no alcanza
+    /// para inflar el quórum. Los ids que no pertenecen al anillo no suman.
     pub fn tiene_quorum_vista(&self, vivos: &[u32]) -> bool {
         let n = self.nodos_ordenados.len();
         if n == 0 {
@@ -98,8 +102,10 @@ impl UbicacionShard {
         }
         let vivos_validos = vivos
             .iter()
+            .copied()
             .filter(|id| self.nodos_ordenados.contains(id))
-            .count();
+            .collect::<BTreeSet<_>>()
+            .len();
         vivos_validos > n / 2
     }
 
@@ -126,6 +132,28 @@ impl UbicacionShard {
             .iter()
             .copied()
             .filter(|&ev| self.es_replica(ev, nodo_id))
+            .collect()
+    }
+
+    /// Eventos de `catalogo` cuyo líder pasa a ser `nodo_id` al reemplazar la vista.
+    ///
+    /// Un evento entra solo si `lider(evento, vivos_ahora)` es `nodo_id` y
+    /// `lider(evento, vivos_antes)` no lo era. Con `vivos_antes` vacío, todo
+    /// liderazgo actual cuenta como nuevo: es el caso del primer `Coordinador`.
+    pub fn liderazgo_recien_asumido(
+        &self,
+        nodo_id: u32,
+        catalogo: &[u32],
+        vivos_antes: &[u32],
+        vivos_ahora: &[u32],
+    ) -> Vec<u32> {
+        catalogo
+            .iter()
+            .copied()
+            .filter(|&evento_id| {
+                self.lider(evento_id, vivos_ahora) == Some(nodo_id)
+                    && self.lider(evento_id, vivos_antes) != Some(nodo_id)
+            })
             .collect()
     }
 
@@ -183,6 +211,41 @@ mod tests {
         assert_eq!(ub.lider_con_quorum_vista(5, &[1, 2]), None);
         assert!(ub.tiene_quorum_vista(&[3, 4, 5]));
         assert_eq!(ub.lider_con_quorum_vista(5, &[3, 4, 5]), Some(3));
+    }
+
+    #[test]
+    fn ids_repetidos_no_inflan_el_quorum_de_vista() {
+        let ub = UbicacionShard::nuevo(vec![1, 2, 3, 4, 5], 3);
+        assert!(!ub.tiene_quorum_vista(&[1, 1, 1]));
+        assert!(ub.tiene_quorum_vista(&[3, 4, 5, 5]));
+        assert!(!ub.tiene_quorum_vista(&[9, 9, 9]));
+    }
+
+    #[test]
+    fn liderazgo_recien_asumido_solo_incluye_eventos_que_cambian_de_dueno() {
+        let ub = UbicacionShard::nuevo(vec![1, 2, 3, 4, 5], 3);
+        let catalogo = [1, 2, 3, 4, 5];
+        let todos = [1, 2, 3, 4, 5];
+        let sin_nodo_1 = [2, 3, 4, 5];
+
+        assert_eq!(
+            ub.liderazgo_recien_asumido(1, &catalogo, &[], &todos),
+            vec![5]
+        );
+        assert_eq!(
+            ub.liderazgo_recien_asumido(2, &catalogo, &todos, &sin_nodo_1),
+            vec![5]
+        );
+        assert!(ub
+            .liderazgo_recien_asumido(1, &catalogo, &todos, &sin_nodo_1)
+            .is_empty());
+        assert_eq!(
+            ub.liderazgo_recien_asumido(1, &catalogo, &sin_nodo_1, &todos),
+            vec![5]
+        );
+        assert!(ub
+            .liderazgo_recien_asumido(2, &catalogo, &todos, &todos)
+            .is_empty());
     }
 
     #[test]

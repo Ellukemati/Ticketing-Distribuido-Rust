@@ -284,11 +284,11 @@ fn iniciar_cluster(
         let eventos_locales_gap = eventos_locales.clone();
         let eventos_locales_control = eventos_locales.clone();
         let eventos_locales_sync = eventos_locales.clone();
-        let eventos_locales_failover = eventos_locales.clone();
         let contador_gap = sesion.contador_pedidos();
         let contador_sync = sesion.contador_pedidos();
         let publicado_gap = Arc::clone(&publicado);
-        let publicado_obs = Arc::clone(&publicado);
+        let ubicacion_vista = ubicacion.clone();
+        let catalogo_vista = ids_catalogo.clone();
         let sincronizando_gap = Arc::new(AtomicBool::new(false));
         let disparador_gap: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if sincronizando_gap
@@ -355,27 +355,30 @@ fn iniciar_cluster(
         );
         let promoviendo_obs = Arc::clone(&promoviendo);
         servidor_control = servidor_control.con_aplicador_wal(aplicador_control);
-        // : la elección global ya no depende de `total_seq`; la frescura se resuelve por shard.
-        nodo = nodo.con_observador_lider(move |lider_id, rol| {
-            let ronda_actual = publicado_obs
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .ronda
-                .saturating_add(1);
-            motor_epoca.actualizar_epoca(ronda_actual);
+        // La época es la ronda de la vista comprometida. La promoción no mira el rol
+        // global: corre cuando este nodo pasa a liderar algún evento de la vista nueva.
+        nodo = nodo.con_observador_vista(move |antes, ahora| {
+            motor_epoca.actualizar_epoca(ahora.ronda);
 
+            let nuevos = ubicacion_vista.liderazgo_recien_asumido(
+                id_propio,
+                &catalogo_vista,
+                &antes.vivos,
+                &ahora.vivos,
+            );
             let aplicador_clon = Arc::clone(&aplicador_sync);
             let timeout = Duration::from_millis(TIMEOUT_REPLICACION_MS_DEFAULT);
-            if rol == RolNodo::Lider {
+            if !nuevos.is_empty() {
                 promoviendo_obs.fetch_add(1, Ordering::AcqRel);
                 let promoviendo_hilo = Arc::clone(&promoviendo_obs);
                 let motor_hilo = Arc::clone(&motor_failover);
                 let dir_pagos_hilo = dir_pagos_failover.clone();
-                let eventos_hilo = eventos_locales_failover.clone();
-                let direcciones_pares: Vec<String> = miembros_sync
-                    .values()
-                    .filter(|par| par.id != id_propio)
-                    .map(|par| par.direccion_cluster())
+                let direcciones_pares: Vec<String> = ahora
+                    .vivos
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != id_propio)
+                    .filter_map(|id| miembros_sync.get(&id).map(|par| par.direccion_cluster()))
                     .collect();
                 thread::spawn(move || {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -386,28 +389,28 @@ fn iniciar_cluster(
                         );
                         if n > 0 {
                             println!(
-                                "[SYNC] Nuevo líder #{id_propio} absorbió {n} registros faltantes de los pares"
+                                "[SYNC] Nodo #{id_propio} absorbió {n} registros al asumir shards nuevos"
                             );
                         }
-                        // : comprometer cualquier sufijo local pendiente en los shards propios.
-                        for &ev_id in &eventos_hilo {
+                        for &ev_id in &nuevos {
                             let _ = motor_hilo.comprometer_pendientes_locales(ev_id);
                         }
                         if cobrar_failover {
-                            let a_resolver = motor_hilo.huerfanas_activas();
+                            let a_resolver: Vec<_> = motor_hilo
+                                .huerfanas_activas()
+                                .into_iter()
+                                .filter(|huerfana| nuevos.contains(&huerfana.evento_id))
+                                .collect();
                             if !a_resolver.is_empty() {
-                                let pagos = GestorPagosTcp::nuevo(
-                                    dir_pagos_hilo,
-                                    timeout_cobro_failover,
-                                );
+                                let pagos =
+                                    GestorPagosTcp::nuevo(dir_pagos_hilo, timeout_cobro_failover);
                                 let resumen = ResolutorHuerfanas::resolver_con_wal(
                                     &a_resolver,
                                     motor_hilo.as_ref(),
                                     motor_hilo.wal().as_ref(),
                                     &pagos,
                                 );
-                                if !resumen.confirmadas.is_empty()
-                                    || !resumen.liberadas.is_empty()
+                                if !resumen.confirmadas.is_empty() || !resumen.liberadas.is_empty()
                                 {
                                     println!(
                                         "[FAILOVER] Huérfanas resueltas por nodo #{id_propio}: {} confirmada(s), {} liberada(s), {} pendiente(s)",
@@ -423,12 +426,13 @@ fn iniciar_cluster(
                 });
                 return;
             }
-            let Some(id_lider) = lider_id else {
-                return;
-            };
-            if id_lider == id_propio {
+
+            if ahora.lider == antes.lider || ahora.rol == RolNodo::Lider {
                 return;
             }
+            let Some(id_lider) = ahora.lider else {
+                return;
+            };
             let Some(par_lider) = miembros_sync.get(&id_lider) else {
                 return;
             };

@@ -459,9 +459,12 @@ fn sharding_failover_de_shard_scatter_gather_y_redireccion() {
     assert!(rec2.motor.puede_ingresar(5, &tickets[0].ticket_id).unwrap());
 
     // Verificar redirección con `evento_id` y scatter-gather (`ListarEventos`) desde nodo 4.
-    let estado4 = Arc::new(RwLock::new(
-        EstadoCluster::nuevo(4, &nodos).expect("estado cluster 4"),
-    ));
+    let mut estado = EstadoCluster::nuevo(4, &nodos).expect("estado cluster 4");
+    assert!(
+        estado.aplicar_coordinador(1, 5, &[1, 2, 3, 4, 5]),
+        "la sesión de la prueba usa la vista explícita de los cinco miembros"
+    );
+    let estado4 = Arc::new(RwLock::new(estado));
     let sesion4 = SesionCliente::nuevo(Arc::clone(&rec4.motor))
         .con_cluster(estado4)
         .con_sharding(ubicacion, &catalogo);
