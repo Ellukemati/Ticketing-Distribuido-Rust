@@ -83,7 +83,7 @@ impl GestorWal {
         transaccion_id: impl Into<String>,
         tipo: TipoOperacionWal,
     ) -> Result<RegistroWalEvento, ErrorPersistencia> {
-        let (reg, _) =
+        let (reg, _, _) =
             self.escritor
                 .escribir_local(evento_id, timestamp, transaccion_id.into(), tipo)?;
         let _ = self.escritor.avanzar_commit(evento_id, reg.epoca, reg.seq);

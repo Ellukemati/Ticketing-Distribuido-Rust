@@ -196,6 +196,54 @@ impl MotorConWal {
         Ok(persistido_nuevo || !comprometidos.is_empty())
     }
 
+    /// Aplica un registro histórico recibido por *catch-up* (`PedirSync`): acepta registros de
+    /// épocas `<= epoca_maxima` y aplica en RAM únicamente los que alcancen `commit_seq_lider`.
+    pub fn aplicar_catchup_con_commit(
+        &self,
+        registro: &RegistroWalEvento,
+        commit_seq_lider: u64,
+    ) -> Result<bool, ErrorPersistencia> {
+        let (persistido_nuevo, comprometidos) = self
+            .wal
+            .escritor()
+            .aplicar_catchup(registro.clone(), commit_seq_lider)?;
+        self.aplicar_comprometidos_en_ram(&comprometidos)?;
+        Ok(persistido_nuevo || !comprometidos.is_empty())
+    }
+
+    /// Aplica un lote contiguo de registros recibidos por `SyncWalLote` con un único `sync_data`.
+    pub fn aplicar_lote_replicado_con_commit(
+        &self,
+        registros: Vec<RegistroWalEvento>,
+        commit_seq_lider: u64,
+    ) -> Result<bool, ErrorPersistencia> {
+        let (persistido_nuevo, comprometidos) = self
+            .wal
+            .escritor()
+            .aplicar_lote_replicado(registros, commit_seq_lider)?;
+        self.aplicar_comprometidos_en_ram(&comprometidos)?;
+        Ok(persistido_nuevo || !comprometidos.is_empty())
+    }
+
+    /// Aplica en RAM los registros recién comprometidos y actualiza el contador de `PedidoId`.
+    fn aplicar_comprometidos_en_ram(
+        &self,
+        comprometidos: &[RegistroWalEvento],
+    ) -> Result<(), ErrorPersistencia> {
+        if !comprometidos.is_empty() {
+            self.aplicador
+                .aplicar_comprometidos(comprometidos)
+                .map_err(|e| ErrorPersistencia::Recuperacion(e.to_string()))?;
+            for reg in comprometidos {
+                if let Some(pedido) = reg.pedido_id() {
+                    self.motor
+                        .actualizar_ultimo_pedido_evento(reg.evento_id, pedido);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Avanza el `commit_seq` de un evento al recibir un anuncio `AvanzarCommit` del líder del shard.
     pub fn avanzar_commit_remoto(
         &self,
@@ -208,17 +256,7 @@ impl MotorConWal {
             .escritor()
             .avanzar_commit(evento_id, epoca, commit_seq)?;
         let cantidad = comprometidos.len();
-        if !comprometidos.is_empty() {
-            self.aplicador
-                .aplicar_comprometidos(&comprometidos)
-                .map_err(|e| ErrorPersistencia::Recuperacion(e.to_string()))?;
-            for reg in &comprometidos {
-                if let Some(pedido) = reg.pedido_id() {
-                    self.motor
-                        .actualizar_ultimo_pedido_evento(reg.evento_id, pedido);
-                }
-            }
-        }
+        self.aplicar_comprometidos_en_ram(&comprometidos)?;
         Ok(cantidad)
     }
 
@@ -230,21 +268,15 @@ impl MotorConWal {
     ) -> Result<usize, ErrorPersistencia> {
         let comprometidos = self.wal.escritor().comprometer_local(evento_id)?;
         let ultimo_seq = self.wal.ultimo_seq(evento_id)?;
-        // Si este nodo tenía preparaciones locales pendientes tras un quórum incierto, completarlas.
-        self.aplicador.completar_hasta(evento_id, ultimo_seq);
-        let cantidad = comprometidos.len();
-        if !comprometidos.is_empty() {
-            // Aplicar registros de follower que no tenían Preparacion local.
-            for reg in &comprometidos {
-                let _ = self.motor.aplicar_comprometido(reg);
-                self.aplicador.inicializar_evento(reg.evento_id, reg.seq);
-                if let Some(pedido) = reg.pedido_id() {
-                    self.motor
-                        .actualizar_ultimo_pedido_evento(reg.evento_id, pedido);
-                }
+        self.aplicador
+            .completar_o_aplicar_pendientes(evento_id, ultimo_seq, &comprometidos);
+        for reg in &comprometidos {
+            if let Some(pedido) = reg.pedido_id() {
+                self.motor
+                    .actualizar_ultimo_pedido_evento(reg.evento_id, pedido);
             }
         }
-        Ok(cantidad)
+        Ok(comprometidos.len())
     }
 
     /// Resuelve una divergencia reportada por el líder: trunca el WAL de `evento_id`
@@ -284,24 +316,26 @@ impl MotorConWal {
         };
 
         // Paso 2: encolar y persistir en el actor escritor (SIN ningún lock de dominio).
-        let (registro, commit_previo) = self
-            .wal
-            .escritor()
-            .escribir_local(
-                prep.evento_id,
-                prep.timestamp,
-                prep.transaccion_id.clone(),
-                tipo_wal,
-            )
-            .map_err(|_| ErrorReserva::CanalCerrado)?;
+        let (registro, commit_previo, turno) = match self.wal.escritor().escribir_local(
+            prep.evento_id,
+            prep.timestamp,
+            prep.transaccion_id.clone(),
+            tipo_wal,
+        ) {
+            Ok(resultado) => resultado,
+            Err(_) => {
+                self.motor.descartar(&prep);
+                return Err(ErrorReserva::CanalCerrado);
+            }
+        };
 
         self.aplicador
             .registrar_pendiente(registro.seq, prep.clone());
 
-        // Paso 3: replicar con quórum si hay replicador (SIN ningún lock de dominio).
+        // Paso 3: replicar con quórum en orden de `turno`/`seq` (SIN ningún lock de dominio).
         if let Some(replicador) = &self.replicador {
-            if let Err(err) = replicador.replicar_con_commit(&registro, commit_previo) {
-                // : NUNCA revocar el registro ni reutilizar `seq`. El recurso permanece en
+            if let Err(err) = replicador.replicar_con_orden(&registro, commit_previo, turno) {
+                // NUNCA revocar el registro ni reutilizar `seq`. El recurso permanece en
                 // estado tentativo hasta que el cluster converja o cambie la vista.
                 return Err(ErrorReserva::OperacionIncierta(err.to_string()));
             }

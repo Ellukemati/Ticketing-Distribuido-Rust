@@ -117,7 +117,7 @@ pub const MAX_REGISTROS_SYNC_LOTE: usize = 64;
 pub const PRESUPUESTO_BYTES_SYNC: usize = 48 * 1024;
 
 /// Capacidad máxima de la cola acotada de replicación por par en `ReplicadorCluster`.
-pub const CAPACIDAD_COLA_REPLICACION_PAR: usize = 256;
+pub const CAPACIDAD_COLA_REPLICACION_PAR: usize = 512;
 
 /// Factor de replicación por evento por defecto en sharding (R = 3, efectivo = min(R, N)).
 pub const FACTOR_REPLICACION_DEFAULT: usize = 3;

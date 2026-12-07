@@ -20,6 +20,29 @@ pub trait AplicadorWal: Send + Sync {
         self.aplicar_sync(registro)
     }
 
+    /// Persiste un registro histórico recibido por *catch-up* (`PedirSync`), aceptando registros
+    /// con `registro.epoca <= epoca_maxima` y aplicando en RAM solo hasta `commit_seq`.
+    fn aplicar_catchup_con_commit(
+        &self,
+        registro: &RegistroWalEvento,
+        commit_seq: u64,
+    ) -> Result<(), String> {
+        self.aplicar_sync_con_commit(registro, commit_seq)
+    }
+
+    /// Persiste un lote contiguo de registros recibidos por `SyncWalLote` en una sola operación
+    /// durable y aplica en RAM únicamente hasta `commit_seq`.
+    fn aplicar_lote_sync_con_commit(
+        &self,
+        registros: &[RegistroWalEvento],
+        commit_seq: u64,
+    ) -> Result<(), String> {
+        for registro in registros {
+            self.aplicar_sync_con_commit(registro, commit_seq)?;
+        }
+        Ok(())
+    }
+
     /// Avanza el `commit_seq` de `evento_id` y aplica en RAM los registros recién comprometidos.
     fn avanzar_commit(&self, _evento_id: u32, _epoca: u64, _commit_seq: u64) -> Result<(), String> {
         Ok(())

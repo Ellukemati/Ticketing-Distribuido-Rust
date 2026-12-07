@@ -27,8 +27,8 @@ pub struct WalEvento {
     ultima_epoca: u64,
     commit_seq: u64,
     epoca_maxima: u64,
-    /// Mapa `{ seq -> (epoca, offset_en_bytes) }` para registros no comprometidos (`seq > commit_seq`).
-    no_comprometidos: BTreeMap<u64, (u64, u64)>,
+    /// Mapa `{ seq -> (epoca, offset_en_bytes, registro) }` para registros no comprometidos (`seq > commit_seq`).
+    no_comprometidos: BTreeMap<u64, (u64, u64, RegistroWalEvento)>,
     sincronizar_disco: bool,
     demora_fsync: Duration,
 }
@@ -144,20 +144,23 @@ impl WalEvento {
         self.epoca_maxima
     }
 
-    /// Actualiza y persiste la época máxima vista si `epoca` es mayor a la actual.
+    /// Actualiza y persiste de forma atómica la época máxima vista si `epoca` es mayor a la actual.
     pub fn registrar_epoca(&mut self, epoca: u64) -> Result<(), ErrorPersistencia> {
         if epoca > self.epoca_maxima {
             self.epoca_maxima = epoca;
+            let ruta_tmp = self.ruta_epoca.with_extension("meta.tmp");
             let mut archivo = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(true)
-                .open(&self.ruta_epoca)?;
+                .open(&ruta_tmp)?;
             archivo.write_all(epoca.to_string().as_bytes())?;
             archivo.flush()?;
             if self.sincronizar_disco {
                 archivo.sync_data()?;
             }
+            drop(archivo);
+            fs::rename(&ruta_tmp, &self.ruta_epoca)?;
         }
         Ok(())
     }
@@ -196,8 +199,10 @@ impl WalEvento {
         }
         self.ultimo_seq = siguiente_seq;
         self.ultima_epoca = registro.epoca;
-        self.no_comprometidos
-            .insert(siguiente_seq, (registro.epoca, offset_previo));
+        self.no_comprometidos.insert(
+            siguiente_seq,
+            (registro.epoca, offset_previo, registro.clone()),
+        );
         Ok((registro, offset_previo))
     }
 
@@ -244,8 +249,8 @@ impl WalEvento {
 
         self.ultimo_seq = seq_actual;
         self.ultima_epoca = epoca;
-        for (seq, ep, off) in offsets {
-            self.no_comprometidos.insert(seq, (ep, off));
+        for ((seq, ep, off), reg) in offsets.into_iter().zip(registros.iter()) {
+            self.no_comprometidos.insert(seq, (ep, off, reg.clone()));
         }
         Ok(registros)
     }
@@ -305,8 +310,9 @@ impl WalEvento {
         Ok(())
     }
 
-    /// Persiste un registro replicado con fencing por época, idempotencia por `(seq, epoca)`
-    /// con truncado de sufijo no comprometido y separación persistir vs aplicar.
+    /// Persiste un registro replicado (*push* `SyncWal`) con fencing estricto por época,
+    /// idempotencia por `(seq, epoca)` con truncado de sufijo no comprometido y separación
+    /// persistir vs aplicar.
     ///
     /// Devuelve los registros recién comprometidos (`commit_seq_anterior < seq <= commit_seq_nuevo`)
     /// que el follower debe aplicar ahora en RAM.
@@ -314,6 +320,139 @@ impl WalEvento {
         &mut self,
         registro: &RegistroWalEvento,
         commit_seq_lider: u64,
+    ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
+        self.aplicar_registro_con_modo(registro, commit_seq_lider, true)
+    }
+
+    /// Persiste un registro histórico recibido por *catch-up* (`PedirSync`): acepta registros con
+    /// `registro.epoca <= self.epoca_maxima` manteniendo validación de secuencia contigua y la
+    /// regla `(seq, epoca)` sobre sufijos no comprometidos.
+    pub fn aplicar_catchup_con_epoca(
+        &mut self,
+        registro: &RegistroWalEvento,
+        commit_seq_lider: u64,
+    ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
+        self.aplicar_registro_con_modo(registro, commit_seq_lider, false)
+    }
+
+    /// Persiste un lote contiguo de registros replicados (`SyncWalLote`) con un único `write_all`
+    /// y `sync_data` para los registros nuevos del lote, aplicando fencing estricto por época.
+    pub fn aplicar_lote_replicado(
+        &mut self,
+        registros: &[RegistroWalEvento],
+        commit_seq_lider: u64,
+    ) -> Result<(bool, Vec<RegistroWalEvento>), ErrorPersistencia> {
+        if registros.is_empty() {
+            let comp = self.avanzar_commit(commit_seq_lider)?;
+            return Ok((false, comp));
+        }
+
+        let mut pendientes_escribir: Vec<&RegistroWalEvento> = Vec::with_capacity(registros.len());
+        let mut seq_esperada = self.ultimo_seq.saturating_add(1);
+
+        for registro in registros {
+            if registro.evento_id != self.evento_id {
+                return Err(ErrorPersistencia::EventoIncompatible {
+                    esperado: self.evento_id,
+                    recibido: registro.evento_id,
+                });
+            }
+            if registro.seq == 0 {
+                return Err(ErrorPersistencia::SecuenciaInvalida {
+                    esperada: seq_esperada,
+                    recibida: registro.seq,
+                });
+            }
+            if registro.epoca < self.epoca_maxima {
+                return Err(ErrorPersistencia::EpocaObsoleta {
+                    actual: self.epoca_maxima,
+                    recibida: registro.epoca,
+                });
+            }
+            if registro.epoca > self.epoca_maxima {
+                self.registrar_epoca(registro.epoca)?;
+            }
+
+            if registro.seq <= self.ultimo_seq && pendientes_escribir.is_empty() {
+                if registro.seq <= self.commit_seq {
+                    continue;
+                }
+                let existente = self
+                    .no_comprometidos
+                    .get(&registro.seq)
+                    .map(|(ep, off, _)| (*ep, *off));
+                let epoca_existente = match existente {
+                    Some((ep, _)) => ep,
+                    None => Self::leer_epoca_de_seq(&self.ruta, registro.seq)?.unwrap_or(0),
+                };
+                if registro.epoca == epoca_existente {
+                    continue;
+                }
+                if registro.epoca < epoca_existente {
+                    return Err(ErrorPersistencia::EpocaObsoleta {
+                        actual: epoca_existente,
+                        recibida: registro.epoca,
+                    });
+                }
+                if let Some((_, offset)) = existente {
+                    self.truncar_hasta(offset, registro.seq.saturating_sub(1))?;
+                } else {
+                    self.truncar_a_seq(registro.seq.saturating_sub(1))?;
+                }
+                seq_esperada = self.ultimo_seq.saturating_add(1);
+            }
+
+            if registro.seq > seq_esperada {
+                return Err(ErrorPersistencia::SecuenciaInvalida {
+                    esperada: seq_esperada,
+                    recibida: registro.seq,
+                });
+            }
+            if registro.seq == seq_esperada {
+                pendientes_escribir.push(registro);
+                seq_esperada = seq_esperada.saturating_add(1);
+            }
+        }
+
+        let mut hubo_escritura = false;
+        if !pendientes_escribir.is_empty() {
+            let offset_inicial = self.archivo.metadata()?.len();
+            let mut buffer = Vec::with_capacity(pendientes_escribir.len() * 192);
+            let mut offsets = Vec::with_capacity(pendientes_escribir.len());
+            let mut cursor = offset_inicial;
+
+            for registro in &pendientes_escribir {
+                let linea = serde_json::to_string(registro)?;
+                offsets.push((registro.seq, registro.epoca, cursor, (*registro).clone()));
+                buffer.extend_from_slice(linea.as_bytes());
+                buffer.push(b'\n');
+                cursor = cursor.saturating_add((linea.len() + 1) as u64);
+            }
+
+            if let Err(error) = self.volcar_bytes(&buffer) {
+                let _ = self.archivo.set_len(offset_inicial);
+                return Err(error);
+            }
+
+            for (seq, ep, off, reg) in offsets {
+                self.ultimo_seq = seq;
+                self.ultima_epoca = ep;
+                self.no_comprometidos.insert(seq, (ep, off, reg));
+            }
+            hubo_escritura = true;
+        }
+
+        let comprometidos = self.avanzar_commit(commit_seq_lider)?;
+        Ok((hubo_escritura, comprometidos))
+    }
+
+    /// Implementación común de persistencia replicada con fencing opcional (estricto en *push*,
+    /// permisivo con épocas históricas `<= epoca_maxima` en *pull* de catch-up).
+    fn aplicar_registro_con_modo(
+        &mut self,
+        registro: &RegistroWalEvento,
+        commit_seq_lider: u64,
+        validar_fencing: bool,
     ) -> Result<Vec<RegistroWalEvento>, ErrorPersistencia> {
         if registro.evento_id != self.evento_id {
             return Err(ErrorPersistencia::EventoIncompatible {
@@ -327,8 +466,7 @@ impl WalEvento {
                 recibida: registro.seq,
             });
         }
-        // : fencing de épocas viejas.
-        if registro.epoca < self.epoca_maxima {
+        if validar_fencing && registro.epoca < self.epoca_maxima {
             return Err(ErrorPersistencia::EpocaObsoleta {
                 actual: self.epoca_maxima,
                 recibida: registro.epoca,
@@ -343,8 +481,11 @@ impl WalEvento {
                 // Ya comprometido: idempotente.
                 return self.avanzar_commit(commit_seq_lider);
             }
-            // : registro en sufijo no comprometido; comparar por (seq, epoca).
-            let existente = self.no_comprometidos.get(&registro.seq).copied();
+            // Registro en sufijo no comprometido: comparar por (seq, epoca).
+            let existente = self
+                .no_comprometidos
+                .get(&registro.seq)
+                .map(|(ep, off, _)| (*ep, *off));
             let epoca_existente = match existente {
                 Some((ep, _)) => ep,
                 None => Self::leer_epoca_de_seq(&self.ruta, registro.seq)?.unwrap_or(0),
@@ -358,7 +499,7 @@ impl WalEvento {
                     recibida: registro.epoca,
                 });
             }
-            // Época mayor: truncar sufijo no comprometido (que nunca tocó RAM por ) y anexar.
+            // Época mayor: truncar sufijo no comprometido (que nunca tocó RAM) y anexar.
             if let Some((_, offset)) = existente {
                 self.truncar_hasta(offset, registro.seq.saturating_sub(1))?;
             } else {
@@ -381,14 +522,19 @@ impl WalEvento {
         }
         self.ultimo_seq = registro.seq;
         self.ultima_epoca = registro.epoca;
-        self.no_comprometidos
-            .insert(registro.seq, (registro.epoca, offset_previo));
+        self.no_comprometidos.insert(
+            registro.seq,
+            (registro.epoca, offset_previo, registro.clone()),
+        );
 
         self.avanzar_commit(commit_seq_lider)
     }
 
     /// Avanza `commit_seq` hasta `min(nuevo_commit, ultimo_seq)` y devuelve los registros recién
     /// comprometidos en orden de `seq` para aplicarlos en RAM.
+    ///
+    /// Resuelve el avance en $O(\text{recién comprometidos})$ en memoria desde `no_comprometidos`,
+    /// evitando releer el archivo completo en cada commit.
     pub fn avanzar_commit(
         &mut self,
         nuevo_commit: u64,
@@ -398,14 +544,27 @@ impl WalEvento {
             return Ok(Vec::new());
         }
         let anterior = self.commit_seq;
-        let mut recien_comprometidos = Vec::new();
-        Self::recorrer_streaming(&self.ruta, |reg| {
-            if reg.seq > anterior && reg.seq <= objetivo {
+        let esperados = (objetivo - anterior) as usize;
+        let mut recien_comprometidos = Vec::with_capacity(esperados);
+
+        let pendientes_restantes = self.no_comprometidos.split_off(&objetivo.saturating_add(1));
+        let consumidos = std::mem::replace(&mut self.no_comprometidos, pendientes_restantes);
+        for (seq, (_, _, reg)) in consumidos {
+            if seq > anterior && seq <= objetivo {
                 recien_comprometidos.push(reg);
             }
-        })?;
+        }
+
+        if recien_comprometidos.len() < esperados {
+            recien_comprometidos.clear();
+            Self::recorrer_streaming(&self.ruta, |reg| {
+                if reg.seq > anterior && reg.seq <= objetivo {
+                    recien_comprometidos.push(reg);
+                }
+            })?;
+        }
+
         self.commit_seq = objetivo;
-        self.no_comprometidos.retain(|&seq, _| seq > objetivo);
         Ok(recien_comprometidos)
     }
 

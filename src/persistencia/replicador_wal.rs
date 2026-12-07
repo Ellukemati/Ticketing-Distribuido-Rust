@@ -23,6 +23,19 @@ pub trait ReplicadorWal: Send + Sync {
         self.replicar(registro)
     }
 
+    /// Replica `registro` preservando el orden estricto del `turno` monotónico asignado por
+    /// [`EscritorWal`](crate::persistencia::EscritorWal) para ese `evento_id`.
+    ///
+    /// Por defecto delega en [`replicar_con_commit`](Self::replicar_con_commit).
+    fn replicar_con_orden(
+        &self,
+        registro: &RegistroWalEvento,
+        commit_seq: u64,
+        _turno: u64,
+    ) -> Result<(), ErrorPersistencia> {
+        self.replicar_con_commit(registro, commit_seq)
+    }
+
     /// Propaga en segundo plano el avance de `commit_seq` a las réplicas tras alcanzar quórum,
     /// para que apliquen en RAM incluso si no llega inmediatamente otra escritura.
     fn anunciar_commit(&self, _evento_id: u32, _epoca: u64, _commit_seq: u64) {}

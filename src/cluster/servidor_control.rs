@@ -138,6 +138,20 @@ fn atender_conexion(
                     mensaje: String::from("Nodo sin aplicador WAL configurado"),
                 },
             },
+            MensajeControl::SyncWalLote {
+                registros,
+                commit_seq,
+            } => match aplicador_wal {
+                Some(aplicador) => {
+                    match aplicador.aplicar_lote_sync_con_commit(&registros, commit_seq) {
+                        Ok(()) => RespuestaControl::Ack,
+                        Err(mensaje) => RespuestaControl::Error { mensaje },
+                    }
+                }
+                None => RespuestaControl::Error {
+                    mensaje: String::from("Nodo sin aplicador WAL configurado"),
+                },
+            },
             MensajeControl::AvanzarCommit {
                 evento_id,
                 epoca,
@@ -168,10 +182,17 @@ fn atender_conexion(
                         Ok(None) => match aplicador
                             .registros_faltantes_filtrados(&mapa, eventos_filtro.as_deref())
                         {
-                            Ok(registros) => RespuestaControl::RegistrosSync {
-                                registros,
-                                commits: aplicador.commits_locales(),
-                            },
+                            Ok(registros) => {
+                                let commits = match eventos_filtro.as_deref() {
+                                    Some(filtro) => aplicador
+                                        .commits_locales()
+                                        .into_iter()
+                                        .filter(|(ev, _)| filtro.contains(ev))
+                                        .collect(),
+                                    None => aplicador.commits_locales(),
+                                };
+                                RespuestaControl::RegistrosSync { registros, commits }
+                            }
                             Err(mensaje) => RespuestaControl::Error { mensaje },
                         },
                         Err(mensaje) => RespuestaControl::Error { mensaje },
