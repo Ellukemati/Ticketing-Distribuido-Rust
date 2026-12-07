@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 use tp_besteffort::compra::ResultadoCobro;
-use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::dominio::{Evento, MotorReserva};
 use tp_besteffort::protocolo::{ReservarRequestJson, RespuestaServidor, SolicitudCliente};
 use tp_besteffort::red::{ClienteCarga, EscenarioCarga, ResultadoCarga, SesionCliente};
@@ -28,6 +28,10 @@ fn motor_mutex(filas: u32, columnas: u32) -> Arc<dyn MotorReserva> {
 
 fn motor_mpsc(filas: u32, columnas: u32) -> Arc<dyn MotorReserva> {
     Arc::new(MotorMpsc::nuevo(vec![evento(filas, columnas)]))
+}
+
+fn motor_desacoplado(filas: u32, columnas: u32) -> Arc<dyn MotorReserva> {
+    Arc::new(MotorDesacoplado::nuevo(vec![evento(filas, columnas)]))
 }
 
 /// Compra los `asientos` por la sesión y devuelve si la compra se confirmó.
@@ -79,6 +83,11 @@ fn con_mutex_de_50_clientes_por_los_mismos_asientos_solo_uno_compra() {
 #[test]
 fn con_mpsc_de_50_clientes_por_los_mismos_asientos_solo_uno_compra() {
     misma_entrada_en(motor_mpsc(2, 5));
+}
+
+#[test]
+fn con_desacoplado_de_50_clientes_por_los_mismos_asientos_solo_uno_compra() {
+    misma_entrada_en(motor_desacoplado(2, 5));
 }
 
 #[test]

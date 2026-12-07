@@ -340,7 +340,7 @@ fn gap_en_sync_wal_dispara_catchup_reactivo() {
     let disparado_clon = Arc::clone(&disparado);
 
     let aplicador = AplicadorWalNodo::nuevo(Arc::clone(&rec.motor_wal), contador)
-        .con_disparador_gap(Arc::new(move || {
+        .con_disparador_gap(Arc::new(move |_| {
             disparado_clon.store(true, Ordering::Release);
         }));
 
