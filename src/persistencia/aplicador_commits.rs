@@ -64,6 +64,32 @@ impl AplicadorCommits {
         Ok(())
     }
 
+    /// Completa en RAM las preparaciones locales pendientes hasta `ultimo_seq` y aplica además
+    /// cualquier registro de `comprometidos` que no tuviera preparación local (registros de
+    /// follower), todo bajo `lock_ram` y en orden ascendente de `seq`.
+    pub fn completar_o_aplicar_pendientes(
+        &self,
+        evento_id: u32,
+        ultimo_seq: u64,
+        comprometidos: &[RegistroWalEvento],
+    ) {
+        let _guard = self.lock_ram.lock().unwrap_or_else(PoisonError::into_inner);
+        let commit_previo = self.seguidor.commit_seq(evento_id);
+        let listas = self.seguidor.confirmar_hasta(evento_id, ultimo_seq);
+        let tuvo_locales = !listas.is_empty();
+        for prep in &listas {
+            self.motor.completar(prep);
+        }
+        if !tuvo_locales {
+            for reg in comprometidos {
+                if reg.seq > commit_previo {
+                    let _ = self.motor.aplicar_comprometido(reg);
+                    self.seguidor.inicializar_evento(reg.evento_id, reg.seq);
+                }
+            }
+        }
+    }
+
     /// Reinicia el estado de seguimiento de `evento_id` tras un truncado y reconstrucción.
     pub fn reiniciar_evento(&self, evento_id: u32, commit_seq: u64) {
         self.seguidor.reiniciar_evento(evento_id, commit_seq);

@@ -440,10 +440,10 @@ mail_aleatorio() {
     printf '%s-%s@fi.uba.ar' "$etiqueta" "$sufijo"
 }
 
-# Manda un mensaje JSON a un nodo y devuelve su respuesta.
+# Manda un mensaje JSON a un nodo y devuelve su respuesta sin seguir redirecciones.
 # Usa /dev/tcp de Bash (disponible en 3.2): el `nc` de macOS no soporta `-q` (GNU) y, sin
 # cerrar el socket a tiempo, se cuelga porque el servidor mantiene la conexión abierta.
-pedir() {
+pedir_una_vez() {
     local puerto="$1" mensaje="$2" respuesta
     if ! { exec 3<>"/dev/tcp/127.0.0.1/$puerto"; } 2>/dev/null; then
         return 0
@@ -454,18 +454,72 @@ pedir() {
     printf '%s\n' "$respuesta"
 }
 
+# Manda un mensaje JSON a un nodo y sigue hasta 3 redirecciones `NoSoyLider` si traen `direccion`.
+pedir() {
+    local puerto="$1" mensaje="$2" respuesta siguiente intentos=0
+    while [ "$intentos" -le 3 ]; do
+        respuesta="$(pedir_una_vez "$puerto" "$mensaje")"
+        if grep -q '"tipo":"NoSoyLider"' <<<"$respuesta"; then
+            siguiente="$(grep -o '"direccion":"[^"]*"' <<<"$respuesta" | head -1 | sed 's/.*://; s/"//')"
+            if [ -n "$siguiente" ] && [ "$siguiente" != "$puerto" ]; then
+                puerto="$siguiente"
+                intentos=$((intentos + 1))
+                continue
+            fi
+        fi
+        printf '%s\n' "$respuesta"
+        return 0
+    done
+    printf '%s\n' "$respuesta"
+}
+
 # Valor numérico de la primera aparición de una clave en un JSON (por la entrada estándar).
 numero_json() { grep -o "\"$1\":[0-9]*" | head -1 | cut -d: -f2; }
 
-# Puerto del nodo que hoy es líder, o nada si todavía no hay.
+# Puerto del nodo que hoy es líder global del anillo, o nada si todavía no hay.
 puerto_lider() {
     local id puerto
     for id in "${IDS[@]}"; do
         puerto="${PUERTO_CLIENTES[$id]}"
-        if pedir "$puerto" '{"tipo":"ConsultarEstado"}' | grep -q '"es_lider":true'; then
+        if pedir_una_vez "$puerto" '{"tipo":"ConsultarEstado"}' | grep -q '"es_lider":true'; then
             echo "$puerto"
             return
         fi
+    done
+}
+
+# Puerto del nodo que hoy lidera el shard del evento `$1`, o nada si todavía no hay.
+puerto_lider_evento() {
+    local evento_id="$1" id puerto respuesta destino
+    local sonda="{\"tipo\":\"ValidarIngreso\",\"evento_id\":$evento_id,\"ticket_id\":\"PROBE\",\"molinete_id\":1}"
+    for id in "${IDS[@]}"; do
+        puerto="${PUERTO_CLIENTES[$id]}"
+        respuesta="$(pedir_una_vez "$puerto" "$sonda")"
+        [ -n "$respuesta" ] || continue
+        if grep -q '"tipo":"NoSoyLider"' <<<"$respuesta"; then
+            destino="$(grep -o '"direccion":"[^"]*"' <<<"$respuesta" | head -1 | sed 's/.*://; s/"//')"
+            if [ -n "$destino" ]; then
+                echo "$destino"
+                return
+            fi
+        elif grep -q '"tipo":"ResultadoIngreso"' <<<"$respuesta"; then
+            echo "$puerto"
+            return
+        fi
+    done
+}
+
+# Espera hasta `$2` segundos a que el shard de `$1` tenga líder distinto de `$3`.
+esperar_lider_evento() {
+    local evento_id="$1" segundos="$2" excluido="$3"
+    local limite=$(($(date +%s) + segundos)) puerto
+    while [ "$(date +%s)" -lt "$limite" ]; do
+        puerto="$(puerto_lider_evento "$evento_id")"
+        if [ -n "$puerto" ] && [ "$puerto" != "$excluido" ]; then
+            echo "$puerto"
+            return
+        fi
+        sleep 0.3
     done
 }
 
@@ -510,6 +564,22 @@ correr_carga() {
     cmd "cliente_carga $*"
     "$BIN/cliente_carga" "$@"
     if [ $? -eq 0 ]; then ok "$descripcion"; else mal "$descripcion"; fi
+}
+
+# Igual que `correr_carga`, pero exige además exactamente `$1` clientes exitosos (evita falsos positivos).
+correr_carga_esperando() {
+    local esperados="$1" descripcion="$2" salida estado exitosos
+    shift 2
+    cmd "cliente_carga $*"
+    salida="$("$BIN/cliente_carga" "$@")"
+    estado=$?
+    printf '%s\n' "$salida"
+    exitosos="$(grep -E '^[[:space:]]*Exitosos:' <<<"$salida" | awk '{print $2}')"
+    if [ "$estado" -eq 0 ] && [ "$exitosos" = "$esperados" ]; then
+        ok "$descripcion"
+    else
+        mal "$descripcion (exitosos=${exitosos:-?}, esperados=$esperados, código=$estado)"
+    fi
 }
 
 # --- Pasos ---------------------------------------------------------------------------------
@@ -578,10 +648,15 @@ camino_feliz() {
     lider="$(puerto_lider)"
     puerto_replica="$(puerto_no_lider "$lider")"
     if [ "$puerto_replica" != "$lider" ]; then
-        nota "Consultas de solo lectura (ListarEventos) las sirve cualquier réplica localmente:"
+        nota "Consultas de solo lectura (ListarEventos y ConsultarAnalytics) las sirve cualquier nodo (local + scatter-gather):"
         mostrar_pedido "$puerto_replica" '{"tipo":"ListarEventos"}'
-        nota "En cambio, escrituras y analytics en una réplica redirigen al líder (NoSoyLider):"
         mostrar_pedido "$puerto_replica" '{"tipo":"ConsultarAnalytics"}'
+        local lider_ev1 puerto_no_lider_ev1
+        lider_ev1="$(puerto_lider_evento 1)"
+        puerto_no_lider_ev1="$(puerto_no_lider "${lider_ev1:-$lider}")"
+        nota "En cambio, las escrituras sobre un evento en un nodo que no lidera su shard redirigen al líder del shard (NoSoyLider):"
+        cmd "echo '{\"tipo\":\"ValidarIngreso\",\"evento_id\":1,\"ticket_id\":\"PROBE\",\"molinete_id\":1}'  # → 127.0.0.1:$puerto_no_lider_ev1"
+        pedir_una_vez "$puerto_no_lider_ev1" '{"tipo":"ValidarIngreso","evento_id":1,"ticket_id":"PROBE","molinete_id":1}'
         pausa
     fi
 
@@ -649,7 +724,12 @@ ticket_repetido() {
     pedir "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[20],\"cliente_id\":8,\"email\":\"$mail\"}" >"$DEMO/compra_ticket.json"
     ticket="$(grep -o '"tickets_ids":\["[^"]*"' "$DEMO/compra_ticket.json" | sed 's/.*\["//; s/"//')"
     echo "Ticket comprado: $ticket"
-    correr_carga "100 molinetes con el mismo ticket: entra uno solo" \
+    if [ -z "$ticket" ]; then
+        mal "no se pudo comprar el ticket para la prueba de molinetes"
+        pausa
+        return
+    fi
+    correr_carga_esperando 1 "100 molinetes con el mismo ticket: entra uno solo" \
         --escenario ticket-repetido --clientes 100 --ticket "$ticket" \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
     pausa
@@ -663,7 +743,7 @@ carga() {
     # Espera a que venza el TTL de caché (250 ms) tras la compra del paso anterior.
     sleep 0.35
     antes="$(vendidas "$lider")"
-    correr_carga "150 compras simultáneas, todas confirmadas" \
+    correr_carga_esperando 150 "150 compras simultáneas, todas confirmadas" \
         --escenario compras-distintas --clientes 150 --asiento-inicial 30 --email aleatorio \
         --direccion "127.0.0.1:$(puerto_no_lider "$lider")"
     sleep 0.35
@@ -716,12 +796,13 @@ lider_caido() {
         return
     fi
     local lider nodo inicio nuevo segundos
-    lider="$(puerto_lider)"
+    lider="$(puerto_lider_evento 1)"
+    [ -n "$lider" ] || lider="$(puerto_lider)"
     nodo="$(nodo_del_puerto "$lider")"
     sleep 0.35
     VENDIDAS_ANTES="$(vendidas "$lider")"
     NODO_CAIDO="$nodo"
-    echo "Líder actual: nodo $nodo (puerto $lider), con $VENDIDAS_ANTES entradas vendidas."
+    echo "Líder del shard del evento 1: nodo $nodo (puerto $lider), con $VENDIDAS_ANTES entradas vendidas."
     pausa
 
     nota "[MOCK PAGOS] Reiniciando mock_pagos con --latencia-ms 2000 para interceptar la compra en vuelo..."
@@ -729,29 +810,29 @@ lider_caido() {
     iniciar_pagos --latencia-ms 2000
     sleep 1
 
-    nota "Disparando compra en vuelo de asientos [195, 196] al líder (nodo $nodo)..."
+    nota "Disparando compra en vuelo de asientos [195, 196] al líder del evento 1 (nodo $nodo)..."
     local mail
     mail="$(mail_aleatorio failover)"
     pedir "$lider" "{\"tipo\":\"ReservarAsientos\",\"evento_id\":1,\"asientos\":[195,196],\"cliente_id\":50,\"email\":\"$mail\"}" >/dev/null 2>&1 &
     local pid_compra=$!
     sleep 0.5
 
-    cmd "kill -9 $(pid_get "nodo$nodo")   # el líder cae a mitad del cobro"
+    cmd "kill -9 $(pid_get "nodo$nodo")   # el líder del shard cae a mitad del cobro"
     kill -9 "$(pid_get "nodo$nodo")" 2>/dev/null
     wait "$(pid_get "nodo$nodo")" 2>/dev/null
     pid_clear "nodo$nodo"
     wait "$pid_compra" 2>/dev/null || true
 
-    inicio=$(date +%s.%N)
-    nuevo="$(esperar_lider 40)"
+    inicio=$(date +%s)
+    nuevo="$(esperar_lider_evento 1 40 "$lider")"
     if [ -z "$nuevo" ]; then
-        mal "no se eligió un nuevo líder"
+        mal "no se eligió un nuevo líder para el shard del evento 1"
         detener pagos
         iniciar_pagos
         return
     fi
-    segundos="$(echo "$(date +%s.%N) - $inicio" | bc)"
-    printf 'Nuevo líder: nodo %s (puerto %s), elegido en %.1f s.\n' "$(nodo_del_puerto "$nuevo")" "$nuevo" "$segundos"
+    segundos="$(awk -v ini="$inicio" -v fin="$(date +%s)" 'BEGIN { printf "%.1f", fin - ini }')"
+    printf 'Nuevo líder del evento 1: nodo %s (puerto %s), elegido en ~%s s.\n' "$(nodo_del_puerto "$nuevo")" "$nuevo" "$segundos"
     ok "el cluster eligió un nuevo líder sin intervención (nodo $(nodo_del_puerto "$nuevo"))"
 
     # No reiniciar mock_pagos todavía: el Rol=Líder se publica antes de terminar
@@ -767,7 +848,7 @@ lider_caido() {
     ahora="${ahora:-0}"
     while [ "$(date +%s)" -lt "$limite_espera" ] && [ "$ahora" -lt "$esperado_con_huerfana" ]; do
         if grep -q '\[FAILOVER\] Huérfanas resueltas' "$DEMO/logs/nodo_${nodo_nuevo}.log" 2>/dev/null; then
-            sleep 0.3
+            sleep 0.35
             ahora="$(vendidas "$nuevo")"
             ahora="${ahora:-0}"
             break
@@ -783,7 +864,7 @@ lider_caido() {
         [ "$puerto" != "$nuevo" ] && [ "$puerto" != "$lider" ] && otro="$puerto"
     done
     if [ -n "$otro" ]; then
-        nota "Los demás nodos ya redirigen escrituras y analytics al nuevo líder:"
+        nota "Los demás nodos siguen sirviendo analytics vía scatter-gather con el nuevo líder:"
         mostrar_pedido "$otro" '{"tipo":"ConsultarAnalytics"}'
         pausa
     fi

@@ -1,6 +1,4 @@
 //! Motor de reservas con memoria compartida: un `Mutex` por evento.
-//!
-//! Diseño en `docs/diseno/05_diseno_variantes_concurrencia.md`, sección 4.1.
 
 use crate::concurrencia::estado_evento::EstadoEvento;
 use crate::constantes::TTL_RESERVA_MS_DEFAULT;

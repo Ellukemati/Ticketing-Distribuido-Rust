@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
-use tp_besteffort::concurrencia::{MotorMpsc, MotorMutex};
+use tp_besteffort::concurrencia::{MotorDesacoplado, MotorMpsc, MotorMutex};
 use tp_besteffort::constantes::{PRECIO_ASIENTO_DEFAULT, TTL_RESERVA_MS_DEFAULT};
 use tp_besteffort::dominio::{Evento, MotorReserva, ResumenEvento};
 use tp_besteffort::persistencia::{GestorWal, MotorConWal};
@@ -81,10 +81,11 @@ type MotorNombrado = (&'static str, Arc<dyn MotorReserva>);
 fn motores() -> (Vec<MotorNombrado>, PathBuf) {
     let dir = dir_temporal();
     let gestor = Arc::new(GestorWal::nuevo_con_sincronizacion(&dir, false).expect("WAL"));
-    let con_wal = MotorConWal::nuevo(Arc::new(MotorMutex::nuevo(eventos())), gestor);
+    let con_wal = MotorConWal::nuevo(Arc::new(MotorDesacoplado::nuevo(eventos())), gestor);
     let motores: Vec<MotorNombrado> = vec![
         ("mutex", Arc::new(MotorMutex::nuevo(eventos()))),
         ("mpsc", Arc::new(MotorMpsc::nuevo(eventos()))),
+        ("desacoplado", Arc::new(MotorDesacoplado::nuevo(eventos()))),
         ("con_wal", Arc::new(con_wal)),
     ];
     (motores, dir)
@@ -138,6 +139,10 @@ fn la_cartelera_inicial_lista_todos_los_eventos_ordenados_por_id() {
 fn un_motor_sin_eventos_devuelve_una_cartelera_vacia() {
     assert_eq!(MotorMutex::nuevo(Vec::new()).listar_eventos(0), Ok(vec![]));
     assert_eq!(MotorMpsc::nuevo(Vec::new()).listar_eventos(0), Ok(vec![]));
+    assert_eq!(
+        MotorDesacoplado::nuevo(Vec::new()).listar_eventos(0),
+        Ok(vec![])
+    );
 }
 
 #[test]

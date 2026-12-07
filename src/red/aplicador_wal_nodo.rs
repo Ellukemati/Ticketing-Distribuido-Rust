@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub struct AplicadorWalNodo {
     motor_wal: Arc<MotorConWal>,
     ultimo_pedido: Arc<Mutex<PedidoId>>,
-    al_detectar_gap: Option<Arc<dyn Fn() + Send + Sync>>,
+    al_detectar_gap: Option<Arc<dyn Fn(u32) + Send + Sync>>,
     eventos_locales: Option<Vec<u32>>,
 }
 
@@ -32,9 +32,9 @@ impl AplicadorWalNodo {
         }
     }
 
-    /// Registra un callback invocado cuando llega un `SyncWal` con hueco de secuencia
-    /// (`SecuenciaInvalida`), para disparar catch-up reactivo en segundo plano.
-    pub fn con_disparador_gap(mut self, disparador: Arc<dyn Fn() + Send + Sync>) -> Self {
+    /// Registra un callback invocado con `evento_id` cuando llega un `SyncWal` con hueco de
+    /// secuencia (`SecuenciaInvalida`), para disparar catch-up reactivo contra el líder del shard.
+    pub fn con_disparador_gap(mut self, disparador: Arc<dyn Fn(u32) + Send + Sync>) -> Self {
         self.al_detectar_gap = Some(disparador);
         self
     }
@@ -74,7 +74,7 @@ impl AplicadorWal for AplicadorWalNodo {
             Ok(aplicado) => aplicado,
             Err(ErrorPersistencia::SecuenciaInvalida { esperada, recibida }) => {
                 if let Some(disparador) = &self.al_detectar_gap {
-                    disparador();
+                    disparador(registro.evento_id);
                 }
                 return Err(format!(
                     "Gap de secuencia en SyncWal evento #{} (esperada {esperada}, recibida {recibida})",
@@ -92,6 +92,59 @@ impl AplicadorWal for AplicadorWalNodo {
         if aplicado {
             if let Some(pedido) = registro.pedido_id() {
                 self.actualizar_contador_global(pedido);
+            }
+        }
+        Ok(())
+    }
+
+    fn aplicar_catchup_con_commit(
+        &self,
+        registro: &RegistroWalEvento,
+        commit_seq: u64,
+    ) -> Result<(), String> {
+        let aplicado = self
+            .motor_wal
+            .aplicar_catchup_con_commit(registro, commit_seq)
+            .map_err(|error| format!("Error aplicando catch-up seq {}: {error}", registro.seq))?;
+        if aplicado {
+            if let Some(pedido) = registro.pedido_id() {
+                self.actualizar_contador_global(pedido);
+            }
+        }
+        Ok(())
+    }
+
+    fn aplicar_lote_sync_con_commit(
+        &self,
+        registros: &[RegistroWalEvento],
+        commit_seq: u64,
+    ) -> Result<(), String> {
+        let evento_id = registros.first().map(|r| r.evento_id).unwrap_or(0);
+        let aplicado = match self
+            .motor_wal
+            .aplicar_lote_replicado_con_commit(registros.to_vec(), commit_seq)
+        {
+            Ok(aplicado) => aplicado,
+            Err(ErrorPersistencia::SecuenciaInvalida { esperada, recibida }) => {
+                if let Some(disparador) = &self.al_detectar_gap {
+                    disparador(evento_id);
+                }
+                return Err(format!(
+                    "Gap de secuencia en SyncWalLote evento #{evento_id} (esperada {esperada}, recibida {recibida})"
+                ));
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Error aplicando SyncWalLote evento #{evento_id}: {error}"
+                ));
+            }
+        };
+
+        if aplicado {
+            for registro in registros {
+                if let Some(pedido) = registro.pedido_id() {
+                    self.actualizar_contador_global(pedido);
+                }
             }
         }
         Ok(())

@@ -7,8 +7,6 @@
 //! - [`ComandoEvento`]: los mensajes que recibe cada hilo dueño de [`MotorMpsc`].
 //! - [`CacheAnalytics`] y [`FotoEventos`]: caché de foto perezosa para lecturas de analytics y cartelera.
 //! - [`RegistroTickets`]: registro *lock-free* de entradas emitidas y validación en molinetes.
-//!
-//! El diseño completo está en `docs/diseno/05_diseno_variantes_concurrencia.md`.
 
 pub mod cache_analytics;
 pub mod comando_evento;

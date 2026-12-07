@@ -9,7 +9,7 @@ use crate::dominio::ResumenEvento;
 use std::time::Duration;
 
 /// Pide al líder los registros WAL faltantes en lotes acotados, resuelve divergencias de
-/// sufijo no comprometido y consulta resúmenes de eventos remotos (`PedirResumen`, ).
+/// sufijo no comprometido y consulta resúmenes de eventos remotos (`PedirResumen`).
 pub struct SincronizadorWal;
 
 impl SincronizadorWal {
@@ -38,7 +38,7 @@ impl SincronizadorWal {
             let linea = MensajeControl::PedirSync {
                 progreso,
                 epocas,
-                eventos_filtro,
+                eventos_filtro: eventos_filtro.clone(),
             }
             .a_linea_ndjson()
             .map_err(|e| format!("No se pudo serializar PedirSync: {e}"))?;
@@ -49,10 +49,22 @@ impl SincronizadorWal {
             match respuesta {
                 RespuestaControl::RegistrosSync { registros, commits } => {
                     for registro in &registros {
-                        aplicador.aplicar_sync_con_commit(registro, registro.seq)?;
+                        if let Some(ref filtro) = eventos_filtro {
+                            if !filtro.contains(&registro.evento_id) {
+                                continue;
+                            }
+                        }
+                        // En catch-up solo persistimos hasta que el mapa `commits` confirme
+                        // qué registros están efectivamente comprometidos.
+                        aplicador.aplicar_catchup_con_commit(registro, 0)?;
                         total_aplicados += 1;
                     }
                     for (evento_id, commit_seq) in commits {
+                        if let Some(ref filtro) = eventos_filtro {
+                            if !filtro.contains(&evento_id) {
+                                continue;
+                            }
+                        }
                         if commit_seq > 0 {
                             aplicador.avanzar_commit(evento_id, 0, commit_seq)?;
                         }

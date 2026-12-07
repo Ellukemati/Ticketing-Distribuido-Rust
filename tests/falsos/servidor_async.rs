@@ -51,7 +51,7 @@ pub fn estado_de_replica(puerto_lider: Option<u16>) -> Arc<RwLock<EstadoCluster>
     ];
     let mut estado = EstadoCluster::nuevo(1, &nodos).expect("cluster");
     if puerto_lider.is_some() {
-        assert!(estado.aplicar_coordinador(1, 3));
+        assert!(estado.aplicar_coordinador(1, 3, &[1, 3]));
     }
     Arc::new(RwLock::new(estado))
 }
@@ -63,6 +63,6 @@ pub fn estado_de_lider() -> Arc<RwLock<EstadoCluster>> {
         NodoPar::nuevo(3, "127.0.0.1", 3, 0),
     ];
     let mut estado = EstadoCluster::nuevo(3, &nodos).expect("cluster");
-    assert!(estado.aplicar_coordinador(1, 3));
+    assert!(estado.aplicar_coordinador(1, 3, &[1, 3]));
     Arc::new(RwLock::new(estado))
 }

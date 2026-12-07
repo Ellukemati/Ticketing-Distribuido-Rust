@@ -12,7 +12,7 @@ para reflejar la arquitectura vigente).
 | :--- | :--- | :--- | :--- |
 | **1. Analytics de lectura bloquean operaciones sobre el evento** | Eliminación de pedidos históricos (`reservas_activas`) + caché perezosa *single-flight* [`CacheAnalytics`](../src/concurrencia/cache_analytics.rs) (TTL `250 ms` configurable, sin hilos extra). | [`03_analytics/reporte.md`](experimentos/03_analytics/reporte.md), `src/concurrencia/cache_analytics.rs`, `src/concurrencia/foto_eventos.rs`, `src/red/sesion_cliente.rs` | Implementado y medido |
 | **2. Falta consenso completo con 5 o más nodos** | Separación persistido vs. comprometido (`commit_seq`, `AvanzarCommit`), no reutilización de `seq` (`OperacionIncierta`), *fencing* por `epoca` persistida y truncado de sufijo no comprometido (`Divergencia`), sin implementar Raft. | [`09_reentrega_persistencia_quorum_sharding.md`](diseno/09_reentrega_persistencia_quorum_sharding.md), `src/persistencia/wal_evento.rs`, `src/cluster/sincronizador_wal.rs`, `tests/test_reentrega_persistencia_cluster.rs` | Implementado y verificado |
-| **3. Todos los nodos tienen toda la data de todos los eventos** | Sharding determinístico por evento sobre el anillo ([`UbicacionShard`](../src/cluster/ubicacion_shard.rs)) con `factor_replicacion` configurable (`3` por defecto), carga parcial, replicación por grupo, `PedidoId` por evento y *scatter-gather* (`PedirResumen`). | [`09_reentrega_persistencia_quorum_sharding.md`](diseno/09_reentrega_persistencia_quorum_sharding.md), `src/cluster/ubicacion_shard.rs`, `src/cluster/replicador_cluster.rs`, `src/red/sesion_cliente.rs`, `src/bin/nodo_backend.rs` | Implementado (falta integrar vista `(ronda, vivos)` en `NodoControl`) |
+| **3. Todos los nodos tienen toda la data de todos los eventos** | Sharding determinístico por evento sobre el anillo ([`UbicacionShard`](../src/cluster/ubicacion_shard.rs)) con `factor_replicacion` configurable (`3` por defecto), carga parcial, replicación por grupo, vista dinámica `(ronda, vivos)` con quórum de mayoría en `NodoControl`, failover de cualquier líder de shard por heartbeat, caché de líder por evento en `ClienteCarga` y *scatter-gather* (`PedirResumen`). | [`09_reentrega_persistencia_quorum_sharding.md`](diseno/09_reentrega_persistencia_quorum_sharding.md), [`11_vista_dinamica_y_cache_lider.md`](desarrollo/11_vista_dinamica_y_cache_lider.md), `src/cluster/ubicacion_shard.rs`, `src/cluster/nodo_control.rs`, `src/cluster/vista_control.rs`, `src/red/cliente_carga.rs` | Implementado y verificado |
 | **4. Lock del evento durante cualquier operación** | **En memoria:** [`MotorDesacoplado`](../src/concurrencia/motor_desacoplado.rs) separa `Mutex<Evento>` (asientos) de [`RegistroTickets`](../src/concurrencia/registro_tickets.rs) **100 % *lock-free*** (molinetes). **En WAL:** estados tentativos + actor [`EscritorWal`](../src/persistencia/escritor_wal.rs) con *group commit* + lecturas *lock-free* en [`GestorWal`](../src/persistencia/gestor_wal.rs); ningún lock cruza I/O de disco ni de red. | [`02_concurrencia/reporte.md`](experimentos/02_concurrencia/reporte.md), `src/concurrencia/motor_desacoplado.rs`, `src/dominio/motor_transaccional.rs`, `src/persistencia/escritor_wal.rs`, `src/persistencia/motor_con_wal.rs` | Implementado y verificado |
 | **Nota: Idempotencia y almacenamiento de pedidos históricos** | Se reemplazó `Evento.pedidos` por `reservas_activas`: al confirmar una venta el pedido se elimina de memoria (`contar_por_estado` pasa a $O(\text{activas})$). | [`04_reglas_dominio.md`](diseno/04_reglas_dominio.md), `src/dominio/evento.rs` | Implementado y medido |
 | **Nota: Claridad del modelo de concurrencia de eventos** | Mapa único y explícito por capa (eventos en RAM vs. actores del plano de control vs. red Tokio vs. prototipos de comparación). | Sección 6 de este documento, [`informe_final.md`](informe_final.md) y [`09_mapa_tecnico_del_sistema.md`](desarrollo/09_mapa_tecnico_del_sistema.md) | Documentado |
@@ -166,12 +166,24 @@ flowchart LR
   enviado a los líderes remotos con timeout acotado, marcando `[no disponible]` si
   el líder de algún shard no responde.
 
-> **Estado de integración del plano de control:** toda la capa de sharding,
-> replicación por grupo, redirección y *scatter-gather* está implementada y
-> verificada en `tests/test_reentrega_persistencia_cluster.rs`; resta conectar la
-> propagación de la vista dinámica `(ronda, vivos)` en `Eleccion`/`Coordinador`
-> dentro de `NodoControl` (detallado en
-> [`docs/desarrollo/10_guia_integracion_reentrega_equipo.md`](desarrollo/10_guia_integracion_reentrega_equipo.md)).
+- **Vista dinámica `(ronda, vivos)`, failover por shard y caché de líder:**
+  - `Eleccion` y `Coordinador` propagan `vivos: Vec<u32>` y solo cierran vista si
+    `UbicacionShard::tiene_quorum_vista` valida mayoría estricta (evitando
+    *split-brain*). `SesionCliente` valida quórum de vista
+    (`lider_con_quorum_vista`) antes de aceptar escrituras.
+  - `nodo_backend` recibe `VistaControl` (anterior y nueva), actualiza
+    `epoca = ahora.ronda` y dispara promoción por shard
+    (`UbicacionShard::liderazgo_recien_asumido`), absorbiendo el historial de sus
+    réplicas y ejecutando `ResolutorHuerfanas` solo para los eventos recién
+    asumidos.
+  - Una caída confirmada por `MonitorHeartbeat` (`MiembroCaidoHeartbeat`) de
+    cualquier miembro en `vivos` dispara elección para recomputar la vista y
+    hacer failover del shard que lideraba (distinguiéndola de fallos puntuales de
+    `EnlaceSucesor` para evitar tormentas de elecciones bajo carga).
+  - `ClienteCarga` cachea la dirección del líder por `evento_id`
+    (`Mutex<HashMap<u32, String>>`, TCP siempre fuera del lock, con invalidación
+    y reintento automático si el líder cae). Detalle completo en
+    [`docs/desarrollo/11_vista_dinamica_y_cache_lider.md`](desarrollo/11_vista_dinamica_y_cache_lider.md).
 
 ---
 
@@ -244,8 +256,15 @@ Se rediseñó la capa de persistencia con **estados tentativos + actor escritor 
    *lock-free* sin esperar al `fsync`.
 3. **Pipeline `preparar → WAL → replicar → completar` ([`MotorConWal`](../src/persistencia/motor_con_wal.rs) + [`AplicadorCommits`](../src/persistencia/aplicador_commits.rs)):**
    `preparar` toma un lock corto (o CAS en molinetes) y lo suelta antes del WAL y
-   de la replicación TCP. Al alcanzarse quórum, `completar` aplica la transición
-   final de forma infalible (eliminando el riesgo de divergencia WAL/RAM).
+   de la replicación TCP. Para evitar desordenamiento tras el *group commit*,
+   `EscritorWal` asigna un `turno` monotónico por evento y
+   [`CoordinadorOrdenReplicacion`](../src/cluster/coordinador_orden_replicacion.rs)
+   encola hacia [`ReplicadorCluster`](../src/cluster/replicador_cluster.rs) en
+   orden estricto sin sostener locks durante I/O; cada worker de par agrupa hasta
+   64 `SyncWal` contiguos en un `SyncWalLote` (1 RTT + 1 `fsync` en la réplica),
+   `WalEvento::avanzar_commit` opera en $O(\text{recién comprometidos})$ en RAM y
+   al alcanzarse quórum `completar` aplica la transición final de forma
+   infalible.
 
 Verificado con un test de disco lento simulado en
 `tests/test_reentrega_persistencia_cluster.rs` que comprueba que lecturas en RAM y
@@ -294,8 +313,8 @@ servidor (y por qué en la presentación convivían referencias a *mutex* y *act
 | :--- | :--- | :--- |
 | **Inventario y molinetes en RAM** | **Memoria compartida desacoplada + atómicos *lock-free*** | `MotorDesacoplado`: `Mutex<Evento>` por evento (asientos y `reservas_activas`) + `RegistroTickets` *lock-free* (molinetes). |
 | **Analytics y cartelera** | **Foto compartida con refresco perezoso *single-flight* + *scatter-gather*** | `CacheAnalytics` + `FotoEventos` (`RwLock` + `AtomicBool`) combinados con `PedirResumen` hacia líderes de otros shards. |
-| **Persistencia WAL y replicación** | **Actores con canales `mpsc` (*group commit* + workers por par)** | `EscritorWal` (actor dueño de los WAL con *group commit*) + `ReplicadorCluster` (1 worker TCP persistente con `sync_channel(64)` por réplica) + `GestorWal` con lecturas *lock-free*. |
-| **Plano de control del cluster** | **Modelo de actores** | `NodoControl` (hilo único dueño de `EstadoCluster` alimentado por canales `mpsc` de heartbeats y elección Chang-Roberts). |
+| **Persistencia WAL y replicación** | **Actores con canales `mpsc` (*group commit* + *batching* por par)** | `EscritorWal` (actor dueño de los WAL con *group commit* FIFO) + `CoordinadorOrdenReplicacion` + `ReplicadorCluster` (1 worker TCP persistente por réplica con `SyncWalLote` y `AvanzarCommit` coalesceado) + `GestorWal` con lecturas *lock-free*. |
+| **Plano de control del cluster** | **Modelo de actores** | `NodoControl` (hilo único dueño de `EstadoCluster` con vista dinámica `(ronda, vivos)` de quórum de mayoría, elección Chang-Roberts, promoción por shard y failover ante `MiembroCaidoHeartbeat`). |
 | **Red de clientes** | **I/O asíncrono sin límite artificial de conexiones** | `ServidorTcpAsync` (`Tokio` con timeouts de `60 s` y tope de `64 KiB` por línea) + `spawn_blocking` hacia `SesionCliente`. |
 | **Prototipos comparados (no usados en producción)** | **Líneas base históricas y test diferencial** | `MotorMutex` y `MotorMpsc` se conservan únicamente para reproducir los benchmarks comparativos y la suite diferencial. |
 
@@ -312,8 +331,12 @@ cargo test
 cargo test --test test_reentrega_persistencia_cluster
 cargo doc --no-deps
 
-# Demo automática completa con analytics en vivo (16 verificaciones)
+# Demo automática completa con analytics en vivo (3 nodos, 16 verificaciones)
 ./scripts/demo.sh --auto --analytics-en-linea
+
+# Demo de 5 nodos con sharding R=3 (compras paralelas por evento y failover de shard)
+./scripts/demoMultiplesEventos.sh --auto
+./scripts/demoMultiplesEventos.sh --recuperacion-compra-huerfana --auto
 
 # Reproducir benchmarks de analytics y concurrencia
 cargo run --release --bin benchmark_analytics -- \

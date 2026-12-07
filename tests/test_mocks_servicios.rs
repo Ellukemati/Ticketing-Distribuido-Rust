@@ -1,9 +1,12 @@
 //! Pruebas funcionales de los mocks de Pagos y Mail sobre sockets TCP.
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tp_besteffort::constantes::HOST_LOCAL_LOOPBACK;
 use tp_besteffort::mocks::{
     ConfiguracionMockMail, ConfiguracionMockPagos, ServidorMockMail, ServidorMockPagos,
@@ -12,25 +15,60 @@ use tp_besteffort::protocolo::{
     EstadoPago, RespuestaMailJson, RespuestaPagoJson, SolicitudMailJson, SolicitudPagoJson,
 };
 
-const PUERTO_TEST_PAGOS_NORMAL: u16 = 19001;
-const PUERTO_TEST_MAIL: u16 = 19002;
-const PUERTO_TEST_PAGOS_RECHAZO: u16 = 19003;
-const PUERTO_TEST_PAGOS_ERROR: u16 = 19004;
-
 const LATENCIA_TEST_MS: u64 = 5;
 const MONTO_TEST_PAGO: u64 = 15000;
 const CLIENTE_TEST_ID: u32 = 10;
 const EVENTO_TEST_ID: u32 = 1;
-const RETARDO_INICIO_SERVIDOR_MS: u64 = 50;
+
+static CONTADOR_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// Obtiene un puerto TCP local libre sin hardcodear números fijos.
+fn puerto_libre() -> u16 {
+    TcpListener::bind((HOST_LOCAL_LOOPBACK, 0))
+        .expect("puerto libre")
+        .local_addr()
+        .expect("addr")
+        .port()
+}
+
+/// Crea una ruta de log temporal única dentro de `std::env::temp_dir()`.
+fn ruta_log_temporal(nombre: &str) -> PathBuf {
+    let n = CONTADOR_TEMP.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "tp_besteffort_mocks_{}_{}_{n}",
+        nombre,
+        std::process::id()
+    ));
+    let _ = fs::create_dir_all(&dir);
+    dir.join(format!("{nombre}.log"))
+}
+
+/// Conecta con reintento breve hasta que el hilo del mock haya hecho `bind`.
+fn conectar_con_reintento(puerto: u16) -> TcpStream {
+    let direccion = format!("{HOST_LOCAL_LOOPBACK}:{puerto}");
+    let limite = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(stream) = TcpStream::connect(&direccion) {
+            return stream;
+        }
+        assert!(
+            Instant::now() < limite,
+            "El servidor mock en {direccion} no escuchó a tiempo"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
 
 #[test]
 fn test_mock_pagos_flujo_determinista_e_idempotencia() {
+    let puerto = puerto_libre();
+    let ruta_log = ruta_log_temporal("pagos_normal");
     let config = ConfiguracionMockPagos {
-        puerto: PUERTO_TEST_PAGOS_NORMAL,
+        puerto,
         latencia_ms: LATENCIA_TEST_MS,
         forzar_rechazo: false,
         forzar_error: false,
-        ruta_log: String::from("logs/test_pagos.jsonl"),
+        ruta_log: ruta_log.to_string_lossy().into_owned(),
     };
 
     let servidor = ServidorMockPagos::nuevo(config);
@@ -38,10 +76,7 @@ fn test_mock_pagos_flujo_determinista_e_idempotencia() {
         let _ = servidor.iniciar();
     });
 
-    thread::sleep(Duration::from_millis(RETARDO_INICIO_SERVIDOR_MS));
-
-    let direccion = format!("{}:{}", HOST_LOCAL_LOOPBACK, PUERTO_TEST_PAGOS_NORMAL);
-    let stream = TcpStream::connect(direccion).expect("Conectar a mock pagos");
+    let stream = conectar_con_reintento(puerto);
     let mut stream_writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
@@ -99,16 +134,22 @@ fn test_mock_pagos_flujo_determinista_e_idempotencia() {
     let resp_real: RespuestaPagoJson = serde_json::from_str(resp_str.trim()).unwrap();
     assert_eq!(resp_real.estado, EstadoPago::Aprobado);
     assert!(!resp_real.fue_reintento_idempotente);
+
+    if let Some(padre) = ruta_log.parent() {
+        let _ = fs::remove_dir_all(padre);
+    }
 }
 
 #[test]
 fn test_mock_pagos_flag_forzar_rechazo() {
+    let puerto = puerto_libre();
+    let ruta_log = ruta_log_temporal("pagos_rechazo");
     let config = ConfiguracionMockPagos {
-        puerto: PUERTO_TEST_PAGOS_RECHAZO,
+        puerto,
         latencia_ms: LATENCIA_TEST_MS,
         forzar_rechazo: true,
         forzar_error: false,
-        ruta_log: String::from("logs/test_pagos_rechazo.jsonl"),
+        ruta_log: ruta_log.to_string_lossy().into_owned(),
     };
 
     let servidor = ServidorMockPagos::nuevo(config);
@@ -116,10 +157,7 @@ fn test_mock_pagos_flag_forzar_rechazo() {
         let _ = servidor.iniciar();
     });
 
-    thread::sleep(Duration::from_millis(RETARDO_INICIO_SERVIDOR_MS));
-
-    let direccion = format!("{}:{}", HOST_LOCAL_LOOPBACK, PUERTO_TEST_PAGOS_RECHAZO);
-    let stream = TcpStream::connect(direccion).expect("Conectar a mock pagos");
+    let stream = conectar_con_reintento(puerto);
     let mut stream_writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
@@ -139,16 +177,22 @@ fn test_mock_pagos_flag_forzar_rechazo() {
     assert_eq!(resp.transaccion_id, "TX-RECHAZO-1");
     assert_eq!(resp.estado, EstadoPago::Rechazado);
     assert!(resp.mensaje.contains("Fondos insuficientes"));
+
+    if let Some(padre) = ruta_log.parent() {
+        let _ = fs::remove_dir_all(padre);
+    }
 }
 
 #[test]
 fn test_mock_pagos_flag_forzar_error() {
+    let puerto = puerto_libre();
+    let ruta_log = ruta_log_temporal("pagos_error");
     let config = ConfiguracionMockPagos {
-        puerto: PUERTO_TEST_PAGOS_ERROR,
+        puerto,
         latencia_ms: LATENCIA_TEST_MS,
         forzar_rechazo: false,
         forzar_error: true,
-        ruta_log: String::from("logs/test_pagos_error.jsonl"),
+        ruta_log: ruta_log.to_string_lossy().into_owned(),
     };
 
     let servidor = ServidorMockPagos::nuevo(config);
@@ -156,10 +200,7 @@ fn test_mock_pagos_flag_forzar_error() {
         let _ = servidor.iniciar();
     });
 
-    thread::sleep(Duration::from_millis(RETARDO_INICIO_SERVIDOR_MS));
-
-    let direccion = format!("{}:{}", HOST_LOCAL_LOOPBACK, PUERTO_TEST_PAGOS_ERROR);
-    let stream = TcpStream::connect(direccion).expect("Conectar a mock pagos");
+    let stream = conectar_con_reintento(puerto);
     let mut stream_writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
@@ -178,13 +219,19 @@ fn test_mock_pagos_flag_forzar_error() {
     let resp: RespuestaPagoJson = serde_json::from_str(resp_str.trim()).unwrap();
     assert_eq!(resp.transaccion_id, "TX-ERROR-1");
     assert_eq!(resp.estado, EstadoPago::ErrorServicio);
+
+    if let Some(padre) = ruta_log.parent() {
+        let _ = fs::remove_dir_all(padre);
+    }
 }
 
 #[test]
 fn test_mock_mail_comunicacion_tcp() {
+    let puerto = puerto_libre();
+    let ruta_log = ruta_log_temporal("mails");
     let config = ConfiguracionMockMail {
-        puerto: PUERTO_TEST_MAIL,
-        ruta_log: String::from("logs/test_mails.log"),
+        puerto,
+        ruta_log: ruta_log.to_string_lossy().into_owned(),
         ..ConfiguracionMockMail::default()
     };
 
@@ -193,10 +240,7 @@ fn test_mock_mail_comunicacion_tcp() {
         let _ = servidor.iniciar();
     });
 
-    thread::sleep(Duration::from_millis(RETARDO_INICIO_SERVIDOR_MS));
-
-    let direccion = format!("{}:{}", HOST_LOCAL_LOOPBACK, PUERTO_TEST_MAIL);
-    let stream = TcpStream::connect(direccion).expect("Conectar a mock mail");
+    let stream = conectar_con_reintento(puerto);
     let mut stream_writer = stream.try_clone().unwrap();
     let mut reader = BufReader::new(stream);
 
@@ -215,4 +259,8 @@ fn test_mock_mail_comunicacion_tcp() {
 
     let resp: RespuestaMailJson = serde_json::from_str(resp_str.trim()).unwrap();
     assert!(resp.enviado);
+
+    if let Some(padre) = ruta_log.parent() {
+        let _ = fs::remove_dir_all(padre);
+    }
 }

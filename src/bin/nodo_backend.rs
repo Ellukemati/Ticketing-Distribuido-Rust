@@ -7,8 +7,8 @@ use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::Duration;
 use tp_besteffort::cluster::{
-    AplicadorWal, EstadoCluster, MonitorHeartbeat, NodoControl, ReplicadorCluster, RolNodo,
-    ServidorControl, SincronizadorWal, UbicacionShard,
+    AplicadorWal, EstadoCluster, MonitorHeartbeat, NodoControl, ReplicadorCluster, ServidorControl,
+    SincronizadorWal, UbicacionShard,
 };
 use tp_besteffort::compra::{
     ConfiguracionColaMail, GestorPagosTcp, NotificadorMailEnCola, NotificadorMailTcp,
@@ -266,6 +266,7 @@ fn iniciar_cluster(
     let miembros_gap = estado.miembros.clone();
     let estado_monitor = estado.clone();
     let (mut nodo, eventos) = NodoControl::sobre_tcp(estado);
+    nodo = nodo.con_reeleccion_al_caer_miembro(true);
     let publicado = nodo.estado_publicado();
     let promoviendo = Arc::new(AtomicUsize::new(0));
     let cobrar_failover = config.cobrar;
@@ -287,21 +288,24 @@ fn iniciar_cluster(
         let contador_gap = sesion.contador_pedidos();
         let contador_sync = sesion.contador_pedidos();
         let publicado_gap = Arc::clone(&publicado);
+        let ubicacion_gap = ubicacion.clone();
         let ubicacion_vista = ubicacion.clone();
         let catalogo_vista = ids_catalogo.clone();
+        let eventos_locales_vista = eventos_locales.clone();
         let sincronizando_gap = Arc::new(AtomicBool::new(false));
-        let disparador_gap: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let disparador_gap: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |evento_id| {
             if sincronizando_gap
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
                 return;
             }
-            let lider_id = publicado_gap
-                .read()
-                .unwrap_or_else(PoisonError::into_inner)
-                .lider;
-            let Some(id_lider) = lider_id else {
+            let id_lider = {
+                let estado = publicado_gap.read().unwrap_or_else(PoisonError::into_inner);
+                let vivos = estado.ids_vivos();
+                ubicacion_gap.lider(evento_id, &vivos).or(estado.lider)
+            };
+            let Some(id_lider) = id_lider else {
                 sincronizando_gap.store(false, Ordering::Release);
                 return;
             };
@@ -328,13 +332,13 @@ fn iniciar_cluster(
                     ) {
                         Ok(n) if n > 0 => {
                             println!(
-                                "[SYNC] Catch-up reactivo por gap desde líder #{id_lider}: {n} registros aplicados"
+                                "[SYNC] Catch-up reactivo por gap evento #{evento_id} desde líder #{id_lider}: {n} registros aplicados"
                             );
                         }
                         Ok(_) => {}
                         Err(err) => {
                             eprintln!(
-                                "[SYNC] Falló catch-up reactivo con líder #{id_lider}: {err}"
+                                "[SYNC] Falló catch-up reactivo evento #{evento_id} con líder #{id_lider}: {err}"
                             );
                         }
                     }
@@ -373,18 +377,24 @@ fn iniciar_cluster(
                 let promoviendo_hilo = Arc::clone(&promoviendo_obs);
                 let motor_hilo = Arc::clone(&motor_failover);
                 let dir_pagos_hilo = dir_pagos_failover.clone();
-                let direcciones_pares: Vec<String> = ahora
-                    .vivos
-                    .iter()
-                    .copied()
-                    .filter(|id| *id != id_propio)
+                let mut ids_pares_shard = std::collections::BTreeSet::new();
+                for &ev_id in &nuevos {
+                    for par_id in ubicacion_vista.pares_replicacion(ev_id, id_propio) {
+                        if ahora.vivos.contains(&par_id) {
+                            ids_pares_shard.insert(par_id);
+                        }
+                    }
+                }
+                let direcciones_pares: Vec<String> = ids_pares_shard
+                    .into_iter()
                     .filter_map(|id| miembros_sync.get(&id).map(|par| par.direccion_cluster()))
                     .collect();
+                let aplicador_promo = Arc::clone(&aplicador_clon);
                 thread::spawn(move || {
                     let _ = catch_unwind(AssertUnwindSafe(|| {
                         let n = SincronizadorWal::sincronizar_con_pares(
                             &direcciones_pares,
-                            aplicador_clon.as_ref(),
+                            aplicador_promo.as_ref(),
                             timeout,
                         );
                         if n > 0 {
@@ -424,34 +434,38 @@ fn iniciar_cluster(
                     }));
                     promoviendo_hilo.fetch_sub(1, Ordering::AcqRel);
                 });
-                return;
             }
 
-            if ahora.lider == antes.lider || ahora.rol == RolNodo::Lider {
-                return;
-            }
-            let Some(id_lider) = ahora.lider else {
-                return;
-            };
-            let Some(par_lider) = miembros_sync.get(&id_lider) else {
-                return;
-            };
-            let direccion_lider = par_lider.direccion_cluster();
-            thread::spawn(move || {
-                match SincronizadorWal::sincronizar_con_lider(
-                    &direccion_lider,
-                    aplicador_clon.as_ref(),
-                    timeout,
-                ) {
-                    Ok(n) if n > 0 => {
-                        println!("[SYNC] Catch-up completado desde nodo #{id_lider}: {n} registros aplicados");
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        eprintln!("[SYNC] No se pudo sincronizar con nodo #{id_lider}: {err}");
+            // Catch-up de seguidores para los shards locales liderados por otros nodos
+            // (incluso si este nodo es el líder global del anillo, puede ser seguidor de otros shards).
+            let mut lideres_remotos = std::collections::BTreeSet::new();
+            for &ev_id in &eventos_locales_vista {
+                if let Some(lider_id) = ubicacion_vista.lider(ev_id, &ahora.vivos) {
+                    if lider_id != id_propio {
+                        lideres_remotos.insert(lider_id);
                     }
                 }
-            });
+            }
+            let direcciones_lideres: Vec<String> = lideres_remotos
+                .into_iter()
+                .filter_map(|id| miembros_sync.get(&id).map(|par| par.direccion_cluster()))
+                .collect();
+            if !direcciones_lideres.is_empty() {
+                thread::spawn(move || {
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let n = SincronizadorWal::sincronizar_con_pares(
+                            &direcciones_lideres,
+                            aplicador_clon.as_ref(),
+                            timeout,
+                        );
+                        if n > 0 {
+                            println!(
+                                "[SYNC] Catch-up de shards completado en nodo #{id_propio}: {n} registros aplicados"
+                            );
+                        }
+                    }));
+                });
+            }
         });
     }
 

@@ -471,7 +471,7 @@ detener() {
     rm -f "$DEMO/pids/${clave}.pid"
 }
 
-pedir() {
+pedir_una_vez() {
     local puerto="$1" mensaje="$2" respuesta
     if ! { exec 3<>"/dev/tcp/127.0.0.1/$puerto"; } 2>/dev/null; then
         return 0
@@ -482,14 +482,65 @@ pedir() {
     printf '%s\n' "$respuesta"
 }
 
+pedir() {
+    local puerto="$1" mensaje="$2" respuesta siguiente intentos=0
+    while [ "$intentos" -le 3 ]; do
+        respuesta="$(pedir_una_vez "$puerto" "$mensaje")"
+        if grep -q '"tipo":"NoSoyLider"' <<<"$respuesta"; then
+            siguiente="$(grep -o '"direccion":"[^"]*"' <<<"$respuesta" | head -1 | sed 's/.*://; s/"//')"
+            if [ -n "$siguiente" ] && [ "$siguiente" != "$puerto" ]; then
+                puerto="$siguiente"
+                intentos=$((intentos + 1))
+                continue
+            fi
+        fi
+        printf '%s\n' "$respuesta"
+        return 0
+    done
+    printf '%s\n' "$respuesta"
+}
+
 puerto_lider() {
     local id puerto
     for id in "${IDS[@]}"; do
         puerto="${PUERTO_CLIENTES[$id]}"
-        if pedir "$puerto" '{"tipo":"ConsultarEstado"}' | grep -q '"es_lider":true'; then
+        if pedir_una_vez "$puerto" '{"tipo":"ConsultarEstado"}' | grep -q '"es_lider":true'; then
             echo "$puerto"
             return
         fi
+    done
+}
+
+puerto_lider_evento() {
+    local evento_id="$1" id puerto respuesta destino
+    local sonda="{\"tipo\":\"ValidarIngreso\",\"evento_id\":$evento_id,\"ticket_id\":\"PROBE\",\"molinete_id\":1}"
+    for id in "${IDS[@]}"; do
+        puerto="${PUERTO_CLIENTES[$id]}"
+        respuesta="$(pedir_una_vez "$puerto" "$sonda")"
+        [ -n "$respuesta" ] || continue
+        if grep -q '"tipo":"NoSoyLider"' <<<"$respuesta"; then
+            destino="$(grep -o '"direccion":"[^"]*"' <<<"$respuesta" | head -1 | sed 's/.*://; s/"//')"
+            if [ -n "$destino" ]; then
+                echo "$destino"
+                return
+            fi
+        elif grep -q '"tipo":"ResultadoIngreso"' <<<"$respuesta"; then
+            echo "$puerto"
+            return
+        fi
+    done
+}
+
+esperar_lider_evento() {
+    local evento_id="$1" segundos="$2" excluido="$3"
+    local limite=$(($(date +%s) + segundos)) puerto
+    while [ "$(date +%s)" -lt "$limite" ]; do
+        puerto="$(puerto_lider_evento "$evento_id")"
+        if [ -n "$puerto" ] && [ "$puerto" != "$excluido" ]; then
+            echo "$puerto"
+            return
+        fi
+        sleep 0.3
     done
 }
 
@@ -772,7 +823,8 @@ escenario_recuperacion_compra_huerfana() {
     local evento_principal=1 asientos_huerfanos='[195,196]' delta_huerfana=2
     local otro="" id puerto
 
-    lider="$(puerto_lider)"
+    lider="$(puerto_lider_evento "$evento_principal")"
+    [ -n "$lider" ] || lider="$(puerto_lider)"
     if [ -z "$lider" ]; then
         mal "no hay líder para el escenario de compra huérfana"
         return
@@ -820,9 +872,9 @@ escenario_recuperacion_compra_huerfana() {
     wait "$pid_compra" 2>/dev/null || true
 
     inicio=$(date +%s)
-    nuevo="$(esperar_lider 40)"
+    nuevo="$(esperar_lider_evento "$evento_principal" 40 "$lider")"
     if [ -z "$nuevo" ]; then
-        mal "no se eligió un nuevo líder"
+        mal "no se eligió un nuevo líder para el evento $evento_principal"
         detener pagos
         iniciar_pagos
         return

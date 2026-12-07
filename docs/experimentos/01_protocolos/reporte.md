@@ -26,7 +26,7 @@ Este experimento busca responder con métricas empíricas:
 
 ## 2. Dimensiones Evaluadas y Metodología
 
-El benchmark se ejecuta en un proceso independiente mediante el binario [`src/bin/benchmark_protocolo.rs`](../../src/bin/benchmark_protocolo.rs), midiendo percentiles estadísticos reales (p50, p95, p99), throughput y ancho de banda en 4 escenarios:
+El benchmark se ejecuta en un proceso independiente mediante el binario [`src/bin/benchmark_protocolo.rs`](../../../src/bin/benchmark_protocolo.rs), midiendo percentiles estadísticos reales (p50, p95, p99), throughput y ancho de banda en 4 escenarios:
 
 1. **CPU en memoria (50.000 ops):** Serialización y deserialización de estructuras de reserva sin I/O de red.
 2. **Roundtrip TCP estándar (5.000 ops):** Cliente y servidor TCP en loopback intercambiando solicitudes típicas de reserva (4 asientos, ~60 B en JSON vs ~10 B en Protobuf). Ambas caben holgadamente en un único paquete Ethernet (MTU 1.500 B).

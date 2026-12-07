@@ -1,16 +1,16 @@
-//! Tests de regresión de la reentrega: Frentes A (cero locks en I/O), B ( con N>=5 sin Raft)
-//! y C (sharding por evento con R=3, failover de shard y scatter-gather).
+//! Tests de integración de persistencia sin locks en I/O, consistencia con N >= 5 sin Raft,
+//! sharding determinístico por evento, vista dinámica y failover de shards.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use std::sync::{mpsc, Arc, Barrier, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use tp_besteffort::cluster::{
-    AplicadorWal, EstadoCluster, NodoPar, ReplicadorCluster, ServidorControl, SincronizadorWal,
-    UbicacionShard,
+    AplicadorWal, EstadoCluster, EventoControl, MensajeControl, NodoControl, NodoPar,
+    ReplicadorCluster, ServidorControl, SincronizadorWal, UbicacionShard,
 };
 use tp_besteffort::compra::{GestorPagos, ResultadoCobro};
 use tp_besteffort::dominio::{ErrorReserva, Evento, PedidoId};
@@ -62,7 +62,8 @@ fn levantar_nodo_control(
     (par, rec, aplicador)
 }
 
-/// este cambio: con un disco simulado lento (250 ms por `fsync`), las lecturas en RAM
+/// Con un disco simulado lento (250 ms por `fsync`), las lecturas en RAM y las lecturas del WAL
+/// deben completar en milisegundos sin quedar bloqueadas por una escritura en curso.
 /// (`sugerir_asientos`, `listar_eventos`) y las lecturas del WAL (`leer_evento`) NO se bloquean
 /// mientras una escritura está en curso en disco.
 #[test]
@@ -110,7 +111,7 @@ fn disco_lento_no_bloquea_lecturas_en_ram_ni_lecturas_del_wal() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// este cambio ( — escenario exacto del corrector): 5 nodos (quórum = 2 ACKs de followers).
+/// Escenario de 5 nodos (quórum = 2 ACKs de followers) donde solo 1 follower responde:
 /// Solo F1 responde ACK; F2, F3 y F4 están caídos/particionados.
 /// Se verifica:
 /// 1. El líder responde `OperacionIncierta` y NO trunca ni reutiliza `seq = 1`.
@@ -220,7 +221,7 @@ fn escenario_corrector_5_nodos_un_solo_ack_no_diverge_y_converge() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// este cambio ( fencing): un `SyncWal` o `AvanzarCommit` de una época vieja es rechazado y no
+/// Fencing por época: un `SyncWal` o `AvanzarCommit` de una época vieja es rechazado y no
 /// modifica ni el WAL ni la RAM del follower.
 #[test]
 fn epoca_vieja_es_rechazada_por_fencing() {
@@ -290,7 +291,7 @@ fn epoca_vieja_es_rechazada_por_fencing() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// este cambio: un líder depuesto vuelve con un sufijo no comprometido de época vieja.
+/// Un líder depuesto vuelve con un sufijo no comprometido de época vieja y lo trunca al sincronizar.
 /// Al sincronizar contra el nuevo líder, recibe `Divergencia`, trunca su sufijo, reconstruye
 /// solo ese evento en RAM y queda idéntico al nuevo líder.
 #[test]
@@ -381,7 +382,7 @@ fn lider_depuesto_trunca_sufijo_divergente_y_queda_igual_al_nuevo_lider() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// este cambio: failover de un shard con 5 nodos y R = 3 + carga parcial + scatter-gather
+/// Failover de un shard con 5 nodos y R = 3, carga parcial de eventos y scatter-gather.
 /// (`PedirResumen`) + redirección con `evento_id` + `PedidoId` por evento.
 #[test]
 fn sharding_failover_de_shard_scatter_gather_y_redireccion() {
@@ -504,8 +505,8 @@ fn sharding_failover_de_shard_scatter_gather_y_redireccion() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// este cambio (adaptación PR #13): consulta de estado de compra desde WAL (`EstadoCompraWal`) y
-/// resolución idempotente en `ResolutorHuerfanas::resolver_con_wal` ante una venta ya confirmada.
+/// Consulta de estado de compra desde WAL (`EstadoCompraWal`) y resolución idempotente en
+/// `ResolutorHuerfanas::resolver_con_wal` ante una venta ya confirmada.
 #[test]
 fn consulta_estado_compra_desde_wal_y_resolutor_idempotente() {
     struct PagosSiempreAprobado;
@@ -561,4 +562,195 @@ fn consulta_estado_compra_desde_wal_y_resolutor_idempotente() {
     assert_eq!(progreso.get(&1), Some(&(2, 0)));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regresión: ráfaga concurrente de 50 compras simultáneas sobre `MotorConWal(MotorDesacoplado)`
+/// con `ReplicadorCluster` TCP real. Verifica ordenamiento por turno + *batching* `SyncWalLote`:
+/// 50/50 compras confirmadas (cero `OperacionIncierta`) y réplica convergente en disco y RAM.
+#[test]
+fn rafaga_concurrente_con_replicador_cluster_ordena_y_confirma_sin_errores() {
+    let dir = dir_temporal("rafaga_replicada");
+    let wal_lider = Arc::new(GestorWal::nuevo_con_sincronizacion(dir.join("n1"), false).unwrap());
+    let wal_follower =
+        Arc::new(GestorWal::nuevo_con_sincronizacion(dir.join("n2"), false).unwrap());
+
+    let ev_f = Evento::nuevo(1, "Rafaga", 10, 10).unwrap();
+    let rec_f = MotorRecuperado::desde_wal(Arc::clone(&wal_follower), vec![ev_f]).unwrap();
+    let aplicador_f: Arc<dyn AplicadorWal> = Arc::new(AplicadorWalNodo::nuevo(
+        Arc::clone(&rec_f.motor_wal),
+        Arc::new(Mutex::new(0)),
+    ));
+    let (tx_ctrl, _rx_ctrl) = mpsc::channel();
+    let srv_f = ServidorControl::nuevo("127.0.0.1:0", tx_ctrl)
+        .unwrap()
+        .con_aplicador_wal(aplicador_f);
+    let puerto_f = srv_f.direccion_local().unwrap().port();
+    thread::spawn(move || srv_f.servir());
+
+    let nodos = vec![
+        NodoPar::nuevo(1, "127.0.0.1", 0, 0),
+        NodoPar::nuevo(2, "127.0.0.1", 0, puerto_f),
+    ];
+    let replicador: Arc<dyn ReplicadorWal> =
+        Arc::new(ReplicadorCluster::desde_nodos(1, &nodos).con_timeout(Duration::from_secs(2)));
+
+    let ev_l = Evento::nuevo(1, "Rafaga", 10, 10).unwrap();
+    let rec_l = MotorRecuperado::desde_wal_con_replicador(
+        Arc::clone(&wal_lider),
+        vec![ev_l],
+        Some(replicador),
+    )
+    .unwrap();
+
+    const CLIENTES: usize = 50;
+    let barrera = Arc::new(Barrier::new(CLIENTES));
+    let mut hilos = Vec::with_capacity(CLIENTES);
+    for i in 1..=CLIENTES {
+        let motor = Arc::clone(&rec_l.motor);
+        let b = Arc::clone(&barrera);
+        hilos.push(thread::spawn(move || {
+            b.wait();
+            let asiento = u32::try_from(i).unwrap();
+            let pedido = PedidoId::try_from(i).unwrap();
+            motor
+                .reservar_asientos(1, &[asiento], pedido, 1000)
+                .expect("reservar sin OperacionIncierta");
+            motor
+                .confirmar_reserva(1, pedido)
+                .expect("confirmar sin OperacionIncierta");
+        }));
+    }
+    for h in hilos {
+        h.join().expect("hilo sin pánico");
+    }
+
+    let resumen_lider = rec_l.motor.listar_eventos(2000).unwrap();
+    assert_eq!(resumen_lider[0].vendidos, CLIENTES);
+    assert_eq!(wal_lider.ultimo_seq(1).unwrap(), (CLIENTES * 2) as u64);
+
+    // Esperar a que el último `AvanzarCommit` alcance al follower.
+    let limite = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < limite {
+        if rec_f.motor.listar_eventos(2000).unwrap()[0].vendidos == CLIENTES {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        rec_f.motor.listar_eventos(2000).unwrap()[0].vendidos,
+        CLIENTES
+    );
+    assert_eq!(wal_follower.ultimo_seq(1).unwrap(), (CLIENTES * 2) as u64);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regresión: tras subir `epoca_maxima` a una ronda nueva, el catch-up (`PedirSync`) debe
+/// aceptar registros históricos de épocas anteriores (`registro.epoca <= epoca_maxima`) y
+/// aplicar en RAM únicamente hasta `commit_seq`.
+#[test]
+fn catchup_historico_acepta_epocas_anteriores_tras_subir_epoca_maxima() {
+    let dir = dir_temporal("catchup_epoca");
+    let wal_l = Arc::new(GestorWal::nuevo_con_sincronizacion(dir.join("l"), false).unwrap());
+    let wal_f = Arc::new(GestorWal::nuevo_con_sincronizacion(dir.join("f"), false).unwrap());
+
+    let ev_l = Evento::nuevo(1, "Historico", 1, 5).unwrap();
+    let rec_l = MotorRecuperado::desde_wal(Arc::clone(&wal_l), vec![ev_l]).unwrap();
+    rec_l.motor_wal.actualizar_epoca(2);
+    rec_l.motor.reservar_asientos(1, &[1], 1, 1000).unwrap();
+    rec_l.motor.confirmar_reserva(1, 1).unwrap();
+
+    let aplicador_l: Arc<dyn AplicadorWal> = Arc::new(AplicadorWalNodo::nuevo(
+        Arc::clone(&rec_l.motor_wal),
+        Arc::new(Mutex::new(1)),
+    ));
+    let (tx_ctrl, _rx_ctrl) = mpsc::channel();
+    let srv_l = ServidorControl::nuevo("127.0.0.1:0", tx_ctrl)
+        .unwrap()
+        .con_aplicador_wal(aplicador_l);
+    let dir_l = srv_l.direccion_local().unwrap().to_string();
+    thread::spawn(move || srv_l.servir());
+
+    let ev_f = Evento::nuevo(1, "Historico", 1, 5).unwrap();
+    let rec_f = MotorRecuperado::desde_wal(Arc::clone(&wal_f), vec![ev_f]).unwrap();
+    // Subimos `epoca_maxima` del follower a 5 (simula cambio de vista antes del catch-up).
+    rec_f.motor_wal.actualizar_epoca(5);
+    let aplicador_f =
+        AplicadorWalNodo::nuevo(Arc::clone(&rec_f.motor_wal), Arc::new(Mutex::new(0)));
+
+    let aplicados =
+        SincronizadorWal::sincronizar_con_lider(&dir_l, &aplicador_f, Duration::from_secs(2))
+            .expect("catch-up histórico debe aceptar registros de época 2 estando en época 5");
+    assert_eq!(aplicados, 2);
+    assert_eq!(rec_f.motor.listar_eventos(2000).unwrap()[0].vendidos, 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Regresión: con `.con_reeleccion_al_caer_miembro(true)`, la caída por heartbeat de un nodo
+/// presente en `vivos` que NO es el líder global dispara elección para actualizar la vista.
+#[test]
+fn caida_por_heartbeat_de_lider_de_shard_no_global_dispara_eleccion() {
+    let nodos = vec![
+        NodoPar::nuevo(1, "127.0.0.1", 8080, 8081),
+        NodoPar::nuevo(2, "127.0.0.1", 8082, 8083),
+        NodoPar::nuevo(3, "127.0.0.1", 8084, 8085),
+    ];
+    let mut estado = EstadoCluster::nuevo(1, &nodos).unwrap();
+    assert!(estado.aplicar_coordinador(1, 3, &[1, 2, 3]));
+
+    let (tx_ev, rx_ev) = mpsc::channel();
+    let (tx_envio, rx_envio) = mpsc::channel();
+    let actor = NodoControl::nuevo(estado, rx_ev, tx_envio).con_reeleccion_al_caer_miembro(true);
+    let hilo = actor.iniciar();
+
+    // Error puntual de `EnlaceSucesor` sobre el nodo 2 (no líder global) NO abre elección.
+    tx_ev.send(EventoControl::SucesorCaido { id: 2 }).unwrap();
+    assert!(
+        rx_envio.recv_timeout(Duration::from_millis(60)).is_err(),
+        "SucesorCaido de EnlaceSucesor sobre no-líder no debe abrir elección"
+    );
+
+    // Caída confirmada por `MonitorHeartbeat` sobre el nodo 2 SÍ abre elección para sacar al 2 de `vivos`.
+    tx_ev
+        .send(EventoControl::MiembroCaidoHeartbeat { id: 2 })
+        .unwrap();
+    let msg = rx_envio
+        .recv_timeout(Duration::from_millis(200))
+        .expect("MiembroCaidoHeartbeat debe disparar una nueva elección");
+    assert!(matches!(msg, MensajeControl::Eleccion { ronda: 2, .. }));
+
+    tx_ev.send(EventoControl::Detener).unwrap();
+    hilo.join().unwrap();
+}
+
+/// Regresión split-brain: una partición minoritaria en modo sharding (`lider == None` o vista
+/// sin mayoría) debe rechazar escrituras con `NoSoyLider`.
+#[test]
+fn particion_minoritaria_en_sharding_rechaza_escrituras_con_no_soy_lider() {
+    let nodos: Vec<NodoPar> = (1..=5)
+        .map(|id| NodoPar::nuevo(id, "127.0.0.1", 8080 + id as u16, 9080 + id as u16))
+        .collect();
+    let ubicacion = UbicacionShard::desde_pares(&nodos, 3);
+    let evento = Evento::nuevo(5, "Ev5", 1, 10).unwrap();
+    let mut estado = EstadoCluster::nuevo(1, &nodos).unwrap();
+    // Vista con mayoría primero, luego se pierde el líder (`lider = None`, simulando partición).
+    assert!(estado.aplicar_coordinador(1, 5, &[1, 2, 3, 4, 5]));
+    estado.lider = None;
+    let estado_lock = Arc::new(RwLock::new(estado));
+
+    let motor = Arc::new(tp_besteffort::concurrencia::MotorDesacoplado::nuevo(vec![
+        evento.clone(),
+    ]));
+    let sesion = SesionCliente::nuevo(motor)
+        .con_cluster(estado_lock)
+        .con_sharding(ubicacion, &[evento]);
+
+    let resp = sesion.procesar_solicitud(SolicitudCliente::ReservarAsientos(
+        ReservarRequestJson::nuevo(5, vec![1], 10),
+    ));
+    assert!(
+        matches!(resp, RespuestaServidor::NoSoyLider { .. }),
+        "sin líder/quórum de vista debe rechazar escritura con NoSoyLider, llegó {resp:?}"
+    );
 }

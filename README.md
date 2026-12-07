@@ -18,7 +18,9 @@ tolerancia a fallos y el correcto manejo de la concurrencia en **Rust**.
 
 ## Documentación
 
-Toda la documentación inicial de diseño, guías para reuniones, especificación de componentes y bitácoras de IA se encuentra en la carpeta [`docs/`](docs/).
+- **Informe final consolidado:** [`docs/informe_final.md`](docs/informe_final.md)
+- **Informe de correcciones post-defensa (reentrega):** [`docs/informe_correcciones.md`](docs/informe_correcciones.md)
+- **Índice completo (diseño, experimentos y bitácoras de IA):** [`docs/`](docs/)
 
 ## Ejecución de Componentes y Pruebas
 
@@ -38,9 +40,9 @@ cargo run --bin mock_pagos
 cargo run --bin mock_mail
 ```
 
-### 3. Benchmark de Concurrencia (`MotorMutex` vs `MotorMpsc`)
+### 3. Benchmark de Concurrencia (`MotorMutex` vs `MotorMpsc` vs `MotorDesacoplado`)
 
-Compara las dos variantes del motor de reservas contra una referencia de un solo hilo. El
+Compara las tres variantes concurrentes del motor de reservas contra una referencia de un solo hilo. El
 diseño está en [`docs/diseno/05_diseno_variantes_concurrencia.md`](docs/diseno/05_diseno_variantes_concurrencia.md),
 y la metodología, los resultados y la decisión en
 [`docs/experimentos/02_concurrencia/reporte.md`](docs/experimentos/02_concurrencia/reporte.md).
@@ -56,7 +58,7 @@ compila en modo release, corre cada combinación en un proceso aparte y resume l
 # Una sola combinación: VARIANTE ESCENARIO HILOS LLAMADAS (5 repeticiones).
 ./scripts/correr_benchmark_concurrencia.sh una mutex e1 16 100000
 
-# Corrida completa (unos 80 s, 270 corridas): guarda el CSV y el resumen en
+# Corrida completa (390 corridas): guarda el CSV y el resumen en
 # docs/experimentos/02_concurrencia/, que son la evidencia de las ejecuciones.
 ./scripts/correr_benchmark_concurrencia.sh todo
 
@@ -66,7 +68,7 @@ compila en modo release, corre cada combinación en un proceso aparte y resume l
 
 | Parámetro | Valores |
 | :--- | :--- |
-| `VARIANTE` | `mutex`, `mpsc` o `referencia` (esta última solo con 1 hilo) |
+| `VARIANTE` | `desacoplado`, `mutex`, `mpsc` o `referencia` (esta última solo con 1 hilo) |
 | `ESCENARIO` | `e1` (todos los hilos sobre un evento) o `e2` (carga repartida en 50 eventos) |
 | `HILOS` | cantidad de hilos que hacen llamadas a la vez |
 | `LLAMADAS` | llamadas al motor en total |
@@ -111,7 +113,8 @@ cargo run --release --bin benchmark_concurrencia -- \
 ### 4. Benchmark de analytics (cuánto frenan las consultas a las ventas)
 
 Mide las ventas de un evento (reservar y liberar) mientras 0, 1, 4 u 8 hilos consultan su
-cartelera, con eventos de 200 y de 50.000 asientos y los dos motores. Es independiente del
+cartelera, con eventos de 200 y de 50.000 asientos sobre `mutex`, `mpsc`, `desacoplado` y
+`desacoplado+cache`. Es independiente del
 benchmark de concurrencia: no cambia su CSV ni sus resultados. La corrida completa tarda unos
 tres minutos; conviene hacerla con el equipo en reposo, como la del experimento de concurrencia.
 
@@ -128,10 +131,10 @@ cargo run --release --bin benchmark_analytics -- \
 
 Opciones: `--duracion-ms` (por defecto 1000), `--repeticiones` (5) y `--hilos` vendedores (4).
 
-La carpeta guarda dos corridas: la actual y la anterior a que la consulta dejara de recorrer todos los
-asientos (`*_antes_optimizacion`), con la que `MotorMutex` casi no vendía si lo consultaban sin pausa. Para
-ver por qué pasaba eso (el `Mutex` de `std` no es equitativo y la retención era larga), hay una
-demostración de un segundo por caso:
+La carpeta guarda la evolución completa de corridas (antes de optimizar, baseline con 40.000 vendidas
+y post-correcciones con `MotorDesacoplado` + `CacheAnalytics`). Para
+ver por qué el baseline con `Mutex` caía ante lectores sin pausa (el `Mutex` de `std` no es equitativo
+y la retención era larga), hay una demostración de un segundo por caso:
 
 ```bash
 cargo run --release --example equidad_mutex
@@ -141,12 +144,15 @@ cargo run --release --example equidad_mutex
 
 Cada `nodo_backend` usa `MotorDesacoplado` + `CacheAnalytics` y persiste sus
 operaciones mediante un actor escritor de WAL (`EscritorWal`) con *group commit*,
-sin retener locks de evento durante I/O de disco ni de red. En modo cluster, los
-eventos se particionan de forma determinística en shards de tamaño configurable
-(`factor_replicacion`, `3` por defecto, con $R_{\text{efectivo}} = \min(R, N)$),
-de modo que cada nodo solo carga y replica los eventos asignados a su grupo; el
-listado de cartelera y analytics combinan resultados locales y remotos vía
-*scatter-gather* (`PedirResumen`).
+sin retener locks de evento durante I/O de disco ni de red. En modo cluster, el
+anillo Chang-Roberts mantiene una vista dinámica `(ronda, vivos)` con quórum de
+mayoría, los eventos se particionan de forma determinística en shards de tamaño
+configurable (`factor_replicacion`, `3` por defecto, con
+$R_{\text{efectivo}} = \min(R, N)$), la replicación por grupo se ordena por
+turno con *batching* (`SyncWalLote`), `cliente_carga` cachea el líder por
+`evento_id` siguiendo `NoSoyLider` automáticamente, y el listado de cartelera y
+analytics combinan resultados locales y remotos vía *scatter-gather*
+(`PedirResumen`).
 
 ```bash
 # Un cluster de 3 nodos, uno por terminal (config.ini). La cartelera sale de [cartelera] / [evento_N]

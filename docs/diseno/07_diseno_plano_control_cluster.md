@@ -5,7 +5,7 @@
 
 ## 1. Alcance
 
-El plano de control es todo lo que en `plan-venta-entradas.md` decide **quién es el líder**: la elección en anillo (Chang-Roberts), el anuncio `Coordinador`, el heartbeat al sucesor y el cambio de rol (abrir o cerrar el puerto de clientes). No incluye el plano de datos: las operaciones de negocio (`SugerirAsientos`, `ReservarAsientos`, `ValidarIngreso`) que los seguidores reenvían al líder siguen resolviéndose contra el motor (`MotorMutex` + `OrquestadorCompra`), cuya concurrencia ya está decidida en `docs/09_diseno_variantes_concurrencia.md`.
+El plano de control es todo lo que en `plan-venta-entradas.md` decide **quién es el líder**: la elección en anillo (Chang-Roberts), el anuncio `Coordinador`, el heartbeat al sucesor y el cambio de rol (abrir o cerrar el puerto de clientes). No incluye el plano de datos: las operaciones de negocio (`SugerirAsientos`, `ReservarAsientos`, `ValidarIngreso`) que los seguidores reenvían al líder siguen resolviéndose contra el motor (`MotorMutex` + `OrquestadorCompra`), cuya concurrencia ya está decidida en `docs/diseno/05_diseno_variantes_concurrencia.md` y la evolución de vista dinámica en `docs/desarrollo/11_vista_dinamica_y_cache_lider.md`.
 
 El plano de control usa hilos de `std`. Los clientes los atiende el servidor asíncrono (`ServidorTcpAsync`, sobre el runtime Tokio), que es el único modo del nodo backend desde que se eliminó el servidor `Pool` (ver `docs/prompts/08_eliminacion_servidor_pool.md`).
 

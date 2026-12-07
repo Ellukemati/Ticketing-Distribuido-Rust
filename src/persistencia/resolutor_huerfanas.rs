@@ -14,7 +14,7 @@ use crate::protocolo::SolicitudPagoJson;
 /// Pensado para ejecutarse inmediatamente después de que un nodo asume como líder:
 /// consulta de forma idempotente cada `transaccion_id` en `mock_pagos` y:
 /// - Si fue `Aprobado`: confirma la reserva en el motor (o verifica en el WAL si ya había sido
-///   confirmada previamente ante [`ErrorReserva::ReservaNoVigente`], adaptando el cambio de PR #13).
+///   confirmada previamente ante [`ErrorReserva::ReservaNoVigente`]).
 /// - Si fue `Rechazado`: libera la reserva (escribiendo `ReservaCancelada`).
 /// - Si es `Incierto`: la deja en [`ResumenFailover::pendientes`] para reintento posterior.
 pub struct ResolutorHuerfanas;
@@ -38,16 +38,6 @@ impl ResolutorHuerfanas {
         pagos: &dyn GestorPagos,
     ) -> ResumenFailover {
         Self::resolver_interno(huerfanas, motor, pagos, PRECIO_ASIENTO_DEFAULT, Some(wal))
-    }
-
-    /// Resuelve cada operación huérfana calculando el monto con `precio_por_asiento`.
-    pub fn resolver_con_precio(
-        huerfanas: &[OperacionHuerfana],
-        motor: &dyn MotorReserva,
-        pagos: &dyn GestorPagos,
-        precio_por_asiento: u64,
-    ) -> ResumenFailover {
-        Self::resolver_interno(huerfanas, motor, pagos, precio_por_asiento, None)
     }
 
     /// Implementación común de resolución de huérfanas con consulta opcional al WAL.

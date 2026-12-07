@@ -254,7 +254,11 @@ impl SesionCliente {
 
         if let (Some(ubicacion), Some(ev_id)) = (&self.ubicacion_shard, evento_id) {
             let vivos = estado.ids_vivos();
-            let lider_shard = ubicacion.lider(ev_id, &vivos);
+            let lider_shard = if estado.lider.is_some() {
+                ubicacion.lider_con_quorum_vista(ev_id, &vivos)
+            } else {
+                None
+            };
             let direccion = lider_shard
                 .and_then(|id| estado.miembros.get(&id))
                 .map(|par| par.direccion_clientes());
@@ -327,15 +331,6 @@ impl SesionCliente {
             return Ok((foto.resumenes.to_vec(), edad_ms));
         }
 
-        let (id_propio, miembros, vivos) = {
-            let estado = estado_lock.read().unwrap_or_else(PoisonError::into_inner);
-            (
-                estado.id_propio,
-                estado.miembros.clone(),
-                estado.ids_vivos(),
-            )
-        };
-
         let mut mapa_resumenes: HashMap<u32, ResumenEvento> = foto
             .resumenes
             .iter()
@@ -343,28 +338,41 @@ impl SesionCliente {
             .map(|r| (r.evento_id, r))
             .collect();
 
-        // Agrupar eventos cuyo líder es otro nodo para hacer un único `PedirResumen` por líder.
-        let mut por_lider: HashMap<u32, Vec<u32>> = HashMap::new();
-        for &(ev_id, _, _, _) in &self.catalogo_eventos {
-            if let Some(lider_id) = ubicacion.lider(ev_id, &vivos) {
-                if lider_id != id_propio {
-                    por_lider.entry(lider_id).or_default().push(ev_id);
+        // Pedir por red (`PedirResumen`) solo los eventos que este nodo no replica localmente,
+        // agrupados por líder de shard sin clonar el mapa completo de miembros.
+        let solicitudes_remotas: Vec<(String, Vec<u32>)> = {
+            let estado = estado_lock.read().unwrap_or_else(PoisonError::into_inner);
+            let id_propio = estado.id_propio;
+            let vivos = estado.ids_vivos();
+            let mut por_lider: HashMap<u32, Vec<u32>> = HashMap::new();
+            for &(ev_id, _, _, _) in &self.catalogo_eventos {
+                if mapa_resumenes.contains_key(&ev_id) {
+                    continue;
+                }
+                if let Some(lider_id) = ubicacion.lider(ev_id, &vivos) {
+                    if lider_id != id_propio {
+                        por_lider.entry(lider_id).or_default().push(ev_id);
+                    }
                 }
             }
-        }
+            por_lider
+                .into_iter()
+                .filter_map(|(lider_id, eventos)| {
+                    estado
+                        .miembros
+                        .get(&lider_id)
+                        .map(|par| (par.direccion_cluster(), eventos))
+                })
+                .collect()
+        };
 
         let timeout = Duration::from_millis(TIMEOUT_SCATTER_GATHER_MS);
-        for (lider_id, eventos_remotos) in por_lider {
-            if let Some(par) = miembros.get(&lider_id) {
-                if let Ok(remotos) = SincronizadorWal::pedir_resumenes(
-                    &par.direccion_cluster(),
-                    eventos_remotos,
-                    ahora,
-                    timeout,
-                ) {
-                    for resumen in remotos {
-                        mapa_resumenes.insert(resumen.evento_id, resumen);
-                    }
+        for (direccion_lider, eventos_remotos) in solicitudes_remotas {
+            if let Ok(remotos) =
+                SincronizadorWal::pedir_resumenes(&direccion_lider, eventos_remotos, ahora, timeout)
+            {
+                for resumen in remotos {
+                    mapa_resumenes.insert(resumen.evento_id, resumen);
                 }
             }
         }
@@ -418,11 +426,9 @@ impl SesionCliente {
 
         match compra {
             Ok((transaccion_id, resultado)) => respuesta_de_compra(transaccion_id, resultado),
-            Err(ErrorReserva::OperacionIncierta(detalle)) => {
-                RespuestaServidor::ResultadoReserva(ReservarResponseJson::fallida(format!(
-                    "Resultado incierto (sin quórum confirmado): {detalle}"
-                )))
-            }
+            Err(ErrorReserva::OperacionIncierta(detalle)) => RespuestaServidor::error(format!(
+                "Resultado incierto (sin quórum confirmado): {detalle}"
+            )),
             Err(error) if es_rechazo_de_negocio(&error) => RespuestaServidor::ResultadoReserva(
                 ReservarResponseJson::fallida(error.to_string()),
             ),

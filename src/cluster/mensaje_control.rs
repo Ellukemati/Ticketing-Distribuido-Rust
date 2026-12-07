@@ -45,8 +45,16 @@ pub enum MensajeControl {
     Heartbeat,
     /// Replicación de un registro del WAL desde el líder hacia las réplicas del grupo.
     SyncWal {
-        /// Registro WAL a persistir en disco (con `epoca` para fencing y ).
+        /// Registro WAL a persistir en disco (con `epoca` para fencing e idempotencia).
         registro: RegistroWalEvento,
+        /// Último `seq` comprometido por el líder: el follower solo aplica en RAM hasta aquí.
+        #[serde(default)]
+        commit_seq: u64,
+    },
+    /// Replicación en lote de registros contiguos del mismo evento (1 RTT y 1 `sync_data` por lote).
+    SyncWalLote {
+        /// Registros contiguos en orden ascendente de `seq` para un mismo `evento_id`.
+        registros: Vec<RegistroWalEvento>,
         /// Último `seq` comprometido por el líder: el follower solo aplica en RAM hasta aquí.
         #[serde(default)]
         commit_seq: u64,

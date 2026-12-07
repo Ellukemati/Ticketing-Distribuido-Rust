@@ -2,6 +2,7 @@
 
 pub mod aplicador_wal;
 pub mod conexion_control;
+mod coordinador_orden_replicacion;
 pub mod enlace_sucesor;
 pub mod estado_cluster;
 pub mod evento_control;
@@ -14,6 +15,7 @@ pub mod respuesta_control;
 pub mod rol_nodo;
 pub mod servidor_control;
 pub mod sincronizador_wal;
+mod tipo_trabajo_replicacion;
 mod trabajo_replicacion;
 pub mod ubicacion_shard;
 pub mod vista_control;

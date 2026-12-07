@@ -75,6 +75,7 @@ pub struct NodoControl {
     vencimiento_eleccion: Option<Instant>,
     timeout_eleccion: Duration,
     proveedor_seq: ProveedorSeq,
+    reelegir_al_caer_miembro: bool,
     al_cambiar_rol: Option<ObservadorRol>,
     al_cambiar_vista: Option<ObservadorVista>,
 }
@@ -87,17 +88,23 @@ impl NodoControl {
         eventos: Receiver<EventoControl>,
         enlace: Sender<MensajeControl>,
     ) -> Self {
+        let ronda_resuelta = if estado.lider.is_some() {
+            estado.ronda
+        } else {
+            0
+        };
         Self {
             publicado: Arc::new(RwLock::new(estado.clone())),
             estado,
             eventos,
             enlace,
             reenviados: BTreeSet::new(),
-            ronda_resuelta: 0,
+            ronda_resuelta,
             seq_ronda: 0,
             vencimiento_eleccion: None,
             timeout_eleccion: Duration::from_millis(TIMEOUT_ELECCION_MS),
             proveedor_seq: Arc::new(|| 0),
+            reelegir_al_caer_miembro: false,
             al_cambiar_rol: None,
             al_cambiar_vista: None,
         }
@@ -146,6 +153,15 @@ impl NodoControl {
     /// atrasado desplace a uno con registros más recientes.
     pub fn con_proveedor_seq(mut self, proveedor: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.proveedor_seq = proveedor;
+        self
+    }
+
+    /// Cuando está activo (modo sharding en `nodo_backend`), una caída confirmada por
+    /// [`crate::cluster::MonitorHeartbeat`] de cualquier miembro presente en `vivos` dispara
+    /// una elección nueva para recomputar `(ronda, vivos)` y hacer failover del shard que ese
+    /// nodo lideraba, aunque no sea el líder global del anillo.
+    pub fn con_reeleccion_al_caer_miembro(mut self, activo: bool) -> Self {
+        self.reelegir_al_caer_miembro = activo;
         self
     }
 
@@ -213,13 +229,25 @@ impl NodoControl {
                 self.recibir_coordinador(ronda, lider_id, &vivos);
             }
             EventoControl::SucesorCaido { id } => {
-                // Caída de un seguidor: no abre elección. El enlace lo saltea y la
-                // vista `vivos` se recalcula en la próxima elección (arranque, caída
-                // del líder global o reincorporación de un nodo).
+                // Error puntual de envío en `EnlaceSucesor`: solo olvida si era el líder global,
+                // evitando tormentas de elecciones ante congestión momentánea bajo ráfagas.
                 if self.estado.lider == Some(id) {
                     self.olvidar_lider();
                 }
                 self.elegir_si_falta_lider();
+            }
+            EventoControl::MiembroCaidoHeartbeat { id } => {
+                if self.estado.lider == Some(id) {
+                    self.olvidar_lider();
+                }
+                if self.reelegir_al_caer_miembro
+                    && self.estado.vivos.contains(&id)
+                    && !self.eleccion_en_curso()
+                {
+                    self.iniciar_eleccion();
+                } else {
+                    self.elegir_si_falta_lider();
+                }
             }
             EventoControl::SucesorRecuperado { .. } => {
                 if !self.eleccion_en_curso() {
@@ -229,6 +257,7 @@ impl NodoControl {
             EventoControl::Mensaje(
                 MensajeControl::Heartbeat
                 | MensajeControl::SyncWal { .. }
+                | MensajeControl::SyncWalLote { .. }
                 | MensajeControl::AvanzarCommit { .. }
                 | MensajeControl::PedirSync { .. }
                 | MensajeControl::PedirResumen { .. },
