@@ -9,10 +9,15 @@ use crate::protocolo::solicitud_mail_json::SolicitudMailJson;
 use std::fs::{create_dir_all, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
+
+/// Máximo de conexiones TCP atendidas simultáneamente por el mock de mail.
+const MAX_CONEXIONES_MOCK_MAIL: usize = 256;
 
 /// Mensaje con el que se responde cuando el mock simula una falla del servicio.
 const MENSAJE_FALLA_SIMULADA: &str = "Falla simulada del servicio de mail";
@@ -30,9 +35,11 @@ const ESTADO_ERROR: &str = "ERROR";
 pub struct ServidorMockMail {
     config: ConfiguracionMockMail,
     /// Solicitudes de mail recibidas hasta ahora, compartido por todas las conexiones.
-    recibidas: Arc<Mutex<u64>>,
+    recibidas: Arc<AtomicU64>,
     /// Archivo de log compartido y protegido por `Mutex` para reutilizar el descriptor.
     archivo_log: Arc<Mutex<Option<File>>>,
+    /// Conexiones simultáneas activas para acotar hilos del SO.
+    conexiones_activas: Arc<AtomicUsize>,
 }
 
 impl ServidorMockMail {
@@ -40,8 +47,9 @@ impl ServidorMockMail {
     pub fn nuevo(config: ConfiguracionMockMail) -> Self {
         Self {
             config,
-            recibidas: Arc::new(Mutex::new(0)),
+            recibidas: Arc::new(AtomicU64::new(0)),
             archivo_log: Arc::new(Mutex::new(None)),
+            conexiones_activas: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -67,16 +75,31 @@ impl ServidorMockMail {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    let previas = self.conexiones_activas.fetch_add(1, Ordering::AcqRel);
+                    if previas >= MAX_CONEXIONES_MOCK_MAIL {
+                        self.conexiones_activas.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
                     let config = self.config.clone();
                     let recibidas = Arc::clone(&self.recibidas);
                     let archivo_log = Arc::clone(&self.archivo_log);
-                    thread::spawn(move || {
-                        if let Err(e) =
-                            Self::atender_cliente(stream, config, recibidas, archivo_log)
-                        {
-                            eprintln!("[MOCK MAIL] Error atendiendo conexión: {}", e);
-                        }
-                    });
+                    let activas = Arc::clone(&self.conexiones_activas);
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _ = catch_unwind(AssertUnwindSafe(|| {
+                                if let Err(e) =
+                                    Self::atender_cliente(stream, config, recibidas, archivo_log)
+                                {
+                                    eprintln!("[MOCK MAIL] Error atendiendo conexión: {}", e);
+                                }
+                            }));
+                            activas.fetch_sub(1, Ordering::AcqRel);
+                        })
+                        .is_err()
+                    {
+                        self.conexiones_activas.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
                 Err(e) => {
                     eprintln!("[MOCK MAIL] Error en accept de conexión: {}", e);
@@ -91,7 +114,7 @@ impl ServidorMockMail {
     fn atender_cliente(
         stream: TcpStream,
         config: ConfiguracionMockMail,
-        recibidas: Arc<Mutex<u64>>,
+        recibidas: Arc<AtomicU64>,
         archivo_log: Arc<Mutex<Option<File>>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let timeout = Duration::from_secs(TIMEOUT_CONEXION_MOCK_SEGUNDOS);
@@ -184,14 +207,9 @@ impl ServidorMockMail {
     }
 
     /// Cuenta una solicitud más y dice si, según la configuración, tiene que fallar.
-    fn debe_fallar(config: &ConfiguracionMockMail, recibidas: &Mutex<u64>) -> bool {
-        match recibidas.lock() {
-            Ok(mut cantidad) => {
-                *cantidad = cantidad.saturating_add(1);
-                config.forzar_error || *cantidad <= config.fallar_primeros
-            }
-            Err(_) => true,
-        }
+    fn debe_fallar(config: &ConfiguracionMockMail, recibidas: &AtomicU64) -> bool {
+        let numero = recibidas.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        config.forzar_error || numero <= config.fallar_primeros
     }
 
     /// Serializa la respuesta como una línea JSON y la envía por el socket.

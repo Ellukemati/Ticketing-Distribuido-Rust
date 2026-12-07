@@ -156,20 +156,6 @@ impl UbicacionShard {
             })
             .collect()
     }
-
-    /// Filtra de `eventos_catalogo` aquellos de los que `nodo_id` es actualmente líder según `vivos`.
-    pub fn eventos_lider_del_nodo(
-        &self,
-        nodo_id: u32,
-        eventos_catalogo: &[u32],
-        vivos: &[u32],
-    ) -> Vec<u32> {
-        eventos_catalogo
-            .iter()
-            .copied()
-            .filter(|&ev| self.lider(ev, vivos) == Some(nodo_id))
-            .collect()
-    }
 }
 
 #[cfg(test)]

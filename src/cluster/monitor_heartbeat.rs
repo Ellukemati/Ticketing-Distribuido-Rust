@@ -169,7 +169,7 @@ impl MonitorHeartbeat {
         self.vigilado = (self.vigilado + 1) % self.destinos.len();
         self.ultimo_ack = ahora;
         self.eventos
-            .send(EventoControl::SucesorCaido { id: caido })
+            .send(EventoControl::MiembroCaidoHeartbeat { id: caido })
             .is_ok()
     }
 }
@@ -222,7 +222,7 @@ mod tests {
         assert!(monitor.latir(|_| false));
         assert_eq!(
             eventos.try_recv().unwrap(),
-            EventoControl::SucesorCaido { id: 2 }
+            EventoControl::MiembroCaidoHeartbeat { id: 2 }
         );
         assert_eq!(monitor.destinos[monitor.vigilado].id, 3);
         assert!(monitor.caidos.contains(&2));
@@ -238,7 +238,7 @@ mod tests {
         monitor.latir(|_| false);
         assert_eq!(
             eventos.try_recv().unwrap(),
-            EventoControl::SucesorCaido { id: 2 }
+            EventoControl::MiembroCaidoHeartbeat { id: 2 }
         );
 
         let mut probados = Vec::new();
@@ -308,7 +308,8 @@ mod tests {
     impl EventoControl {
         fn id_caido(&self) -> Option<u32> {
             match self {
-                EventoControl::SucesorCaido { id } => Some(*id),
+                EventoControl::SucesorCaido { id }
+                | EventoControl::MiembroCaidoHeartbeat { id } => Some(*id),
                 _ => None,
             }
         }

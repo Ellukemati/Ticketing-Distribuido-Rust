@@ -11,10 +11,15 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{create_dir_all, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
+
+/// Máximo de conexiones TCP atendidas simultáneamente por el mock de pagos.
+const MAX_CONEXIONES_MOCK_PAGOS: usize = 256;
 
 /// Caché de idempotencia acotado con desalojo FIFO para conservar las transacciones recientes.
 type CacheIdempotencia = (HashMap<String, RespuestaPagoJson>, VecDeque<String>);
@@ -24,6 +29,7 @@ pub struct ServidorMockPagos {
     config: ConfiguracionMockPagos,
     cache_idempotencia: Arc<Mutex<CacheIdempotencia>>,
     archivo_log: Arc<Mutex<Option<File>>>,
+    conexiones_activas: Arc<AtomicUsize>,
 }
 
 impl ServidorMockPagos {
@@ -33,6 +39,7 @@ impl ServidorMockPagos {
             config,
             cache_idempotencia: Arc::new(Mutex::new((HashMap::new(), VecDeque::new()))),
             archivo_log: Arc::new(Mutex::new(None)),
+            conexiones_activas: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -57,14 +64,31 @@ impl ServidorMockPagos {
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
+                    let previas = self.conexiones_activas.fetch_add(1, Ordering::AcqRel);
+                    if previas >= MAX_CONEXIONES_MOCK_PAGOS {
+                        self.conexiones_activas.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
                     let config = self.config.clone();
                     let cache = Arc::clone(&self.cache_idempotencia);
                     let archivo_log = Arc::clone(&self.archivo_log);
-                    thread::spawn(move || {
-                        if let Err(e) = Self::atender_cliente(stream, config, cache, archivo_log) {
-                            eprintln!("[MOCK PAGOS] Error atendiendo conexión: {}", e);
-                        }
-                    });
+                    let activas = Arc::clone(&self.conexiones_activas);
+                    if thread::Builder::new()
+                        .spawn(move || {
+                            let _ = catch_unwind(AssertUnwindSafe(|| {
+                                if let Err(e) =
+                                    Self::atender_cliente(stream, config, cache, archivo_log)
+                                {
+                                    eprintln!("[MOCK PAGOS] Error atendiendo conexión: {}", e);
+                                }
+                            }));
+                            activas.fetch_sub(1, Ordering::AcqRel);
+                        })
+                        .is_err()
+                    {
+                        self.conexiones_activas.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
                 Err(e) => {
                     eprintln!("[MOCK PAGOS] Error en accept de conexión: {}", e);
