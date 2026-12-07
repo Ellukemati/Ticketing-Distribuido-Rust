@@ -163,7 +163,7 @@ materia:
 
 > [!NOTE]
 > La concurrencia interna del plano de control (elección en anillo, heartbeat y
-> cambio de rol) está decidida en `docs/10_diseno_plano_control_cluster.md`.
+> cambio de rol) está decidida en `docs/diseno/07_diseno_plano_control_cluster.md`.
 
 - **Funcionamiento normal**:
   - Existe un nodo **Líder** (ej. el de mayor ID vivo) y $K-1$ nodos

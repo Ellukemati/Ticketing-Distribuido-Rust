@@ -1,5 +1,13 @@
 # Guía de Integración Pendiente para el Equipo (Reentrega)
 
+> [!NOTE]
+> Documento histórico de coordinación interna. Todos los puntos de integración
+> descriptos aquí (vista dinámica `(ronda, vivos)` en `NodoControl`, promoción
+> por shard, caché de líder en `ClienteCarga`, replicación ordenada con
+> `SyncWalLote` y pruebas de punta a punta) fueron completados e integrados.
+> Ver [`docs/informe_correcciones.md`](../informe_correcciones.md) y
+> [`docs/desarrollo/11_vista_dinamica_y_cache_lider.md`](11_vista_dinamica_y_cache_lider.md).
+
 Este documento resume en formato directo qué quedó implementado en la rama
 `reentrega-persistencia-cluster` y qué piezas puntuales faltan integrar por
 **Oliverio** y **Gero**. Incluye un mapa acotado de los archivos tocados en cada
