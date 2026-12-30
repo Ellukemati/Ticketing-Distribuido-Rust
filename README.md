@@ -4,7 +4,6 @@
 
 [![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Tokio](https://img.shields.io/badge/Async-Tokio-blue)](https://tokio.rs/)
-[![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20blocks-brightgreen)](#-stack-y-estándares-de-calidad)
 [![CI](https://github.com/Ellukemati/Ticketing-Distribuido-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/Ellukemati/Ticketing-Distribuido-Rust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
