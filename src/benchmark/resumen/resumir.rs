@@ -131,7 +131,7 @@ fn tabla_de_recursos(combinaciones: &PorCombinacion) -> String {
         let cpu = serie(corridas, |c| c.valor("cpu_ventana_ms"));
         let nucleos = serie(corridas, |c| {
             let (cpu, duracion) = (c.valor("cpu_ventana_ms")?, c.valor("duracion_s")?);
-            (duracion > 0.0).then(|| cpu / (duracion * 1000.0))
+            (duracion > 0.0).then_some(cpu / (duracion * 1000.0))
         });
         let memoria = serie(corridas, |c| {
             c.valor("rss_pico_ventana_kb").map(a_megabytes)

@@ -327,7 +327,7 @@ fn volcar_escrituras_locales(
         match wal.registrar_lote(epoca_escritura, &payloads) {
             Ok(registros) => {
                 let contador_turno = turnos_por_evento.entry(evento_id).or_insert(0);
-                for (reg, resp) in registros.into_iter().zip(respuestas.into_iter()) {
+                for (reg, resp) in registros.into_iter().zip(respuestas) {
                     let turno = *contador_turno;
                     *contador_turno = contador_turno.saturating_add(1);
                     let _ = resp.send(Ok((reg, commit_previo, turno)));
