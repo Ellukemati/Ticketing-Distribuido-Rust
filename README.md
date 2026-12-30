@@ -1,234 +1,235 @@
-# TP Programación Concurrente - FIUBA (2026 2C)
+# 🎟️ Ticketing Distribuido — Motor de Ventas y Molinetes en Rust
 
-Trabajo Práctico de la materia **Programación Concurrente (FIUBA)** desarrollado
-por el equipo **BestEffort**.
+> Sistema distribuido y tolerante a fallos para venta masiva de entradas y validación de accesos en molinetes en tiempo real. Construido en Rust `stable` con concurrencia híbrida (*lock-free* + actores + Tokio), WAL shardeado con *group commit* y replicación por quórum de mayoría.
 
-El objetivo del proyecto es implementar un sistema distribuido y de alta
-disponibilidad para la venta masiva de entradas deportivas y validación de
-accesos en tiempo real mediante molinetes, priorizando la consistencia,
-tolerancia a fallos y el correcto manejo de la concurrencia en **Rust**.
+[![Rust](https://img.shields.io/badge/Rust-stable-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Tokio](https://img.shields.io/badge/Async-Tokio-blue)](https://tokio.rs/)
+[![Zero Unsafe](https://img.shields.io/badge/unsafe-0%20blocks-brightgreen)](#-stack-tecnológico-y-estándares-de-calidad)
+[![CI](https://github.com/Ellukemati/Ticketing-Distribuido-Rust/actions/workflows/ci.yml/badge.svg)](https://github.com/Ellukemati/Ticketing-Distribuido-Rust/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-## Integrantes
+---
 
-| Alumno | Mail | Padrón |
+## 📌 ¿Qué es esto?
+
+Este proyecto implementa de punta a punta un **backend distribuido de alta concurrencia** para la venta de entradas de eventos masivos y el control de ingreso por molinetes, diseñado bajo exigencias estrictas de consistencia fuerte (cero sobreventa, cero reingresos duplicados) y tolerancia a fallos de procesos y red.
+
+Fue desarrollado como Trabajo Práctico de **Programación Concurrente (FIUBA, 2do cuatrimestre 2026)**, aplicando ingeniería guiada por evidencia: cada decisión crítica de arquitectura —protocolo de red, modelo de concurrencia en memoria, estrategia de analytics, persistencia y replicación— fue validada con **prototipos comparables, pruebas diferenciales y benchmarks reproducibles**.
+
+### Capacidades principales
+
+- 🏎️ **Motor de reservas híbrido (`MotorDesacoplado`):** separa el manejo de asientos (`Mutex<Evento>` acotado a reservas activas) de la validación de molinetes (`RegistroTickets` 100 % *lock-free* con atómicos de 9 bytes por asiento), alcanzando **29,70 M ops/s** con 64 hilos.
+- 💾 **Persistencia crash-safe sin locks durante I/O:** *Write-Ahead Log* shardeado por evento (`wal_evento_{id}.jsonl`) gestionado por un actor `EscritorWal` con *group commit* FIFO, recuperación en streaming y saneamiento automático ante caídas abruptas (`kill -9`).
+- 🧩 **Cluster con sharding determinístico y quórum sin Raft:** particionamiento de eventos en shards con factor de replicación configurable ($R = 3$ por defecto), replicación ordenada con *batching* (`SyncWalLote`), separación `ultimo_seq` / `commit_seq`, *fencing* por `epoca` persistida y *catch-up* histórico (`PedirSync`).
+- 🔄 **Plano de control en anillo y failover automático:** detección de fallas por heartbeats, elección **Chang-Roberts** con vista dinámica `(ronda, vivos)` protegida por mayoría estricta contra *split-brain*, barrera de promoción y reconciliación de compras huérfanas (`ResolutorHuerfanas`).
+- 💳 **Compra en dos fases sin bloqueos (TTL + idempotencia):** reserva tentativa con vencimiento que libera todo lock antes de llamar al procesador de pagos externo (`mock_pagos` con `transaccion_id` determinista y modo `solo_consulta`).
+- 📊 **Analytics en vivo sin degradar ventas:** `CacheAnalytics` (*single-flight* perezosa) + lecturas en followers + *scatter-gather* (`PedirResumen`) en clusters shardeados, sosteniendo **3,46 M ventas/s** bajo consultas continuas (**45.578×** frente al baseline ingenuo).
+- 📧 **Notificaciones asíncronas y reportes batch:** despacho de correos no bloqueante con cola acotada, reintentos y *backoff* exponencial (`mock_mail`), más `reporte_batch` para generar reportes impositivos diarios y mensuales en CSV o JSON.
+- 🧪 **Demos en vivo y generador de carga:** scripts automatizados para clusters de 3 y 5 nodos con ráfagas concurrentes (`cliente_carga`), inyección de fallas de pagos/mail y caída en vivo del líder de shard con `kill -9`.
+
+---
+
+## 🏗️ Arquitectura
+
+Cada componente corre en su **propio proceso independiente por CLI** y se comunica exclusivamente por **sockets TCP (NDJSON)** y archivos de texto (`.ini`, `.jsonl`, `.csv`).
+
+```mermaid
+flowchart LR
+    C["Clientes / Molinetes / Analytics"] <-->|"TCP NDJSON\n(Redirección NoSoyLider por shard)"| L["Líder del Shard\n(Tokio + MotorConWal)"]
+    L <-->|"SyncWalLote (Quórum R/2+1)\nHeartbeats + Chang-Roberts (ronda, vivos)"| F["Réplicas del Shard\n(Lecturas locales + Scatter-Gather)"]
+    L <-->|"TCP NDJSON\n(2 fases, sin locks)"| P["mock_pagos\n(Idempotente + solo_consulta)"]
+    L -->|"Cola async\n(retries + backoff)"| M["mock_mail"]
+    L -.->|"EscritorWal (group commit)\n+ LoggerBatch"| D[("Disco local\n(WAL shardeado)")]
+    D -.-> B["reporte_batch\n(Diario / Mensual CSV-JSON)"]
+```
+
+### Modelos de concurrencia aplicados por capa
+
+| Capa | Estrategia elegida | Motivo |
 | :--- | :--- | :--- |
-| Matias Ezequiel Dundic | mdundic@fi.uba.ar | 110773 |
-| Oliverio Mourier | omourier@fi.uba.ar | 106758 |
-| Gerónimo Fanti | gfanti@fi.uba.ar | 109712 |
+| **Red de clientes** | `Tokio` (`async` TCP + `spawn_blocking`) | Escalabilidad ante miles de conexiones concurrentes con timeouts de 60 s y apagado ordenado |
+| **Asientos y reservas** | `Mutex<Evento>` por evento (solo reservas activas) | Operaciones de nanosegundos sin overhead de canales; $O(\lvert\text{reservas activas}\rvert)$ |
+| **Molinetes (validación)** | `RegistroTickets` *lock-free* (`AtomicU8` + `AtomicU64`) | Desacopla totalmente el ingreso en estadio de la contención por ventas |
+| **Analytics y cartelera** | `CacheAnalytics` *single-flight* + *scatter-gather* | Evita inanición de vendedores ante ráfagas de lectores en eventos con decenas de miles de tickets |
+| **Persistencia WAL** | Actor `EscritorWal` (*group commit* hasta 64 ops) | Cero locks de evento durante I/O de disco y red; preserva orden estricto FIFO |
+| **Replicación del cluster** | 1 worker TCP persistente por par + `SyncWalLote` | 1 RTT y 1 `fsync` por lote, sin bloquear el hilo de atención de clientes |
+| **Plano de control** | Actor `NodoControl` en anillo (Chang-Roberts) | Estado de membresía y vista `(ronda, vivos)` sin contención de memoria compartida |
 
-## Documentación
+---
 
-- **Informe final consolidado:** [`docs/informe_final.md`](docs/informe_final.md)
-- **Informe de correcciones post-defensa (reentrega):** [`docs/informe_correcciones.md`](docs/informe_correcciones.md)
-- **Índice completo (diseño, experimentos y bitácoras de IA):** [`docs/`](docs/)
+## 📈 Benchmarks y Evidencia Empírica
 
-## Ejecución de Componentes y Pruebas
+Todos los experimentos son reproducibles desde el repositorio y cuentan con sus CSV crudos y reportes detallados en [`docs/experimentos/`](docs/experimentos/).
 
-### 1. Benchmark Comparativo de Protocolos (NDJSON vs Protobuf)
+### 1. Concurrencia en memoria (`MotorDesacoplado` vs. `MotorMutex` vs. `MotorMpsc`)
 
-```bash
-cargo run --bin benchmark_protocolo
-```
+Medido en 390 corridas independientes (100.000 llamadas por corrida, 64 hilos concurrentes):
 
-### 2. Mocks de Servicios Externos
+| Escenario | Variante | Throughput | Latencia p50 | Memoria RSS | Resultado |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **E1 — 1 evento caliente (alta contención)** | **`MotorDesacoplado`** | **3,43 M ops/s** | **0,44 µs** | **10,0 MiB** | **−43 % context switches, −34 % CPU/op** |
+| E1 — 1 evento caliente | `MotorMutex` | 2,18 M ops/s | 2,91 µs | 12,8 MiB | Acopla ventas y molinetes |
+| E1 — 1 evento caliente | `MotorMpsc` (actores) | 579 k ops/s | 107,8 µs | — | Overhead de canales en ops de ns |
+| **E2 — 50 eventos repartidos** | **`MotorDesacoplado`** | **29,70 M ops/s** | **p99: 1,10 µs** | **9,9 MiB** | **+30,6 % vs. Mutex, 38,6× vs. MPSC** |
+| E2 — 50 eventos repartidos | `MotorMutex` | 22,74 M ops/s | — | — | Baseline competitivo |
+| E2 — 50 eventos repartidos | `MotorMpsc` (actores) | 769 k ops/s | — | 27,5 MiB | Cuello de botella en dispatch |
 
-```bash
-# Terminal 1: Mock de Pagos (TCP 9001, idempotencia y log JSONL)
-cargo run --bin mock_pagos
+### 2. Impacto de consultas de Analytics sobre ventas (50.000 asientos, 40.000 vendidas)
 
-# Terminal 2: Mock de Mail (TCP 9002, log de despachos)
-cargo run --bin mock_mail
-```
+| Configuración | Lectores continuos | Ventas/s sostenidas | p99 ventas | Mejora vs. baseline |
+| :--- | :---: | :---: | :---: | :---: |
+| Baseline `MotorMutex` (con historial de pedidos) | 1 lector | 76 ventas/s | ~1 s (inanición) | 1× |
+| **`MotorDesacoplado` + `CacheAnalytics` (250 ms)** | **1 lector** | **3,46 M ventas/s** | — | **45.578×** (−1,2 % impacto) |
+| **`MotorDesacoplado` + `CacheAnalytics` (250 ms)** | **8 lectores** | **2,75 M ventas/s** | **12,6 µs** | **7,86 M consultas/s simultáneas** |
 
-### 3. Benchmark de Concurrencia (`MotorMutex` vs `MotorMpsc` vs `MotorDesacoplado`)
+### 3. Protocolo de red (NDJSON vs. Protobuf)
 
-Compara las tres variantes concurrentes del motor de reservas contra una referencia de un solo hilo. El
-diseño está en [`docs/diseno/05_diseno_variantes_concurrencia.md`](docs/diseno/05_diseno_variantes_concurrencia.md),
-y la metodología, los resultados y la decisión en
-[`docs/experimentos/02_concurrencia/reporte.md`](docs/experimentos/02_concurrencia/reporte.md).
-Esta sección explica cómo correrlo.
+En loopback con tramas típicas de reserva (~60 B NDJSON vs. ~10 B Protobuf, ambas debajo del MTU de 1.500 B), ambos protocolos empatan en **~16–17 µs (>57.000 ops/s)**; bajo 10 ms de latencia de red emulada rinden idéntico (**~98,6 ops/s**). Se eligió **NDJSON sobre TCP** por su auditabilidad directa desde consola y logs sin sacrificar rendimiento real.
 
-Requiere Linux, `cargo` y `/usr/bin/time` (en Ubuntu: `sudo apt install time`). El script
-compila en modo release, corre cada combinación en un proceso aparte y resume los resultados.
+---
 
-```bash
-# Prueba corta (unos 12 s): sirve para ver que todo funciona. Guarda en target/, no en docs/.
-./scripts/correr_benchmark_concurrencia.sh rapido
+## 🧱 Stack Tecnológico y Estándares de Calidad
 
-# Una sola combinación: VARIANTE ESCENARIO HILOS LLAMADAS (5 repeticiones).
-./scripts/correr_benchmark_concurrencia.sh una mutex e1 16 100000
-
-# Corrida completa (390 corridas): guarda el CSV y el resumen en
-# docs/experimentos/02_concurrencia/, que son la evidencia de las ejecuciones.
-./scripts/correr_benchmark_concurrencia.sh todo
-
-# Volver a resumir un CSV que ya existe.
-./scripts/correr_benchmark_concurrencia.sh resumir docs/experimentos/02_concurrencia/ARCHIVO.csv
-```
-
-| Parámetro | Valores |
+| Aspecto | Detalle |
 | :--- | :--- |
-| `VARIANTE` | `desacoplado`, `mutex`, `mpsc` o `referencia` (esta última solo con 1 hilo) |
-| `ESCENARIO` | `e1` (todos los hilos sobre un evento) o `e2` (carga repartida en 50 eventos) |
-| `HILOS` | cantidad de hilos que hacen llamadas a la vez |
-| `LLAMADAS` | llamadas al motor en total |
+| **Lenguaje** | Rust `stable` (Edition 2021) |
+| **Red y concurrencia** | `tokio`, `std::sync::atomic`, canales MPSC, sockets TCP |
+| **Serialización y config** | `serde`, `serde_json` (NDJSON), `prost` (benchmark Protobuf), `rust-ini` |
+| **Estructura del código** | **187 archivos** en `src/` (estrictamente 1 `struct` o `enum` por archivo), **73 suites de tests** en `tests/` |
+| **Seguridad de memoria** | **0 bloques `unsafe`** en todo el repositorio (auditado automáticamente en CI) |
+| **Calidad y CI** | GitHub Actions + `pre-commit`: auditoría de reglas (`scripts/auditar_reglas.py`), `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo doc --no-deps` y `markdownlint-cli2` |
 
-La corrida completa prueba 1, 4, 16 y 64 hilos con 100, 1.000 y 100.000 llamadas, y repite cada
-combinación 5 veces. Se puede cambiar con variables de entorno, por ejemplo:
+---
+
+## 🚀 Empezar
+
+### Requisitos
+
+- Rust `stable` y Cargo instalados.
+- Entorno Unix/Linux (o WSL / macOS) para los scripts de demo y benchmarks (`nc`, `bc`, `ss` y `/usr/bin/time` en Linux).
+
+### Opción A — Demo guiada completa (recomendado)
+
+Levanta los mocks externos y un cluster de 3 nodos desde [`config.ini`](config.ini), ejecutando 8 escenarios con verificación automática (compra multi-evento, 100 clientes compitiendo por el mismo asiento, 100 molinetes con el mismo ticket, ráfaga de 150 compras, fallas de pagos y mail, caída del líder con `kill -9` en medio de un cobro + reconciliación de huérfanas, recuperación por WAL y reportes impositivos):
 
 ```bash
-REPETICIONES=3 HILOS="4 16" LLAMADAS="1000000" ./scripts/correr_benchmark_concurrencia.sh todo
-SALIDA=/tmp/bench ./scripts/correr_benchmark_concurrencia.sh rapido
+# Modo automático (~40 s) mostrando analytics en línea
+./scripts/demo.sh --auto --analytics-en-linea
+
+# Modo interactivo paso a paso (espera ENTER entre escenarios)
+./scripts/demo.sh
+
+# Demo con cluster de 5 nodos, sharding y ráfagas multi-evento
+./scripts/demoMultiplesEventos.sh
 ```
 
-Con 1.000.000 de llamadas `MotorMpsc` tarda unos 13 s por corrida, casi todo en la verificación
-final, que no se mide.
+> 💡 **Sugerencia visual:** si querés ver las métricas en tiempo real en una segunda terminal, ejecutá `./scripts/demo.sh` y copiá el comando de `cliente_analytics --limpiar` que imprime al iniciar.
 
-**Qué hace una corrida.** Cada hilo repite un ciclo: sugerir, reservar, confirmar o liberar, y
-validar un ticket de una preventa. Al terminar se verifica que no haya asientos vendidos dos
-veces y que ningún ticket entre dos veces. Si algo falla, la corrida termina con un código de
-salida distinto de cero y el script se detiene.
-
-| Código | Significado |
-| :--- | :--- |
-| 0 | Corrida válida |
-| 2 | Argumentos inválidos |
-| 3 | El motor falló al preparar la corrida |
-| 4 | Se rompió una invariante de consistencia |
-| 5 | Corrida inválida (por ejemplo, el evento se agotó) |
-
-**Qué se mide y cómo leerlo.** Throughput, latencias (p50, p95, p99), CPU, cambios de contexto
-y memoria de la ventana medida. El CSV tiene una fila por corrida, y el resumen en Markdown
-agrupa por escenario y cantidad de llamadas. Qué significa cada columna y sus unidades, cómo
-interpretarlas y las advertencias (ventanas cortas, carga de lazo cerrado, entorno de medición)
-están en el [reporte](docs/experimentos/02_concurrencia/reporte.md).
-
-Una corrida suelta, sin el script, se hace así (imprime una línea de CSV):
+### Opción B — Levantar el cluster y servicios manualmente
 
 ```bash
-cargo run --release --bin benchmark_concurrencia -- \
-  --variante mpsc --escenario e2 --hilos 16 --llamadas 100000 --semilla 1
-```
+# 1. Compilar binarios en modo release
+cargo build --release
 
-### 4. Benchmark de analytics (cuánto frenan las consultas a las ventas)
+# 2. Levantar mocks externos (terminales independientes)
+cargo run --release --bin mock_pagos
+cargo run --release --bin mock_mail
 
-Mide las ventas de un evento (reservar y liberar) mientras 0, 1, 4 u 8 hilos consultan su
-cartelera, con eventos de 200 y de 50.000 asientos sobre `mutex`, `mpsc`, `desacoplado` y
-`desacoplado+cache`. Es independiente del
-benchmark de concurrencia: no cambia su CSV ni sus resultados. La corrida completa tarda unos
-tres minutos; conviene hacerla con el equipo en reposo, como la del experimento de concurrencia.
-
-```bash
-# Corrida de prueba (unos 10 s): solo sirve para ver que anda, no son datos del experimento.
-cargo run --release --bin benchmark_analytics -- --rapido
-
-# Corrida completa: guarda cada corrida en un CSV y el resumen en Markdown.
-mkdir -p docs/experimentos/03_analytics
-cargo run --release --bin benchmark_analytics -- \
-  --salida docs/experimentos/03_analytics/datos_crudos.csv \
-  > docs/experimentos/03_analytics/resumen.md
-```
-
-Opciones: `--duracion-ms` (por defecto 1000), `--repeticiones` (5) y `--hilos` vendedores (4).
-
-La carpeta guarda la evolución completa de corridas (antes de optimizar, baseline con 40.000 vendidas
-y post-correcciones con `MotorDesacoplado` + `CacheAnalytics`). Para
-ver por qué el baseline con `Mutex` caía ante lectores sin pausa (el `Mutex` de `std` no es equitativo
-y la retención era larga), hay una demostración de un segundo por caso:
-
-```bash
-cargo run --release --example equidad_mutex
-```
-
-### 5. Nodo backend, cluster con sharding y analytics en vivo
-
-Cada `nodo_backend` usa `MotorDesacoplado` + `CacheAnalytics` y persiste sus
-operaciones mediante un actor escritor de WAL (`EscritorWal`) con *group commit*,
-sin retener locks de evento durante I/O de disco ni de red. En modo cluster, el
-anillo Chang-Roberts mantiene una vista dinámica `(ronda, vivos)` con quórum de
-mayoría, los eventos se particionan de forma determinística en shards de tamaño
-configurable (`factor_replicacion`, `3` por defecto, con
-$R_{\text{efectivo}} = \min(R, N)$), la replicación por grupo se ordena por
-turno con *batching* (`SyncWalLote`), `cliente_carga` cachea el líder por
-`evento_id` siguiendo `NoSoyLider` automáticamente, y el listado de cartelera y
-analytics combinan resultados locales y remotos vía *scatter-gather*
-(`PedirResumen`).
-
-```bash
-# Un cluster de 3 nodos, uno por terminal (config.ini). La cartelera sale de [cartelera] / [evento_N]
-# en el INI (con precio configurable por evento y WAL shardeado: data/nodo_N/wal_evento_{id}.jsonl).
-# En clusters de 5+ nodos, [cluster] factor_replicacion (o --factor-replicacion R, default 3) define
-# cuántas réplicas guarda cada evento. Opciones útiles: --sin-pagos, --sin-mail, --sin-wal,
-# --sin-batch, --factor-replicacion R y --trazar / --trazar-todo.
+# 3. Levantar cluster de 3 nodos (puertos cliente: 8080, 8082, 8084)
 cargo run --release --bin nodo_backend -- --id 1
 cargo run --release --bin nodo_backend -- --id 2
 cargo run --release --bin nodo_backend -- --id 3
 
-# Terminal de analytics, en otra terminal: consulta cada segundo y muestra ventas e ingresos de
-# cada evento. Con --config conoce todos los nodos del cluster, sigue redirecciones y con --limpiar
-# refresca en modo tablero.
+# 4. Tablero de analytics en vivo
 cargo run --release --bin cliente_analytics -- --config config.ini --limpiar
-cargo run --release --bin cliente_analytics -- --config config.ini --intervalo-ms 500
-cargo run --release --bin cliente_analytics -- --direccion 127.0.0.1:8084,127.0.0.1:8082 --una-vez
-```
 
-Puertos de clientes: 8080 (nodo 1), 8082 (nodo 2) y 8084 (nodo 3). Un nodo que no es líder
-contesta `NoSoyLider` con la dirección del líder, o sin dirección si todavía no hay uno elegido.
-
-La consulta es `{"tipo":"ConsultarAnalytics"}` por el mismo puerto de clientes (formato en
-[`docs/diseno/02_especificacion_componentes_y_mocks.md`](docs/diseno/02_especificacion_componentes_y_mocks.md)).
-Los reportes impositivos que salen de las compras se generan con `reporte_batch`.
-
-### 6. Demo en vivo
-
-`scripts/demo.sh` está pensado para dos terminales: en una corre el guion y en la otra, los
-analytics en vivo (al preparar, imprime el comando exacto). Levanta los servicios simulados y un cluster de 3 nodos, y recorre las
-situaciones relevantes con una verificación en cada una: el camino feliz, todos queriendo comprar
-la misma entrada, una entrada usada varias veces, carga con 150 clientes simultáneos, fallas de
-pagos y de mail, la caída del líder, la recuperación del nodo caído desde su WAL y los reportes
-impositivos. Necesita `nc`, `bc` y `ss`, y libres los puertos del cluster y de los servicios.
-
-La cantidad de nodos y sus puertos salen del archivo de configuración (`config.ini` por defecto):
-la lista `nodos` de `[cluster]` y, por cada nodo, su sección `[nodo_N]` con `host`,
-`puerto_clientes` y `puerto_cluster`. Los eventos de la cartelera salen de `[cartelera]`
-(`eventos = 1, 2, …`) y de cada `[evento_N]` (`nombre`, `filas`, `asientos_por_fila`). No
-cambiés las dimensiones de un id que ya tenga WAL, ni saques un id del catálogo si querés
-seguir recuperándolo. Para otra topología o cartelera alcanza con otro archivo; hay ejemplos
-de 2 y de 5 nodos en [`configs/`](configs/). El script solo levanta nodos en esta máquina.
-
-```bash
-./scripts/demo.sh                 # espera ENTER entre pasos, para comentar en vivo
-./scripts/demo.sh --auto          # sin pausas, para ensayar (unos 40 s)
-./scripts/demo.sh --sin-compilar  # reutiliza target/release
-./scripts/demo.sh --analytics-en-linea  # sin segunda terminal: muestra los analytics dentro del guion
-./scripts/demo.sh --config configs/cluster_5_nodos.ini   # otra topología
-./scripts/demo.sh --config configs/cluster_5_nodos.ini --topologia   # solo muestra el cluster
-```
-
-Mientras corre, cada petición que atiende cualquier nodo aparece en la consola, en gris y con el
-prefijo `▸`: qué se pidió, qué se respondió y cuánto tardó. Cuando llegan muchas juntas, como en
-una ráfaga de 100 clientes, se resumen: sale la primera de cada tipo de resultado y cuántas más
-hubo. Con `--peticiones-todas` se muestra una línea por petición y con `--sin-peticiones` se
-apaga. Las
-consultas de monitoreo (estado del nodo y analytics) no se muestran, para que la terminal de
-analytics, que consulta cada segundo, no tape las operaciones de los clientes.
-
-Los escenarios de muchos clientes simultáneos los dispara `cliente_carga`, que también se usa solo:
-
-```bash
+# 5. Disparar ráfagas de prueba concurrentes (termina con código 0 solo si no hay inconsistencias)
 cargo run --release --bin cliente_carga -- --escenario misma-entrada --clientes 100 --direccion 127.0.0.1:8084
 cargo run --release --bin cliente_carga -- --escenario ticket-repetido --clientes 100 --ticket EV1-S1-P1 --direccion 127.0.0.1:8084
 cargo run --release --bin cliente_carga -- --escenario compras-distintas --clientes 150 --asiento-inicial 30 --direccion 127.0.0.1:8084
 ```
 
-Termina con código 0 si el resultado es consistente (a lo sumo un cliente logra lo que no se puede
-repetir, y ninguno queda sin respuesta) y 1 si no.
-
-### 7. Verificación de Calidad y Tests
+### Correr benchmarks
 
 ```bash
-cargo test
+# Protocolos: NDJSON vs Protobuf
+cargo run --release --bin benchmark_protocolo
+
+# Concurrencia (prueba rápida de ~12 s)
+./scripts/correr_benchmark_concurrencia.sh rapido
+
+# Analytics vs. ventas (prueba rápida de ~10 s)
+cargo run --release --bin benchmark_analytics -- --rapido
+```
+
+### Tests y verificaciones de calidad
+
+```bash
+python3 scripts/auditar_reglas.py
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
-cargo fmt --check
+cargo test
 cargo doc --no-deps
 ```
+
+---
+
+## 📂 Estructura del Proyecto
+
+```text
+├── configs/                # Topologías de ejemplo (2 y 5 nodos)
+├── docs/
+│   ├── informe_final.md    # Informe técnico consolidado del sistema
+│   ├── informe_correcciones.md # Evolución arquitectónica post-revisión
+│   ├── diseno/             # ADRs, protocolo, WAL, plano de control y sharding
+│   ├── experimentos/       # Datos crudos (CSV) y reportes de los 3 benchmarks
+│   └── prompts/            # Bitácora documentada de uso crítico de IA
+├── scripts/                # Demos automatizadas, benchmarks, auditoría y hooks
+├── src/
+│   ├── dominio/            # Entidades de negocio, reglas y trait MotorReserva
+│   ├── concurrencia/       # MotorDesacoplado, RegistroTickets lock-free, CacheAnalytics, prototipos
+│   ├── persistencia/       # Sharded WAL, EscritorWal (group commit), recuperación y reporte_batch
+│   ├── cluster/            # Chang-Roberts, heartbeats, vista dinámica, sharding y replicación
+│   ├── compra/             # Orquestador en 2 fases, TTL y reconciliación de huérfanas
+│   ├── red/                # ServidorTcpAsync (Tokio), sesiones, traza en vivo y clientes CLI
+│   ├── protocolo/          # Contratos NDJSON y Protobuf
+│   ├── mocks/              # Simuladores TCP de pagos y mail
+│   ├── benchmark/          # Runners y resumidores de experimentos
+│   └── bin/                # Puntos de entrada CLI de cada proceso
+└── tests/                  # 73 suites (integración, diferenciales, failover, crash recovery)
+```
+
+---
+
+## 📚 Documentación Técnica Destacada
+
+- **[Informe Final del Sistema](docs/informe_final.md)** — visión integral, decisiones y limitaciones conocidas.
+- **[Informe de Evolución y Correcciones](docs/informe_correcciones.md)** — rediseño de persistencia sin locks, sharding, consistencia con $N \ge 5$ y desacoplamiento de molinetes/analytics.
+- **[Persistencia, Quórum y Sharding](docs/diseno/09_reentrega_persistencia_quorum_sharding.md)** — protocolo `SyncWalLote`, `epoca`/`commit_seq` y *fencing*.
+- **[Mapa Técnico y Sincronización](docs/desarrollo/09_mapa_tecnico_del_sistema.md)** — inventario completo de locks, actores, canales y orden de adquisición.
+- **[Experimentos y Benchmarks](docs/experimentos/)** — [`01_protocolos`](docs/experimentos/01_protocolos/reporte.md), [`02_concurrencia`](docs/experimentos/02_concurrencia/reporte.md) y [`03_analytics`](docs/experimentos/03_analytics/reporte.md).
+
+---
+
+## 👥 Equipo — BestEffort
+
+| Integrante | Email | Padrón |
+| :--- | :--- | :---: |
+| Matias Ezequiel Dundic | [mdundic@fi.uba.ar](mailto:mdundic@fi.uba.ar) | 110773 |
+| Gerónimo Fanti | [gfanti@fi.uba.ar](mailto:gfanti@fi.uba.ar) | 109712 |
+| Oliverio Mourier | [omourier@fi.uba.ar](mailto:omourier@fi.uba.ar) | 106758 |
+
+### Mi contribución
+
+Como parte del equipo, mi trabajo se centró en la **infraestructura distribuida, persistencia, replicación, protocolos y calidad de ingeniería**:
+
+- **Persistencia crash-safe y Sharded WAL sin locks en I/O (`src/persistencia`):** diseñé e implementé el *Write-Ahead Log* particionado por evento (`wal_evento_{id}.jsonl`), recuperación en streaming tolerante a líneas truncadas por `kill -9`, el actor `EscritorWal` con *group commit* (eliminando toda retención de locks del evento durante I/O de disco y red) y el proceso `reporte_batch` para reportes impositivos diarios y mensuales (CSV/JSON).
+- **Replicación distribuida, consistencia sin Raft y sharding (`src/cluster`):** implementé la replicación del WAL con quórum de mayoría sobre conexiones TCP persistentes, *batching* ordenado por turno (`SyncWalLote`), separación entre persistido (`ultimo_seq`) y comprometido (`commit_seq` / `AvanzarCommit`), *fencing* por `epoca` persistida atómicamente, *catch-up* histórico (`PedirSync`), sharding determinístico por evento (`UbicacionShard`), failover de líder de shard por heartbeat con guardia anti-*split-brain*, barrera de promoción y reconciliación de compras huérfanas.
+- **Protocolo de red, benchmarks y mocks deterministas (`src/protocolo`, `src/mocks`, `src/benchmark`):** definí los contratos de dominio y de red, implementé el benchmark comparativo NDJSON vs. Protobuf (`prost`) y construí los servidores TCP `mock_pagos` (con caché de idempotencia acotado FIFO y modo `solo_consulta`) y `mock_mail`.
+- **Hardening de red, pruebas de carga y CI/CD (`src/red`, `.github/workflows`, `scripts/`):** eliminé cuellos de botella de conexiones en `ServidorTcpAsync`, acoté el pool de workers de `ClienteCarga` para sostener ráfagas de hasta 10.000 clientes, perfeccioné las demos reproducibles multi-nodo y configuré el pipeline completo de GitHub Actions y hooks `pre-commit` (auditoría de `0 unsafe` y 1 tipo por archivo, `clippy`, `fmt`, `doc`, tests y `markdownlint`).
+
+---
+
+## 📄 Licencia
+
+Este proyecto está bajo la licencia MIT. Ver [LICENSE](LICENSE) para más detalles.
